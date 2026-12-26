@@ -14,6 +14,12 @@ from glass_factory.glass_factory.piece_pricing import (
     get_item_buying_rate,
     get_raw_glass_selling_rate_per_m2,
 )
+from glass_factory.glass_factory.price_lists import (
+    lookup_raw_sheet_buying_rate,
+    lookup_raw_sheet_selling_rate_per_m2,
+    resolve_buying_price_list,
+    resolve_selling_price_list,
+)
 
 AREA_OPERATIONS = frozenset({"Temper", "Sandblast", "Laminate"})
 EDGE_OPERATIONS = frozenset({"Polish", "Bevel"})
@@ -66,11 +72,19 @@ def get_spec_currency(spec) -> str:
     return "USD"
 
 
-def get_operation_rate(operation: str, currency: str, pricing_basis: str) -> float:
-    """Return configured selling rate for an operation from the Operation Rates table."""
+def _load_settings(settings=None):
+    if settings is not None:
+        return settings
     if frappe.db.exists("DocType", "Glass Factory Settings"):
-        settings = frappe.get_single("Glass Factory Settings")
-        for row in settings.get("operation_rates") or []:
+        return frappe.get_single("Glass Factory Settings")
+    return None
+
+
+def get_operation_rate(operation: str, currency: str, pricing_basis: str, *, settings=None) -> float:
+    """Return configured selling rate for an operation from the Operation Rates table."""
+    cfg = _load_settings(settings)
+    if cfg is not None:
+        for row in cfg.get("operation_rates") or []:
             if (
                 row.operation == operation
                 and row.currency == currency
@@ -81,19 +95,50 @@ def get_operation_rate(operation: str, currency: str, pricing_basis: str) -> flo
     return 0
 
 
-def get_operation_cost_rate(operation: str, currency: str, pricing_basis: str) -> float:
-    """Return configured cost rate for an operation from the flexible child table."""
-    if frappe.db.exists("DocType", "Glass Factory Settings"):
-        settings = frappe.get_single("Glass Factory Settings")
-        for row in settings.get("operation_rates") or []:
+def get_operation_cost_info(
+    operation: str,
+    currency: str,
+    pricing_basis: str,
+    *,
+    settings=None,
+) -> tuple[float, bool, bool]:
+    """Return (cost_rate, cost_rate_set, found) for an enabled operation row in `currency`."""
+    cfg = _load_settings(settings)
+    if cfg is not None:
+        for row in cfg.get("operation_rates") or []:
             if (
                 row.operation == operation
                 and row.currency == currency
                 and row.pricing_basis == pricing_basis
                 and cint(row.enabled)
             ):
-                return flt(row.get("cost_rate") or 0)
-    return 0
+                cost_rate = flt(row.get("cost_rate") or 0)
+                cost_set = bool(cint(row.get("cost_rate_set")) or cost_rate > 0)
+                return cost_rate, cost_set, True
+    return 0.0, False, False
+
+
+def get_operation_cost_rate(
+    operation: str,
+    currency: str,
+    pricing_basis: str,
+    *,
+    settings=None,
+) -> float:
+    """Return configured cost rate for an operation from the flexible child table."""
+    cost_rate, _cost_set, _found = get_operation_cost_info(
+        operation, currency, pricing_basis, settings=settings
+    )
+    return cost_rate
+
+
+def _spec_pricing_date(spec):
+    return (
+        spec.get("pricing_date")
+        or spec.get("transaction_date")
+        or spec.get("posting_date")
+        or None
+    )
 
 
 def _is_operation_selected(spec, operation: str) -> bool:
@@ -107,105 +152,87 @@ def _is_operation_selected(spec, operation: str) -> bool:
     return False
 
 
-def fetch_raw_sheet_rate(spec, *, fetch_from_item_price: bool = False) -> float:
-    if flt(spec.get("raw_sheet_rate_per_piece")) > 0:
+def fetch_raw_sheet_rate(
+    spec,
+    *,
+    fetch_from_item_price: bool = False,
+    force_refresh: bool = False,
+    throw_if_missing: bool = False,
+    settings=None,
+) -> float:
+    if not force_refresh and flt(spec.get("raw_sheet_rate_per_piece")) > 0:
         return flt(spec.get("raw_sheet_rate_per_piece"))
 
-    if not fetch_from_item_price or not spec.get("raw_sheet_item"):
+    if not (fetch_from_item_price or force_refresh) or not spec.get("raw_sheet_item"):
         return 0
 
     currency = get_spec_currency(spec)
-    buying_price_list = get_buying_price_list(spec.get("company"), currency)
-    rate = get_item_buying_rate(
+    rate, _buying_pl = lookup_raw_sheet_buying_rate(
         spec.raw_sheet_item,
-        buying_price_list,
-        spec.get("company"),
         currency=currency,
+        company=spec.get("company"),
+        pricing_date=_spec_pricing_date(spec),
+        supplier=spec.get("supplier"),
+        qty=flt(spec.get("qty")) or 1.0,
+        settings=settings,
+        throw_if_missing=throw_if_missing,
     )
-    if rate and currency and buying_price_list:
-        item_price_currency = frappe.db.get_value(
-            "Item Price",
-            {"item_code": spec.raw_sheet_item, "price_list": buying_price_list, "buying": 1},
-            "currency",
-            order_by="valid_from desc, creation desc",
-        )
-        if item_price_currency and item_price_currency != currency:
-            return 0
     return flt(rate)
 
 
-def _resolve_selling_price_list(spec) -> str | None:
-    """Resolve which selling Price List to use for the raw sheet Item Price lookup.
-
-    Priority: the spec's own Selling Price List, then Settings default_selling_price_list.
-    """
-    price_list = spec.get("price_list")
-    if price_list:
-        return price_list
-
-    if frappe.db.exists("DocType", "Glass Factory Settings"):
-        return (
-            frappe.db.get_single_value("Glass Factory Settings", "default_selling_price_list")
-            or None
-        )
-    return None
+def _resolve_selling_price_list(spec, *, settings=None, throw_if_missing: bool = False) -> str | None:
+    """Resolve selling Price List deterministically for the spec's currency."""
+    currency = get_spec_currency(spec)
+    return resolve_selling_price_list(
+        currency,
+        explicit_price_list=spec.get("price_list") or None,
+        company=spec.get("company"),
+        settings=settings,
+        throw_if_missing=throw_if_missing,
+    )
 
 
-def fetch_raw_selling_rate_per_m2(spec, *, throw_if_missing: bool = False) -> float:
+def fetch_raw_selling_rate_per_m2(spec, *, throw_if_missing: bool = False, settings=None) -> float:
     """Fetch the raw sheet selling rate per m² directly from a selling Item Price.
 
     The lookup is strict:
     - selling = 1
     - item_code = raw sheet item
-    - price_list = spec's selling price list (falls back to Settings default)
+    - price_list = deterministically resolved selling price list for spec currency
     - uom = Square Meter (the app's configured area UOM)
-    - currency = spec currency, when the spec has one
+    - currency = spec currency
+    - valid_from / valid_upto respected against pricing date
 
-    There is intentionally NO fallback to a per-sheet selling price: raw glass selling
-    must be priced per m² using a dedicated Item Price record, even though raw glass
-    buying is still priced per full sheet.
+    There is intentionally NO fallback to a per-sheet selling price or another price list.
     """
     if not spec.get("raw_sheet_item"):
         return 0
 
-    price_list = _resolve_selling_price_list(spec)
     currency = get_spec_currency(spec)
-
-    rate = get_raw_glass_selling_rate_per_m2(
+    area_qty = flt(spec.get("total_area_m2")) or flt(spec.get("area_m2")) or flt(spec.get("qty")) or 1.0
+    rate, _selling_pl = lookup_raw_sheet_selling_rate_per_m2(
         spec.raw_sheet_item,
-        price_list,
         currency=currency,
+        explicit_price_list=spec.get("price_list") or None,
+        company=spec.get("company"),
+        pricing_date=_spec_pricing_date(spec),
+        customer=spec.get("customer"),
+        qty=area_qty,
+        settings=settings,
+        throw_if_missing=throw_if_missing,
     )
-    if rate > 0:
-        return rate
-
-    if throw_if_missing:
-        from glass_factory.glass_factory.settings_validation import get_area_uom
-
-        area_uom = get_area_uom()
-        price_list_label = price_list or _("the configured selling price list")
-        frappe.throw(
-            _(
-                "Missing selling Item Price for {0} in {1} with UOM {2}. "
-                "Please add a selling price per m²."
-            ).format(
-                frappe.bold(spec.raw_sheet_item),
-                frappe.bold(price_list_label),
-                area_uom,
-            )
-        )
-
-    return 0
+    return flt(rate)
 
 
-def build_operation_pricing_rows(spec, *, reset_overrides: bool = False) -> None:
+def build_operation_pricing_rows(spec, *, reset_overrides: bool = False, settings=None) -> None:
     """Build or refresh operation pricing rows on the spec's operation_pricing child table.
 
     - Includes only currently selected operations.
-    - Pulls default rates from Glass Factory Settings.
-    - Preserves manually overridden rates unless reset_overrides=True.
+    - Pulls default rates from Glass Factory Settings (loaded once per call).
+    - Preserves manually overridden rates unless reset_overrides=True or currency changed.
     """
     currency = get_spec_currency(spec)
+    cfg = _load_settings(settings)
 
     existing_rows: dict[str, object] = {}
     for row in spec.get("operation_pricing") or []:
@@ -225,11 +252,12 @@ def build_operation_pricing_rows(spec, *, reset_overrides: bool = False) -> None
         else:
             quantity = flt(spec.get(qty_field))
 
-        default_rate = get_operation_rate(operation, currency, pricing_basis)
+        default_rate = get_operation_rate(operation, currency, pricing_basis, settings=cfg)
 
         existing = existing_rows.get(operation)
         ex_is_overridden = 0
         ex_remarks = ""
+        ex_currency = ""
         if existing:
             ex_is_overridden = cint(
                 existing.get("is_overridden") if hasattr(existing, "get") else existing.is_overridden
@@ -237,8 +265,13 @@ def build_operation_pricing_rows(spec, *, reset_overrides: bool = False) -> None
             ex_remarks = (
                 existing.get("remarks") if hasattr(existing, "get") else existing.remarks
             ) or ""
+            ex_currency = (
+                (existing.get("currency") if hasattr(existing, "get") else existing.currency) or ""
+            ).strip()
 
-        if existing and ex_is_overridden and not reset_overrides:
+        # Never carry a manual override from another currency into the new currency.
+        same_currency_override = (not ex_currency) or (ex_currency == currency)
+        if existing and ex_is_overridden and same_currency_override and not reset_overrides:
             rate = flt(
                 existing.get("rate") if hasattr(existing, "get") else existing.rate
             )
@@ -326,9 +359,10 @@ def calculate_raw_selling_price(spec) -> None:
     )
 
 
-def calculate_processing_amounts(spec) -> None:
+def calculate_processing_amounts(spec, *, settings=None) -> None:
     """Sum processing amounts from operation_pricing table; fall back to settings if table is empty."""
     operation_rows = spec.get("operation_pricing") or []
+    cfg = _load_settings(settings)
 
     if operation_rows:
         area_total = 0.0
@@ -357,7 +391,7 @@ def calculate_processing_amounts(spec) -> None:
 
             # Internal cost on the same chargeable quantity. It comes only from the cost rate in
             # Glass Factory Settings, so selling-rate overrides never touch it.
-            cost_rate = get_operation_cost_rate(operation, currency, pricing_basis)
+            cost_rate = get_operation_cost_rate(operation, currency, pricing_basis, settings=cfg)
             cost_amount = flt(quantity * cost_rate, 2)
             cost_total += cost_amount
 
@@ -378,8 +412,8 @@ def calculate_processing_amounts(spec) -> None:
         spec.unit_processing_amount_per_piece = flt(unit_total, 2)
         spec.processing_cost_per_piece = flt(cost_total, 2)
     else:
-        _calculate_processing_amounts_from_settings(spec)
-        spec.processing_cost_per_piece = calculate_internal_processing_cost(spec)
+        _calculate_processing_amounts_from_settings(spec, settings=cfg)
+        spec.processing_cost_per_piece = calculate_internal_processing_cost(spec, settings=cfg)
 
     spec.processing_amount_per_piece = flt(
         spec.area_processing_amount_per_piece
@@ -389,9 +423,10 @@ def calculate_processing_amounts(spec) -> None:
     )
 
 
-def _calculate_processing_amounts_from_settings(spec) -> None:
+def _calculate_processing_amounts_from_settings(spec, *, settings=None) -> None:
     """Legacy: compute processing amounts directly from Glass Factory Settings rates."""
     currency = get_spec_currency(spec)
+    cfg = _load_settings(settings)
     chargeable_area = flt(spec.chargeable_area_m2)
     edge_meter = flt(spec.edge_meter)
 
@@ -400,7 +435,7 @@ def _calculate_processing_amounts_from_settings(spec) -> None:
         fieldname = BOOLEAN_OPERATION_FIELDS[operation]
         if cint(spec.get(fieldname)):
             area_rate_total += get_operation_rate(
-                operation, currency, OPERATION_PRICING_BASIS[operation]
+                operation, currency, OPERATION_PRICING_BASIS[operation], settings=cfg
             )
 
     edge_rate_total = 0.0
@@ -408,14 +443,16 @@ def _calculate_processing_amounts_from_settings(spec) -> None:
         fieldname = BOOLEAN_OPERATION_FIELDS[operation]
         if cint(spec.get(fieldname)):
             edge_rate_total += get_operation_rate(
-                operation, currency, OPERATION_PRICING_BASIS[operation]
+                operation, currency, OPERATION_PRICING_BASIS[operation], settings=cfg
             )
 
     unit_amount = 0.0
     for operation, count_field in UNIT_OPERATIONS.items():
         count = cint(spec.get(count_field))
         if count > 0:
-            rate = get_operation_rate(operation, currency, OPERATION_PRICING_BASIS[operation])
+            rate = get_operation_rate(
+                operation, currency, OPERATION_PRICING_BASIS[operation], settings=cfg
+            )
             unit_amount += count * rate
 
     spec.area_processing_amount_per_piece = flt(chargeable_area * area_rate_total, 2)
@@ -463,20 +500,21 @@ def calculate_final_pricing(spec) -> None:
     spec.amount = flt(spec.selling_rate_per_m2 * billed_area_m2 * qty, 2)
 
 
-def calculate_internal_processing_cost(spec) -> float:
+def calculate_internal_processing_cost(spec, *, settings=None) -> float:
     """Processing cost from internal cost rates when there are no operation rows to sum.
 
     Selling-rate overrides are ignored. With operation rows, calculate_processing_amounts
     sums the rows' cost_amount instead, so the rows and the margin always agree.
     """
     currency = get_spec_currency(spec)
+    cfg = _load_settings(settings)
     total = 0.0
     for operation, qty_field in OPERATION_QUANTITY_FIELD.items():
         if not _is_operation_selected(spec, operation):
             continue
         basis = OPERATION_PRICING_BASIS.get(operation)
         quantity = cint(spec.get(qty_field)) if basis == "Per Unit" else flt(spec.get(qty_field))
-        total += flt(quantity) * get_operation_cost_rate(operation, currency, basis)
+        total += flt(quantity) * get_operation_cost_rate(operation, currency, basis, settings=cfg)
     return flt(total, 2)
 
 
@@ -523,11 +561,17 @@ def collect_pricing_warnings(spec) -> list[str]:
             f"Warning: Some selected operations have zero rate: {', '.join(zero_rate_ops)}"
         )
 
-    zero_cost_ops = [
-        (row.get("operation") if hasattr(row, "get") else row.operation)
-        for row in (spec.get("operation_pricing") or [])
-        if flt(row.get("cost_rate") if hasattr(row, "get") else row.cost_rate) <= 0
-    ]
+    currency = get_spec_currency(spec)
+    cfg = _load_settings()
+    zero_cost_ops = []
+    for row in spec.get("operation_pricing") or []:
+        op = row.get("operation") if hasattr(row, "get") else row.operation
+        basis = row.get("pricing_basis") if hasattr(row, "get") else row.pricing_basis
+        row_cost = flt(row.get("cost_rate") if hasattr(row, "get") else row.cost_rate)
+        if row_cost <= 0:
+            _cfg_rate, cost_rate_set, found = get_operation_cost_info(op, currency, basis, settings=cfg)
+            if not (found and cost_rate_set):
+                zero_cost_ops.append(op)
     if zero_cost_ops:
         warnings.append(
             "Warning: No internal cost rate is configured for "

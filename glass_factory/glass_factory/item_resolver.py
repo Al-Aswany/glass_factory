@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 
@@ -25,6 +26,15 @@ ROLE_WAREHOUSE_FIELDS = {
 }
 
 
+def calculate_sheet_area_m2(length_mm: float, width_mm: float) -> float:
+	"""Canonical sheet area calculation in square meters from millimeter dimensions."""
+	length = flt(length_mm)
+	width = flt(width_mm)
+	if length <= 0 or width <= 0:
+		return 0.0
+	return flt((length * width) / 1_000_000, 6)
+
+
 @dataclass(frozen=True)
 class GlassSpec:
 	base_glass_type: str
@@ -35,7 +45,7 @@ class GlassSpec:
 
 	@property
 	def area_m2(self) -> float:
-		return flt((self.length_mm * self.width_mm) / 1_000_000, 6)
+		return calculate_sheet_area_m2(self.length_mm, self.width_mm)
 
 	@property
 	def spec_key(self) -> str:
@@ -139,10 +149,158 @@ def parse_processing_flags(value) -> tuple[str, ...]:
 	return tuple(flag for flag in PROCESS_ORDER if flag in tokens)
 
 
-def ensure_raw_sheet_item(base_glass_type: str, thickness_mm: float, length_mm: float, width_mm: float) -> str:
+def _is_missing_dimension(value) -> bool:
+	"""Return True only when a dimension was genuinely omitted (None or blank string).
+
+	Explicit numeric zeros (0, 0.0, '0') and booleans are NOT considered missing so
+	invalid zero inputs never silently fall back to configured defaults.
+	"""
+	if value is None:
+		return True
+	if isinstance(value, str) and not value.strip():
+		return True
+	return False
+
+
+def _validate_positive_dimension(value, label: str, *, context: str = "Raw sheet Item") -> float:
+	"""Validate a numeric glass dimension before item code generation."""
+	if value is None or isinstance(value, bool) or (isinstance(value, str) and not value.strip()):
+		frappe.throw(f"{context}: {label} is required and must be a finite number greater than zero.")
+	try:
+		numeric = float(value)
+	except (TypeError, ValueError):
+		frappe.throw(f"{context}: {label} ({value!r}) must be a valid number greater than zero.")
+	if not math.isfinite(numeric):
+		frappe.throw(f"{context}: {label} ({value!r}) must be a finite number greater than zero.")
+	if numeric <= 0:
+		frappe.throw(f"{context}: {label} must be greater than zero.")
+	formatted = _fmt_num(numeric)
+	if not formatted or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", formatted):
+		frappe.throw(f"{context}: {label} ({value!r}) cannot be encoded cleanly in a glass item code.")
+	parsed_back = float(formatted)
+	if parsed_back <= 0:
+		frappe.throw(f"{context}: {label} ({value!r}) rounds to zero and cannot be encoded in a glass item code.")
+	return parsed_back
+
+
+def get_configured_raw_sheet_defaults(settings=None) -> dict[str, float | None]:
+	"""Return configured standard raw sheet dimensions from Glass Factory Settings, if any.
+
+	Only tolerates an actually missing pre-migration schema when reading from Glass Factory
+	Settings; never suppresses database, permission, or invalid configuration errors.
+	"""
+	if settings is None:
+		if not frappe.db.exists("DocType", "Glass Factory Settings"):
+			return {
+				"default_sheet_length_mm": None,
+				"default_sheet_width_mm": None,
+				"default_sheet_area_m2": 0.0,
+			}
+		meta = frappe.get_meta("Glass Factory Settings")
+		if not (meta.has_field("default_sheet_length_mm") and meta.has_field("default_sheet_width_mm")):
+			return {
+				"default_sheet_length_mm": None,
+				"default_sheet_width_mm": None,
+				"default_sheet_area_m2": 0.0,
+			}
+		settings = frappe.get_single("Glass Factory Settings")
+
+	raw_length = settings.get("default_sheet_length_mm") if hasattr(settings, "get") else getattr(settings, "default_sheet_length_mm", None)
+	raw_width = settings.get("default_sheet_width_mm") if hasattr(settings, "get") else getattr(settings, "default_sheet_width_mm", None)
+
+	# Treat both-empty (or untouched Frappe Single 0.0/None when neither dimension was configured)
+	# as unconfigured defaults, while still letting resolve_raw_sheet_dimensions validate explicit configs.
+	length_missing = _is_missing_dimension(raw_length)
+	width_missing = _is_missing_dimension(raw_width)
+	if length_missing and width_missing:
+		return {
+			"default_sheet_length_mm": None,
+			"default_sheet_width_mm": None,
+			"default_sheet_area_m2": 0.0,
+		}
+	if not length_missing and not width_missing:
+		try:
+			lf = float(raw_length)
+			wf = float(raw_width)
+			if lf == 0.0 and wf == 0.0 and not isinstance(raw_length, bool) and not isinstance(raw_width, bool):
+				return {
+					"default_sheet_length_mm": None,
+					"default_sheet_width_mm": None,
+					"default_sheet_area_m2": 0.0,
+				}
+		except (TypeError, ValueError):
+			pass
+
+	length = _validate_positive_dimension(raw_length, "default_sheet_length_mm", context="Glass Factory Settings")
+	width = _validate_positive_dimension(raw_width, "default_sheet_width_mm", context="Glass Factory Settings")
+	return {
+		"default_sheet_length_mm": length,
+		"default_sheet_width_mm": width,
+		"default_sheet_area_m2": calculate_sheet_area_m2(length, width),
+	}
+
+
+def resolve_raw_sheet_dimensions(
+	length_mm=None,
+	width_mm=None,
+	settings=None,
+) -> tuple[float, float]:
+	"""Resolve raw sheet length and width in mm.
+
+	Priority:
+	1. Explicit valid length_mm and width_mm supplied together by the caller.
+	2. Configured Default Sheet Length / Width in Glass Factory Settings.
+	3. Clear validation error if neither is available or if only one dimension was supplied.
+	"""
+	length_missing = _is_missing_dimension(length_mm)
+	width_missing = _is_missing_dimension(width_mm)
+
+	if not length_missing and not width_missing:
+		return (
+			_validate_positive_dimension(length_mm, "length_mm"),
+			_validate_positive_dimension(width_mm, "width_mm"),
+		)
+
+	if length_missing != width_missing:
+		frappe.throw(
+			"Raw sheet Item: both length_mm and width_mm must be provided together. "
+			"Do not supply only one explicit sheet dimension."
+		)
+
+	defaults = get_configured_raw_sheet_defaults(settings=settings)
+	def_length = defaults.get("default_sheet_length_mm")
+	def_width = defaults.get("default_sheet_width_mm")
+	if def_length and def_width:
+		return (float(def_length), float(def_width))
+
+	frappe.throw(
+		"Raw sheet Item: length_mm and width_mm are required because no standard "
+		"Raw Glass Sheet Defaults are configured in Glass Factory Settings."
+	)
+
+
+def ensure_raw_sheet_item(
+	base_glass_type: str,
+	thickness_mm: float,
+	length_mm: float | None = None,
+	width_mm: float | None = None,
+) -> str:
+	if not isinstance(base_glass_type, str) or not base_glass_type.strip():
+		frappe.throw("Raw sheet Item: glass type is required.")
 	validate_glass_type(base_glass_type, context="Raw sheet Item")
-	spec = GlassSpec(_code_part(base_glass_type), thickness_mm, length_mm, width_mm, ())
+	thickness = _validate_positive_dimension(thickness_mm, "thickness_mm")
+	length, width = resolve_raw_sheet_dimensions(length_mm=length_mm, width_mm=width_mm)
+	spec = GlassSpec(_code_part(base_glass_type), thickness, length, width, ())
 	item_code = _raw_item_code(spec)
+	parsed = _parse_raw_item_code(item_code)
+	if (
+		not parsed
+		or parsed.get("base_glass_type") != spec.base_glass_type
+		or abs(flt(parsed.get("thickness_mm")) - spec.thickness_mm) > 1e-6
+		or abs(flt(parsed.get("length_mm")) - spec.length_mm) > 1e-6
+		or abs(flt(parsed.get("width_mm")) - spec.width_mm) > 1e-6
+	):
+		frappe.throw(f"Raw sheet Item: generated item code {item_code} failed round-trip validation.")
 	return _ensure_item(
 		item_code=item_code,
 		role="Raw Sheet",
@@ -731,6 +889,24 @@ def ensure_item_uom_conversion(item_code: str, uom: str, conversion_factor: floa
 
 
 @frappe.whitelist()
+def get_raw_sheet_dialog_defaults() -> dict:
+	"""Return only the minimal non-confidential defaults needed by the Raw Sheet code dialog.
+
+	Never returns cost rates, operation rates, accounting fields, or price lists.
+	"""
+	from glass_factory.glass_factory.authorization import require_logged_in_glass_user
+
+	require_logged_in_glass_user()
+	defaults = get_configured_raw_sheet_defaults()
+	return {
+		"allowed_glass_types": get_allowed_glass_types(),
+		"default_sheet_length_mm": defaults.get("default_sheet_length_mm"),
+		"default_sheet_width_mm": defaults.get("default_sheet_width_mm"),
+		"default_sheet_area_m2": defaults.get("default_sheet_area_m2") or 0.0,
+	}
+
+
+@frappe.whitelist()
 def get_allowed_glass_types() -> list[str]:
 	"""Return setup-controlled glass type codes in display order."""
 	from glass_factory.glass_factory.authorization import require_logged_in_glass_user
@@ -786,7 +962,11 @@ def _code_part(value) -> str:
 
 def _fmt_num(value: float) -> str:
 	value = flt(value)
-	return str(int(value)) if value == int(value) else str(value).rstrip("0").rstrip(".")
+	if not math.isfinite(value):
+		return ""
+	if value == int(value):
+		return str(int(value))
+	return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
 def _settings_value(fieldname: str):

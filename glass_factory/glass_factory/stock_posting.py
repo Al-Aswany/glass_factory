@@ -419,20 +419,52 @@ def _settings():
 
 
 def _company_from_job(cutting_job):
+	so_companies: set[str] = set()
 	for row in cutting_job.get("sales_orders") or []:
 		if row.sales_order:
 			company = frappe.db.get_value("Sales Order", row.sales_order, "company")
 			if company:
-				return assert_operating_company(company, context=f"Sales Order {row.sales_order}")
+				so_companies.add(company)
+	if len(so_companies) > 1:
+		frappe.throw(
+			"Cutting Job links Sales Orders from multiple companies: " + ", ".join(sorted(so_companies)) + "."
+		)
+	job_company = cutting_job.get("company")
+	if so_companies:
+		so_company = next(iter(so_companies))
+		if job_company and job_company != so_company:
+			frappe.throw(
+				f"Cutting Job company {job_company} does not match Sales Order company {so_company}."
+			)
+		return assert_operating_company(so_company, context=f"Cutting Job {cutting_job.name}")
+	if job_company:
+		return assert_operating_company(job_company, context=f"Cutting Job {cutting_job.name}")
 	return _operating_company_or_throw()
 
 
 def _company_from_processing_job(processing_job):
+	so_companies: set[str] = set()
 	for row in processing_job.get("outputs") or []:
 		if row.sales_order:
 			company = frappe.db.get_value("Sales Order", row.sales_order, "company")
 			if company:
-				return assert_operating_company(company, context=f"Sales Order {row.sales_order}")
+				so_companies.add(company)
+	if len(so_companies) > 1:
+		frappe.throw(
+			"Glass Processing Job links Sales Orders from multiple companies: "
+			+ ", ".join(sorted(so_companies))
+			+ "."
+		)
+	job_company = processing_job.get("company")
+	if so_companies:
+		so_company = next(iter(so_companies))
+		if job_company and job_company != so_company:
+			frappe.throw(
+				f"Glass Processing Job company {job_company} does not match Sales Order company {so_company}."
+			)
+		return assert_operating_company(so_company, context=f"Glass Processing Job {processing_job.name}")
+	if job_company:
+		return assert_operating_company(job_company, context=f"Glass Processing Job {processing_job.name}")
 	return _operating_company_or_throw()
 
 

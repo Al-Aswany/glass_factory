@@ -8,6 +8,7 @@ from frappe.utils import cint, flt
 
 from glass_factory.glass_factory.authorization import require_doc_permission, require_stock_movement_authority
 from glass_factory.glass_factory.selling_uom import sales_order_item_pieces
+from glass_factory.glass_factory.settings_validation import assert_operating_company
 from glass_factory.glass_factory.stock_movements import (
 	PROCESSING_FLOW,
 	assert_job_cancel_allowed,
@@ -33,7 +34,62 @@ OPERATION_LABELS = {
 
 class GlassProcessingJob(Document):
 	def validate(self):
+		self._validate_company_consistency()
 		self._validate_inputs_outputs()
+
+	def _validate_company_consistency(self):
+		expected_company = None
+		if self.cutting_job:
+			cj_company = frappe.db.get_value("Cutting Job", self.cutting_job, "company")
+			if cj_company:
+				expected_company = cj_company
+				if not self.company:
+					self.company = cj_company
+				elif self.company != cj_company:
+					frappe.throw(
+						f"Glass Processing Job company {self.company} does not match "
+						f"Cutting Job {self.cutting_job} company {cj_company}."
+					)
+
+		so_companies: set[str] = set()
+		for row in list(self.get("inputs") or []) + list(self.get("outputs") or []):
+			if row.sales_order:
+				so_company = frappe.db.get_value("Sales Order", row.sales_order, "company")
+				if so_company:
+					so_companies.add(so_company)
+
+		if len(so_companies) > 1:
+			frappe.throw(
+				"Cannot combine Sales Orders from different companies in one Glass Processing Job: "
+				+ ", ".join(sorted(so_companies))
+				+ "."
+			)
+
+		if so_companies:
+			so_company = next(iter(so_companies))
+			if expected_company and expected_company != so_company:
+				frappe.throw(
+					f"Glass Processing Job Sales Order company {so_company} does not match "
+					f"Cutting Job company {expected_company}."
+				)
+			if not self.company:
+				self.company = so_company
+			elif self.company != so_company:
+				frappe.throw(
+					f"Glass Processing Job company {self.company} does not match Sales Order company {so_company}."
+				)
+
+		if self.company:
+			assert_operating_company(self.company, context=f"Glass Processing Job {self.name or ''}".strip())
+			for label, rows in (("Input", self.get("inputs") or []), ("Output", self.get("outputs") or [])):
+				for row in rows:
+					if row.warehouse:
+						wh_company = frappe.db.get_value("Warehouse", row.warehouse, "company")
+						if wh_company and wh_company != self.company:
+							frappe.throw(
+								f"{label} row {row.idx}: warehouse {row.warehouse} belongs to company {wh_company}, "
+								f"not Glass Processing Job company {self.company}."
+							)
 
 	def before_cancel(self):
 		assert_job_cancel_allowed(self)

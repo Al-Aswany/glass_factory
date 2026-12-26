@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import frappe
 from frappe.utils import cint, flt
 
@@ -138,8 +140,10 @@ def _collect_setup_errors(settings, scope: str = "items") -> list[str]:
 		errors.extend(_validate_scrap_item(settings))
 
 	if scope in ("full",):
+		errors.extend(_validate_raw_sheet_defaults(settings))
 		errors.extend(_validate_operation_rates(settings))
 		errors.extend(_validate_price_lists(settings))
+		errors.extend(_validate_currency_price_lists(settings))
 		errors.extend(_validate_processing_cost_capitalization(settings))
 
 	if scope in ("stock", "full"):
@@ -344,6 +348,146 @@ def _validate_operation_rates(settings) -> list[str]:
 			)
 		else:
 			seen_enabled.add(key)
+
+	return errors
+
+
+def _is_empty_setting_dim(value) -> bool:
+	return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _validate_raw_sheet_defaults(settings) -> list[str]:
+	"""Validate centralized Raw Glass Sheet Defaults and calculate default_sheet_area_m2.
+
+	Treats both-empty (None/blank) AND Frappe's normalized untouched Float pair (0/0.0, 0/0.0)
+	as unconfigured so fresh and upgraded sites can save Glass Factory Settings without error.
+	Still strictly rejects partial configuration (e.g. 3210 x 0 or 0 x 2250), negative values,
+	booleans, and non-finite / non-numeric inputs.
+	"""
+	from glass_factory.glass_factory.item_resolver import calculate_sheet_area_m2
+
+	raw_length = settings.get("default_sheet_length_mm")
+	raw_width = settings.get("default_sheet_width_mm")
+	length_empty = _is_empty_setting_dim(raw_length)
+	width_empty = _is_empty_setting_dim(raw_width)
+
+	if length_empty and width_empty:
+		settings.default_sheet_area_m2 = 0.0
+		return []
+
+	# Frappe Desk normalizes untouched optional Float fields on Single DocTypes to 0 / 0.0.
+	# Accept both-zero (non-bool numeric 0.0 on BOTH fields) as unconfigured.
+	if (
+		not length_empty
+		and not width_empty
+		and not isinstance(raw_length, bool)
+		and not isinstance(raw_width, bool)
+	):
+		try:
+			if float(raw_length) == 0.0 and float(raw_width) == 0.0:
+				settings.default_sheet_area_m2 = 0.0
+				return []
+		except (TypeError, ValueError):
+			pass
+
+	errors: list[str] = []
+	if length_empty != width_empty:
+		settings.default_sheet_area_m2 = 0.0
+		errors.append(
+			"Default Sheet Length (mm) and Default Sheet Width (mm) must both be configured together, "
+			"or both left empty."
+		)
+		return errors
+
+	parsed: list[float] = []
+	for raw_val, label in (
+		(raw_length, "Default Sheet Length (mm)"),
+		(raw_width, "Default Sheet Width (mm)"),
+	):
+		if isinstance(raw_val, bool):
+			errors.append(f"{label} must be a finite number greater than zero.")
+			continue
+		try:
+			num = float(raw_val)
+		except (TypeError, ValueError):
+			errors.append(f"{label} ({raw_val!r}) must be a valid number greater than zero.")
+			continue
+		if not math.isfinite(num) or num <= 0:
+			errors.append(f"{label} must be a finite number greater than zero.")
+			continue
+		parsed.append(num)
+
+	if errors:
+		settings.default_sheet_area_m2 = 0.0
+		return errors
+
+	settings.default_sheet_area_m2 = calculate_sheet_area_m2(parsed[0], parsed[1])
+	return []
+
+
+def _validate_currency_price_lists(settings) -> list[str]:
+	"""Validate per-currency Buying and Selling Price List mappings."""
+	errors: list[str] = []
+	seen_enabled_currencies: set[str] = set()
+
+	for idx, row in enumerate(settings.get("currency_price_lists") or [], start=1):
+		currency = ((row.get("currency") if hasattr(row, "get") else getattr(row, "currency", "")) or "").strip()
+		buying_pl = ((row.get("buying_price_list") if hasattr(row, "get") else getattr(row, "buying_price_list", "")) or "").strip()
+		selling_pl = ((row.get("selling_price_list") if hasattr(row, "get") else getattr(row, "selling_price_list", "")) or "").strip()
+		enabled = cint(row.get("enabled") if hasattr(row, "get") else getattr(row, "enabled", 0))
+
+		if not currency:
+			errors.append(f"Currency Price Lists Row #{idx}: Currency is required.")
+			continue
+
+		if not frappe.db.exists("Currency", currency):
+			errors.append(f"Currency Price Lists Row #{idx}: Currency <b>{currency}</b> does not exist.")
+			continue
+
+		if enabled and not cint(frappe.db.get_value("Currency", currency, "enabled")):
+			errors.append(
+				f"Currency Price Lists Row #{idx}: Currency <b>{currency}</b> is disabled."
+			)
+
+		if enabled:
+			if currency in seen_enabled_currencies:
+				errors.append(
+					f"Currency Price Lists Row #{idx}: Duplicate enabled mapping for currency <b>{currency}</b>."
+				)
+			else:
+				seen_enabled_currencies.add(currency)
+
+		for pl_name, purpose, label in (
+			(buying_pl, "buying", "Buying Price List"),
+			(selling_pl, "selling", "Selling Price List"),
+		):
+			if not pl_name:
+				errors.append(f"Currency Price Lists Row #{idx}: {label} is required.")
+				continue
+			if not frappe.db.exists("Price List", pl_name):
+				errors.append(
+					f"Currency Price Lists Row #{idx}: {label} <b>{pl_name}</b> does not exist."
+				)
+				continue
+			rec = frappe.db.get_value(
+				"Price List",
+				pl_name,
+				["currency", "buying", "selling", "enabled"],
+				as_dict=True,
+			)
+			if enabled and not cint(rec.get("enabled")):
+				errors.append(
+					f"Currency Price Lists Row #{idx}: {label} <b>{pl_name}</b> is disabled."
+				)
+			if not cint(rec.get(purpose)):
+				errors.append(
+					f"Currency Price Lists Row #{idx}: {label} <b>{pl_name}</b> is not enabled for {purpose}."
+				)
+			if (rec.get("currency") or "").strip() != currency:
+				errors.append(
+					f"Currency Price Lists Row #{idx}: {label} <b>{pl_name}</b> uses currency "
+					f"<b>{rec.get('currency') or 'blank'}</b>, expected <b>{currency}</b>."
+				)
 
 	return errors
 

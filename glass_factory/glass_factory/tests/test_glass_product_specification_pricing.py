@@ -391,10 +391,10 @@ class TestGlassProductSpecificationPricingIntegration(IntegrationTestCase):
 	def test_fetch_raw_sheet_rate_uses_buying_item_price(self):
 		doc = _new_spec(raw_sheet_item=RAW_SHEET_ITEM, currency="TZS", company=frappe.defaults.get_global_default("company"))
 		with patch(
-			"glass_factory.glass_factory.spec_pricing.get_item_buying_rate",
-			return_value=500,
+			"glass_factory.glass_factory.spec_pricing.lookup_raw_sheet_buying_rate",
+			return_value=(500.0, "Standard Buying TZS"),
 		):
-			rate = fetch_raw_sheet_rate(doc, fetch_from_item_price=True)
+			rate = fetch_raw_sheet_rate(doc, fetch_from_item_price=True, force_refresh=True)
 		self.assertEqual(rate, 500)
 
 	def test_get_spec_currency_defaults_to_usd(self):
@@ -404,15 +404,24 @@ class TestGlassProductSpecificationPricingIntegration(IntegrationTestCase):
 
 class TestGlassProductSpecificationPricingLegacyFallback(unittest.TestCase):
 	def test_legacy_area_rates_used_when_child_table_missing(self):
-		with patch(
-			"glass_factory.glass_factory.spec_pricing.frappe.get_single"
-		) as mock_get_single:
-			settings = frappe._dict(
-				operation_rates=[],
-				temper_rate_per_m2=15,
-				sandblast_rate_per_m2=0,
-				laminate_rate_per_m2=0,
-			)
-			mock_get_single.return_value = settings
-			with patch("glass_factory.glass_factory.spec_pricing.frappe.db.exists", return_value=True):
-				self.assertEqual(get_operation_rate("Temper", "USD", "Per Square Meter"), 15)
+		"""Operation rates come exclusively from enabled Glass Operation Rate child rows (0 when missing)."""
+		settings_empty = frappe._dict(operation_rates=[])
+		self.assertEqual(
+			get_operation_rate("Temper", "USD", "Per Square Meter", settings=settings_empty),
+			0,
+		)
+		settings_configured = frappe._dict(
+			operation_rates=[
+				frappe._dict(
+					operation="Temper",
+					currency="USD",
+					pricing_basis="Per Square Meter",
+					rate=15,
+					enabled=1,
+				)
+			]
+		)
+		self.assertEqual(
+			get_operation_rate("Temper", "USD", "Per Square Meter", settings=settings_configured),
+			15,
+		)

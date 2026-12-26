@@ -24,12 +24,18 @@
   "scrap_item",
   "glass_types_section",
   "allowed_glass_types",
+  "raw_sheet_defaults_section",
+  "default_sheet_length_mm",
+  "default_sheet_width_mm",
+  "column_break_sheet_defaults",
+  "default_sheet_area_m2",
   "rules_section",
   "min_remnant_area_m2",
   "min_remnant_side_mm",
   "min_chargeable_area_m2",
   "kerf_mm",
   "price_lists_section",
+  "currency_price_lists",
   "default_buying_price_list",
   "default_selling_price_list",
   "operation_rates_section",
@@ -160,6 +166,36 @@
    "label": "Allowed Glass Types"
   },
   {
+   "description": "Optional standard raw glass sheet dimensions used to prefill new raw glass sheet items and programmatic raw sheet creation when dimensions are omitted.",
+   "fieldname": "raw_sheet_defaults_section",
+   "fieldtype": "Section Break",
+   "label": "Raw Glass Sheet Defaults"
+  },
+  {
+   "description": "Standard raw sheet length in millimeters. Must be configured together with Default Sheet Width (mm).",
+   "fieldname": "default_sheet_length_mm",
+   "fieldtype": "Float",
+   "label": "Default Sheet Length (mm)"
+  },
+  {
+   "description": "Standard raw sheet width in millimeters. Must be configured together with Default Sheet Length (mm).",
+   "fieldname": "default_sheet_width_mm",
+   "fieldtype": "Float",
+   "label": "Default Sheet Width (mm)"
+  },
+  {
+   "fieldname": "column_break_sheet_defaults",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Automatically calculated from Default Sheet Length (mm) x Default Sheet Width (mm) / 1,000,000.",
+   "fieldname": "default_sheet_area_m2",
+   "fieldtype": "Float",
+   "label": "Default Sheet Area (m\u00b2)",
+   "precision": "6",
+   "read_only": 1
+  },
+  {
    "description": "Rules that control how leftover glass is classified after cutting and what minimum area is charged to customers.",
    "fieldname": "rules_section",
    "fieldtype": "Section Break",
@@ -194,20 +230,27 @@
    "label": "Kerf / Cutting Loss (mm)"
   },
   {
-   "description": "Default price lists used when no company or spec price list is configured. Raw buying cost priority: Company price list \u2192 Settings buying price list \u2192 Any buying Item Price. Raw selling price priority: Spec price list \u2192 Settings selling price list \u2192 Any selling Item Price.",
+   "description": "Configure deterministic buying and selling price lists per currency. Legacy single default price lists below remain supported when their currency matches.",
    "fieldname": "price_lists_section",
    "fieldtype": "Section Break",
    "label": "Price Lists"
   },
   {
-   "description": "Fallback buying price list for raw sheet cost lookup when the company has no buying price list configured.",
+   "description": "Authoritative per-currency mapping of raw glass Buying Price Lists and Selling Price Lists.",
+   "fieldname": "currency_price_lists",
+   "fieldtype": "Table",
+   "label": "Currency Price Lists",
+   "options": "Glass Currency Price List"
+  },
+  {
+   "description": "Legacy fallback buying price list for single-currency setups when Currency Price Lists has no enabled mapping for the requested currency.",
    "fieldname": "default_buying_price_list",
    "fieldtype": "Link",
    "label": "Default Raw Buying Price List",
    "options": "Price List"
   },
   {
-   "description": "Fallback selling price list used when a Glass Product Specification has no price list set.",
+   "description": "Legacy fallback selling price list for single-currency setups when Currency Price Lists has no enabled mapping for the requested currency.",
    "fieldname": "default_selling_price_list",
    "fieldtype": "Link",
    "label": "Default Finished Selling Price List",

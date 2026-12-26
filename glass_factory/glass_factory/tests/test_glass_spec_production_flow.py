@@ -147,7 +147,8 @@ class TestSpecProductionHelpers(unittest.TestCase):
 		)
 
 		with patch.object(job, "make_processing_job", return_value={"processing_job": "GPJ-001"}), \
-			patch("glass_factory.glass_factory.doctype.cutting_job.cutting_job.frappe.db.get_value", return_value=1), \
+			patch("glass_factory.glass_factory.doctype.cutting_job.cutting_job.movement_docstatus", return_value=1), \
+			patch("glass_factory.glass_factory.doctype.cutting_job.cutting_job.require_doc_permission"), \
 			patch.object(job, "save"):
 			result = job.start_processing()
 		self.assertEqual(result["doctype"], "Glass Processing Job")
@@ -393,23 +394,104 @@ class TestSpecProductionIntegration(IntegrationTestCase):
 		spec.delete()
 		frappe.db.commit()
 
-	def _create_spec_sales_order(self, spec):
-		company = frappe.db.get_value("Company", {"is_group": 0}, "name")
+	def _create_priced_spec_and_sales_order(self):
+		from glass_factory.glass_factory.item_resolver import ensure_item_uom_conversion
+		from glass_factory.glass_factory.operation_rates import OPERATION_PRICING_BASIS
+		from glass_factory.glass_factory.settings_validation import get_area_uom, get_operating_company
+
+		company = get_operating_company() or frappe.db.get_value("Company", {"is_group": 0}, "name")
 		customer = frappe.db.get_value("Customer", {}, "name")
 		if not company or not customer:
 			self.skipTest("Company/Customer required for Sales Order.")
-		spec.company = company
-		spec.customer = customer
-		spec.currency = frappe.db.get_value("Company", company, "default_currency")
-		spec.save()
-		spec.reload()
-		return add_spec_to_transaction(spec.name, "Sales Order")
+		currency = frappe.db.get_value("Company", company, "default_currency") or "USD"
+		area_uom = get_area_uom()
+		ensure_item_uom_conversion(RAW_SHEET_ITEM, area_uom, flt(1 / 7.2225, 9))
 
-	def test_cutting_job_pulls_spec_generated_sales_order_item(self):
-		spec = _insert_full_spec()
+		buy_pl = f"GF-PROD-BUY-{currency}"
+		sell_pl = f"GF-PROD-SELL-{currency}"
+		for pl_name, is_buy, is_sell in ((buy_pl, 1, 0), (sell_pl, 0, 1)):
+			if not frappe.db.exists("Price List", pl_name):
+				frappe.get_doc(
+					{
+						"doctype": "Price List",
+						"price_list_name": pl_name,
+						"currency": currency,
+						"buying": is_buy,
+						"selling": is_sell,
+						"enabled": 1,
+					}
+				).insert(ignore_permissions=True)
+		if not frappe.db.exists("Item Price", {"item_code": RAW_SHEET_ITEM, "price_list": buy_pl, "buying": 1, "currency": currency}):
+			frappe.get_doc(
+				{
+					"doctype": "Item Price",
+					"item_code": RAW_SHEET_ITEM,
+					"price_list": buy_pl,
+					"currency": currency,
+					"uom": "Nos",
+					"buying": 1,
+					"selling": 0,
+					"price_list_rate": 500.0,
+				}
+			).insert(ignore_permissions=True)
+		if not frappe.db.exists("Item Price", {"item_code": RAW_SHEET_ITEM, "price_list": sell_pl, "selling": 1, "currency": currency, "uom": area_uom}):
+			frappe.get_doc(
+				{
+					"doctype": "Item Price",
+					"item_code": RAW_SHEET_ITEM,
+					"price_list": sell_pl,
+					"currency": currency,
+					"uom": area_uom,
+					"buying": 0,
+					"selling": 1,
+					"price_list_rate": 120.0,
+				}
+			).insert(ignore_permissions=True)
+
+		settings = frappe.get_single("Glass Factory Settings")
+		settings.default_buying_price_list = buy_pl
+		settings.default_selling_price_list = sell_pl
+		existing = {(r.operation, r.currency, r.pricing_basis): r for r in (settings.get("operation_rates") or [])}
+		for op, basis in OPERATION_PRICING_BASIS.items():
+			row = existing.get((op, currency, basis))
+			if row:
+				if flt(row.rate) <= 0:
+					row.rate = 10.0
+				if flt(row.cost_rate) <= 0:
+					row.cost_rate = 5.0
+					row.cost_rate_set = 1
+				row.enabled = 1
+			else:
+				settings.append(
+					"operation_rates",
+					{
+						"operation": op,
+						"currency": currency,
+						"pricing_basis": basis,
+						"rate": 10.0,
+						"cost_rate": 5.0,
+						"cost_rate_set": 1,
+						"enabled": 1,
+					},
+				)
+		settings.save(ignore_permissions=True)
+
+		spec = _insert_full_spec(
+			company=company,
+			customer=customer,
+			currency=currency,
+			price_list=sell_pl,
+			skip_pricing_setup=True,
+		)
+		spec.refresh_pricing()
+		spec.reload()
 		spec.generate_items()
 		spec.reload()
-		result = self._create_spec_sales_order(spec)
+		result = add_spec_to_transaction(spec.name, "Sales Order")
+		return spec, result
+
+	def test_cutting_job_pulls_spec_generated_sales_order_item(self):
+		spec, result = self._create_priced_spec_and_sales_order()
 		so = frappe.get_doc("Sales Order", result["name"])
 		so_item = so.items[0]
 		self.assertEqual(cint(so_item.gf_from_glass_specification), 1)
@@ -432,10 +514,7 @@ class TestSpecProductionIntegration(IntegrationTestCase):
 		frappe.db.commit()
 
 	def test_cutting_job_pulls_spec_row_without_gf_is_glass_item(self):
-		spec = _insert_full_spec()
-		spec.generate_items()
-		spec.reload()
-		result = self._create_spec_sales_order(spec)
+		spec, result = self._create_priced_spec_and_sales_order()
 		so = frappe.get_doc("Sales Order", result["name"])
 		frappe.db.set_value("Sales Order Item", so.items[0].name, "gf_is_glass_item", 0, update_modified=False)
 		so.reload()
@@ -453,17 +532,39 @@ class TestSpecProductionIntegration(IntegrationTestCase):
 		frappe.db.commit()
 
 	def test_make_processing_job_from_spec_pieces(self):
-		spec = _insert_full_spec()
-		spec.generate_items()
-		spec.reload()
-		result = self._create_spec_sales_order(spec)
+		spec, result = self._create_priced_spec_and_sales_order()
 		so = frappe.get_doc("Sales Order", result["name"])
 		so.submit()
+
+		raw_wh = frappe.db.get_single_value("Glass Factory Settings", "raw_warehouse")
+		batch = frappe.get_doc({"doctype": "Batch", "batch_id": f"GF-PF-{frappe.generate_hash(length=6)}", "item": RAW_SHEET_ITEM}).insert(ignore_permissions=True)
+		receipt = frappe.get_doc(
+			{
+				"doctype": "Stock Entry",
+				"stock_entry_type": "Material Receipt",
+				"company": so.company,
+				"items": [
+					{
+						"item_code": RAW_SHEET_ITEM,
+						"t_warehouse": raw_wh,
+						"qty": 1,
+						"basic_rate": 500.0,
+						"batch_no": batch.name,
+						"use_serial_batch_fields": 1,
+					}
+				],
+			}
+		).insert(ignore_permissions=True)
+		receipt.submit()
+
 		job = make_cutting_job(so.name)
+		job.source_sheets[0].batch_no = batch.name
 		if not job.name:
 			job.insert(ignore_permissions=True)
 		job.submit()
-		job.db_set("status", "Cut Stock Posted")
+		job.create_repack_stock_entry()
+		r1 = job.submit_repack_stock_entry()
+		job.reload()
 
 		proc_result = job.make_processing_job()
 		processing = frappe.get_doc("Glass Processing Job", proc_result["processing_job"])
@@ -477,7 +578,14 @@ class TestSpecProductionIntegration(IntegrationTestCase):
 		self.assertIn("Temper", labels)
 
 		_cancel_and_delete("Glass Processing Job", processing.name)
-		_cancel_and_delete("Cutting Job", job.name)
+		frappe.db.set_value("Cutting Job", job.name, "linked_stock_entry", None)
+		for dt, nm in (("Stock Entry", r1["stock_entry"]), ("Cutting Job", job.name), ("Stock Entry", receipt.name)):
+			if frappe.db.exists(dt, nm):
+				d = frappe.get_doc(dt, nm)
+				if d.docstatus == 1:
+					d.flags.ignore_links = True
+					d.cancel()
+				frappe.delete_doc(dt, nm, force=True, ignore_permissions=True)
 		so.cancel()
 		spec.delete()
 		frappe.db.commit()
@@ -510,7 +618,9 @@ class TestSpecProductionIntegration(IntegrationTestCase):
 			"qty": 1,
 			"process_polish": 1,
 		})
-		quotation.append("items", {"qty": 0})
+		from glass_factory.glass_factory.quotation_glass import sync_glass_pieces_to_items
+
+		sync_glass_pieces_to_items(quotation)
 		quotation.save()
 		self.assertTrue(quotation.items[0].gf_is_glass_item)
 		self.assertEqual(cint(quotation.items[0].gf_from_glass_specification), 0)

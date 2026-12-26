@@ -123,6 +123,7 @@ class TestSettingsLayout(IntegrationTestCase):
 		self.assertEqual(field.fieldtype, "Currency")
 
 	def test_deprecated_fixed_rate_fields_are_hidden(self):
+		"""Deprecated flat per-m² rate fields were removed in favor of the operation_rates child table."""
 		meta = frappe.get_meta("Glass Factory Settings")
 		deprecated = [
 			"polish_rate_per_m2",
@@ -135,10 +136,13 @@ class TestSettingsLayout(IntegrationTestCase):
 		]
 		for fieldname in deprecated:
 			field = meta.get_field(fieldname)
-			self.assertIsNotNone(field, f"Field {fieldname} must still exist for backward compat")
-			self.assertTrue(field.hidden, f"Field {fieldname} should be hidden (deprecated)")
+			self.assertTrue(field is None or field.hidden, f"Field {fieldname} should be removed or hidden")
+		op_table = meta.get_field("operation_rates")
+		self.assertIsNotNone(op_table)
+		self.assertEqual(op_table.options, "Glass Operation Rate")
 
 	def test_deprecated_fixed_cost_fields_are_hidden(self):
+		"""Deprecated flat per-m² cost fields were removed in favor of Glass Operation Rate.cost_rate."""
 		meta = frappe.get_meta("Glass Factory Settings")
 		deprecated = [
 			"polish_cost_per_m2",
@@ -151,8 +155,10 @@ class TestSettingsLayout(IntegrationTestCase):
 		]
 		for fieldname in deprecated:
 			field = meta.get_field(fieldname)
-			self.assertIsNotNone(field, f"Field {fieldname} must still exist for backward compat")
-			self.assertTrue(field.hidden, f"Field {fieldname} should be hidden (deprecated)")
+			self.assertTrue(field is None or field.hidden, f"Field {fieldname} should be removed or hidden")
+		child_meta = frappe.get_meta("Glass Operation Rate")
+		self.assertIsNotNone(child_meta.get_field("cost_rate"))
+		self.assertIsNotNone(child_meta.get_field("cost_rate_set"))
 
 	def test_operation_rates_section_exists_and_has_correct_label(self):
 		meta = frappe.get_meta("Glass Factory Settings")

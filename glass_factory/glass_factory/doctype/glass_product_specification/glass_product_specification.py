@@ -70,15 +70,101 @@ REFRESH_PRICING_REQUIRED_FIELDS = (
 
 class GlassProductSpecification(Document):
     def validate(self):
-        self.pull_from_raw_sheet_item()
+        if self.docstatus != 1:
+            self._handle_pricing_context_changes()
+            self.pull_from_raw_sheet_item()
         self._validate_glass_dimensions()
         self.calculate_area()
         self.validate_counts()
         self.validate_primary_design_attachment()
         self.update_item_code_preview()
         self.build_technical_summary()
-        self.calculate_pricing()
+        if self.docstatus != 1:
+            self.calculate_pricing()
         self._check_regeneration_required()
+
+    def _handle_pricing_context_changes(self):
+        """Clear stale cached rates, enforce cost authority, and clear incompatible overrides."""
+        from glass_factory.glass_factory.authorization import can_view_costs
+
+        before = self.get_doc_before_save() if not self.is_new() else None
+        if before is None and not self.is_new() and self.name and frappe.db.exists(self.doctype, self.name):
+            before = frappe.db.get_value(
+                self.doctype,
+                self.name,
+                [
+                    "currency",
+                    "raw_sheet_item",
+                    "price_list",
+                    "customer",
+                    "raw_sheet_rate_per_piece",
+                    "manual_selling_rate_per_m2",
+                ],
+                as_dict=True,
+            )
+        new_currency = get_spec_currency(self)
+
+        currency_changed = bool(
+            before and before.get("currency") and self.get("currency") and before.get("currency") != self.get("currency")
+        )
+        raw_item_changed = bool(before and before.get("raw_sheet_item") != self.get("raw_sheet_item"))
+        price_list_changed = bool(before and before.get("price_list") != self.get("price_list"))
+        customer_changed = bool(before and before.get("customer") != self.get("customer"))
+
+        # Prevent unauthorized users from tampering with server-authoritative raw buying cost
+        if not can_view_costs():
+            if before and not currency_changed and not raw_item_changed:
+                self.raw_sheet_rate_per_piece = flt(before.get("raw_sheet_rate_per_piece"))
+            else:
+                self.raw_sheet_rate_per_piece = 0
+
+        # Also detect operation rows left over from a different currency (e.g., mutated in memory)
+        op_currency_mismatch = any(
+            (row.get("currency") or "").strip() and (row.get("currency") or "").strip() != new_currency
+            for row in (self.get("operation_pricing") or [])
+        )
+
+        if currency_changed or op_currency_mismatch:
+            self.raw_sheet_rate_per_piece = 0
+            self.raw_selling_rate_per_m2 = 0
+            # Never silently reinterpret a manual selling override from another currency
+            if currency_changed:
+                self.manual_selling_rate_per_m2 = 0
+                self.price_override = 0
+            if self.get("price_list"):
+                pl_currency = frappe.db.get_value("Price List", self.price_list, "currency")
+                if pl_currency and pl_currency != new_currency:
+                    from glass_factory.glass_factory.price_lists import resolve_selling_price_list
+
+                    self.price_list = (
+                        resolve_selling_price_list(
+                            new_currency,
+                            company=self.get("company"),
+                            throw_if_missing=False,
+                        )
+                        or ""
+                    )
+            if self.get("operation_pricing"):
+                build_operation_pricing_rows(self, reset_overrides=True)
+        else:
+            if raw_item_changed:
+                self.raw_sheet_rate_per_piece = 0
+                self.raw_selling_rate_per_m2 = 0
+            elif price_list_changed or customer_changed:
+                self.raw_selling_rate_per_m2 = 0
+
+        # Auto-populate selling price_list from explicit currency mapping when blank on draft
+        if not self.get("price_list") and self.get("currency") and frappe.db.exists("DocType", "Glass Factory Settings"):
+            settings = frappe.get_single("Glass Factory Settings")
+            from glass_factory.glass_factory.price_lists import _get_currency_mappings
+
+            mapped = [
+                row
+                for row in _get_currency_mappings(settings)
+                if cint(row.get("enabled")) and (row.get("currency") or "").strip() == new_currency
+            ]
+            if len(mapped) == 1 and mapped[0].get("selling_price_list"):
+                self.price_list = mapped[0].get("selling_price_list")
 
     def before_submit(self):
         self._validate_submit_prerequisites()
@@ -102,6 +188,10 @@ class GlassProductSpecification(Document):
             frappe.throw("Generation status must be Generated before submit.")
 
     def _validate_refresh_pricing_prerequisites(self):
+        # Allow explicit currency mapping to supply price_list if blank
+        if not self.get("price_list") and self.get("currency"):
+            self._handle_pricing_context_changes()
+
         for fieldname in REFRESH_PRICING_REQUIRED_FIELDS:
             if not self.get(fieldname):
                 frappe.throw(f"{self.meta.get_label(fieldname)} is required before refreshing pricing.")
@@ -109,28 +199,38 @@ class GlassProductSpecification(Document):
         if flt(self.get("qty")) <= 0:
             frappe.throw(f"{self.meta.get_label('qty')} must be greater than zero.")
 
-        self.pull_from_raw_sheet_item()
+        self._handle_pricing_context_changes()
+        self.pull_from_raw_sheet_item(force_price_lookup=True)
         self._validate_glass_dimensions()
         self.calculate_area()
 
         if flt(self.raw_sheet_area_m2) <= 0:
             frappe.throw("Raw Sheet Area m² must be greater than zero.")
 
-        if flt(self.raw_sheet_rate_per_piece) <= 0:
-            self.fetch_raw_sheet_rate(fetch_from_item_price=True)
-        if flt(self.raw_sheet_rate_per_piece) <= 0:
-            frappe.throw(
-                "Missing buying Item Price for the raw sheet item. Configure a buying price before refreshing pricing."
-            )
+        # Always resolve and validate the selling price list for the current currency
+        currency = get_spec_currency(self)
+        from glass_factory.glass_factory.price_lists import resolve_selling_price_list
 
-        if flt(self.raw_selling_rate_per_m2) <= 0:
-            self.fetch_raw_selling_rate_per_m2(throw_if_missing=True)
+        self.price_list = resolve_selling_price_list(
+            currency,
+            explicit_price_list=self.price_list,
+            company=self.company,
+            throw_if_missing=True,
+        )
+
+        # Always refresh authoritative raw buying price from the configured buying Price List
+        self.raw_sheet_rate_per_piece = 0
+        self.fetch_raw_sheet_rate(fetch_from_item_price=True, force_refresh=True, throw_if_missing=True)
+
+        # Always refresh authoritative raw selling price per m² from the resolved selling Price List
+        self.raw_selling_rate_per_m2 = 0
+        self.fetch_raw_selling_rate_per_m2(throw_if_missing=True)
 
         build_operation_pricing_rows(self)
         for row in self.get("operation_pricing") or []:
             if flt(row.rate) <= 0:
                 frappe.throw(
-                    f"Missing operation rate for {row.operation}. Configure it in Glass Factory Settings."
+                    f"Missing operation rate for {row.operation} in {currency}. Configure it in Glass Factory Settings."
                 )
 
     def _has_valid_pricing(self) -> bool:
@@ -189,16 +289,26 @@ class GlassProductSpecification(Document):
 
         calculate_final_pricing(self)
 
-    def fetch_raw_sheet_rate(self, *, fetch_from_item_price: bool = False):
-        rate = fetch_raw_sheet_rate(self, fetch_from_item_price=fetch_from_item_price)
-        if rate > 0:
+    def fetch_raw_sheet_rate(
+        self,
+        *,
+        fetch_from_item_price: bool = False,
+        force_refresh: bool = False,
+        throw_if_missing: bool = False,
+    ):
+        rate = fetch_raw_sheet_rate(
+            self,
+            fetch_from_item_price=fetch_from_item_price,
+            force_refresh=force_refresh,
+            throw_if_missing=throw_if_missing,
+        )
+        if rate > 0 or force_refresh:
             self.raw_sheet_rate_per_piece = rate
         return rate
 
     def fetch_raw_selling_rate_per_m2(self, *, throw_if_missing: bool = False):
         rate = fetch_raw_selling_rate_per_m2(self, throw_if_missing=throw_if_missing)
-        if rate > 0:
-            self.raw_selling_rate_per_m2 = rate
+        self.raw_selling_rate_per_m2 = rate if rate > 0 else 0
         return rate
 
     def calculate_area(self):
@@ -208,13 +318,17 @@ class GlassProductSpecification(Document):
         self.area_m2 = flt((length * width) / 1_000_000, 6) if length > 0 and width > 0 else 0
         self.total_area_m2 = flt(self.area_m2 * qty, 6)
 
-    def pull_from_raw_sheet_item(self):
+    def pull_from_raw_sheet_item(self, *, force_price_lookup: bool = False):
+        if self.docstatus == 1 and not cint(self.allow_regeneration):
+            return
+
         if not self.raw_sheet_item:
             self.glass_type = ""
             self.thickness_mm = 0
             self.raw_sheet_length_mm = 0
             self.raw_sheet_width_mm = 0
             self.raw_sheet_area_m2 = 0
+            self.raw_sheet_rate_per_piece = 0
             self.raw_selling_rate_per_m2 = 0
             return
 
@@ -240,16 +354,26 @@ class GlassProductSpecification(Document):
             flt((length * width) / 1_000_000, 6) if length > 0 and width > 0 else 0
         )
 
-        rate = fetch_raw_sheet_rate(self, fetch_from_item_price=True)
-        if rate > 0:
+        try:
+            rate = fetch_raw_sheet_rate(
+                self,
+                fetch_from_item_price=True,
+                force_refresh=force_price_lookup,
+                throw_if_missing=False,
+            )
+        except frappe.ValidationError:
+            rate = 0
+        if rate > 0 or force_price_lookup:
             self.raw_sheet_rate_per_piece = rate
 
         # Selling is priced per m² directly from Item Price (UOM = Square Meter).
-        # No fallback to a per-sheet selling price; leave 0 here and let
-        # refresh_pricing() raise a clear error when it is required.
-        selling_rate = fetch_raw_selling_rate_per_m2(self)
-        if selling_rate > 0:
-            self.raw_selling_rate_per_m2 = selling_rate
+        # Never leave a stale selling rate when switching raw item / price list / currency.
+        try:
+            selling_rate = fetch_raw_selling_rate_per_m2(self, throw_if_missing=False)
+        except frappe.ValidationError:
+            selling_rate = 0
+        if selling_rate > 0 or force_price_lookup:
+            self.raw_selling_rate_per_m2 = selling_rate if selling_rate > 0 else 0
 
     def validate_counts(self):
         for fieldname in ("hole_count", "special_hole_count", "slot_count", "special_slot_count"):
@@ -354,7 +478,9 @@ class GlassProductSpecification(Document):
 
     @frappe.whitelist()
     def refresh_preview(self):
-        self.pull_from_raw_sheet_item()
+        if self.docstatus != 1:
+            self._handle_pricing_context_changes()
+            self.pull_from_raw_sheet_item(force_price_lookup=True)
         self.calculate_area()
         self.update_item_code_preview()
         self.build_technical_summary()
@@ -368,12 +494,13 @@ class GlassProductSpecification(Document):
             "raw_sheet_length_mm": self.get("raw_sheet_length_mm"),
             "raw_sheet_width_mm": self.get("raw_sheet_width_mm"),
             "raw_sheet_area_m2": self.get("raw_sheet_area_m2"),
-            "raw_sheet_rate_per_piece": flt(self.get("raw_sheet_rate_per_piece")),
             "raw_selling_rate_per_m2": flt(self.get("raw_selling_rate_per_m2")),
+            "price_list": self.get("price_list"),
             "item_code_preview": self.get("item_code_preview"),
             "operation_code_preview": self.get("operation_code_preview"),
             "technical_summary": self.get("technical_summary"),
         }
+        # pricing_result() is the single authority that strips internal cost keys for non-cost-viewers.
         result.update(pricing_result(self))
         return result
 

@@ -31,7 +31,9 @@ def _full_spec_kwargs(**overrides):
 
 
 def _insert_full_spec(**overrides):
-	doc = _new_spec(**_full_spec_kwargs(currency="USD", **overrides))
+	kwargs = dict(overrides)
+	kwargs.setdefault("currency", "USD")
+	doc = _new_spec(**_full_spec_kwargs(**kwargs))
 	doc.insert()
 	if not overrides.get("skip_pricing_setup"):
 		doc.raw_sheet_rate_per_piece = flt(overrides.get("raw_sheet_rate_per_piece") or 100)
@@ -148,8 +150,12 @@ class TestGlassProductSpecificationItems(IntegrationTestCase):
 		if not frappe.db.exists("Item", final_code):
 			self.skipTest("Final sample Item is not installed on this site.")
 
-		doc = _new_spec(raw_sheet_item=final_code)
+		doc = _new_spec(raw_sheet_item=final_code, currency="USD")
 		doc.insert()
+		doc.raw_sheet_rate_per_piece = 100
+		doc.raw_selling_rate_per_m2 = 120
+		doc.save()
+		doc.reload()
 		with self.assertRaises(frappe.ValidationError) as ctx:
 			doc.generate_items()
 		self.assertIn("Raw Sheet Item must be a Glass Raw Sheet item.", str(ctx.exception))

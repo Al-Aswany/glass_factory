@@ -44,7 +44,9 @@ class TestQuotationGlassSave(IntegrationTestCase):
 			"qty": 1,
 			"process_polish": 1,
 		})
-		doc.append("items", {"qty": 0})
+		from glass_factory.glass_factory.quotation_glass import sync_glass_pieces_to_items
+
+		sync_glass_pieces_to_items(doc)
 
 		doc.save()
 		self.assertEqual(len(doc.items), 1)

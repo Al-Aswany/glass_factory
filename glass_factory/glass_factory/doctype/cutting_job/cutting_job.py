@@ -23,7 +23,7 @@ from glass_factory.glass_factory.authorization import (
 	require_stock_movement_authority,
 )
 from glass_factory.glass_factory.selling_uom import row_pieces, sales_order_item_pieces
-from glass_factory.glass_factory.settings_validation import get_raw_warehouse
+from glass_factory.glass_factory.settings_validation import assert_operating_company, get_raw_warehouse
 from glass_factory.glass_factory.stock_movements import (
 	CUTTING_FLOW,
 	assert_job_cancel_allowed,
@@ -39,6 +39,7 @@ from glass_factory.glass_factory.stock_posting import build_cutting_repack
 class CuttingJob(Document):
 	def validate(self):
 		self._validate_sales_orders()
+		self._validate_company_consistency()
 		self._validate_pieces()
 		self._validate_assignment_limits()
 		self._validate_source_sheets()
@@ -183,7 +184,8 @@ class CuttingJob(Document):
 			return {"message": "Glass Processing Job opened.", "processing_job": existing}
 		job = frappe.new_doc("Glass Processing Job")
 		job.cutting_job = self.name
-		job.company = job.company or self.company
+		if self.company:
+			job.company = self.company
 		job.status = "Ready for Processing"
 		for piece in self.pieces:
 			qty = flt(piece.get("qty_cut") or piece.get("qty_required"))
@@ -257,6 +259,62 @@ class CuttingJob(Document):
 			seen.add(row.sales_order)
 			if frappe.db.get_value("Sales Order", row.sales_order, "docstatus") != 1:
 				frappe.throw(f"Sales Order {row.sales_order} must be submitted.")
+
+	def _validate_company_consistency(self):
+		so_companies: dict[str, str] = {}
+		for row in self.get("sales_orders") or []:
+			if not row.sales_order:
+				continue
+			so_company = frappe.db.get_value("Sales Order", row.sales_order, "company")
+			if so_company:
+				so_companies[row.sales_order] = so_company
+
+		for row in self.get("pieces") or []:
+			if row.sales_order and row.sales_order not in so_companies:
+				so_company = frappe.db.get_value("Sales Order", row.sales_order, "company")
+				if so_company:
+					so_companies[row.sales_order] = so_company
+
+		unique_so_companies = set(so_companies.values())
+		if len(unique_so_companies) > 1:
+			frappe.throw(
+				"Cannot combine Sales Orders from different companies in one Cutting Job: "
+				+ ", ".join(sorted(unique_so_companies))
+				+ "."
+			)
+
+		if unique_so_companies:
+			source_company = next(iter(unique_so_companies))
+			assert_operating_company(source_company, context="Cutting Job")
+			if not self.company:
+				self.company = source_company
+			elif self.company != source_company:
+				frappe.throw(
+					f"Cutting Job company {self.company} does not match linked Sales Order company {source_company}."
+				)
+		elif self.company:
+			assert_operating_company(self.company, context=f"Cutting Job {self.name or ''}".strip())
+
+		if not self.company:
+			return
+
+		for row in self.get("source_sheets") or []:
+			if row.warehouse:
+				wh_company = frappe.db.get_value("Warehouse", row.warehouse, "company")
+				if wh_company and wh_company != self.company:
+					frappe.throw(
+						f"Source sheet row {row.idx}: warehouse {row.warehouse} belongs to company {wh_company}, "
+						f"not Cutting Job company {self.company}."
+					)
+
+		for row in self.get("pieces") or []:
+			if row.target_warehouse:
+				wh_company = frappe.db.get_value("Warehouse", row.target_warehouse, "company")
+				if wh_company and wh_company != self.company:
+					frappe.throw(
+						f"Piece row {row.idx}: target warehouse {row.target_warehouse} belongs to company {wh_company}, "
+						f"not Cutting Job company {self.company}."
+					)
 
 	def _validate_pieces(self):
 		for row in self.get("pieces") or []:
@@ -384,6 +442,7 @@ def make_cutting_job(source_name, target_doc=None):
 		frappe.throw("Sales Order must be submitted before creating a Cutting Job.")
 	if not sales_order_has_glass_production_items(source):
 		frappe.throw("Sales Order has no glass items.")
+	assert_operating_company(source.company, context=f"Sales Order {source.name}")
 	require_doctype_permission(
 		"Cutting Job",
 		"create",
@@ -393,10 +452,17 @@ def make_cutting_job(source_name, target_doc=None):
 
 	if target_doc:
 		job = frappe.get_doc(frappe.parse_json(target_doc))
+		if job.company and source.company and job.company != source.company:
+			frappe.throw(
+				f"Cannot add Sales Order {source.name} (company {source.company}) "
+				f"to Cutting Job for company {job.company}."
+			)
+		job.company = job.company or source.company
 	else:
 		job = frappe.new_doc("Cutting Job")
+		# Always inherit the authoritative Sales Order company rather than Global Defaults.
+		job.company = source.company
 
-	job.company = job.company or source.company
 	job.status = job.status or "Draft"
 
 	if not any(link.sales_order == source.name for link in job.get("sales_orders") or []):

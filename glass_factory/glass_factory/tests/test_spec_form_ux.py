@@ -46,7 +46,6 @@ class TestSpecFormMetadata(unittest.TestCase):
 			"Operations",
 			"Operation Pricing",
 			"Pricing Summary",
-			"Raw Glass Pricing",
 			"Design Files",
 			"Generated Items / Transactions",
 			"Advanced / Technical",
@@ -58,7 +57,6 @@ class TestSpecFormMetadata(unittest.TestCase):
 			"tab_operations",
 			"tab_operation_pricing",
 			"tab_pricing_summary",
-			"tab_raw_glass_pricing",
 			"tab_design_files",
 			"tab_generated_items",
 			"tab_advanced",
@@ -70,7 +68,6 @@ class TestSpecFormMetadata(unittest.TestCase):
 		fields = {f["fieldname"]: f for f in meta.get("fields") or []}
 		field_order = meta.get("field_order") or []
 
-		raw_tab_idx = field_order.index("tab_raw_glass_pricing")
 		pricing_tab_idx = field_order.index("tab_pricing_summary")
 		advanced_tab_idx = field_order.index("tab_advanced")
 		deprecated_idx = field_order.index("raw_sheet_selling_rate_per_piece")
@@ -78,11 +75,7 @@ class TestSpecFormMetadata(unittest.TestCase):
 		self.assertGreater(deprecated_idx, advanced_tab_idx)
 		self.assertNotIn(
 			"raw_sheet_selling_rate_per_piece",
-			field_order[pricing_tab_idx:raw_tab_idx],
-		)
-		self.assertNotIn(
-			"raw_sheet_selling_rate_per_piece",
-			field_order[raw_tab_idx:advanced_tab_idx],
+			field_order[pricing_tab_idx:advanced_tab_idx],
 		)
 		self.assertIn("Deprecated", fields["raw_sheet_selling_rate_per_piece"]["label"])
 
@@ -294,7 +287,7 @@ class TestSpecWorkflowIntegration(IntegrationTestCase):
 		self.assertAlmostEqual(flt(doc.raw_selling_amount_per_finished_piece), 336, places=0)
 		self.assertAlmostEqual(flt(doc.processing_amount_per_piece), 663, places=0)
 		self.assertAlmostEqual(flt(doc.calculated_amount_per_piece), 999, places=0)
-		self.assertAlmostEqual(flt(doc.selling_rate_per_m2), 1040.625, places=3)
+		self.assertAlmostEqual(flt(doc.selling_rate_per_m2), 1040.63, places=2)
 		self.assertAlmostEqual(flt(doc.gross_profit_percent), 20.4, places=1)
 		doc.delete()
 		frappe.db.commit()

@@ -519,51 +519,91 @@ class TestFetchRawSheetSellingRate(IntegrationTestCase):
         if not frappe.db.exists("Item", RAW_SHEET_ITEM):
             raise unittest.SkipTest("Sample raw sheet item not installed.")
 
+    def _ensure_selling_price_list(self, name: str, currency: str = "USD") -> str:
+        if frappe.db.exists("Price List", name):
+            return name
+        pl = frappe.get_doc(
+            {
+                "doctype": "Price List",
+                "price_list_name": name,
+                "currency": currency,
+                "selling": 1,
+                "buying": 0,
+                "enabled": 1,
+            }
+        )
+        pl.insert(ignore_permissions=True)
+        return pl.name
+
     def test_missing_selling_price_returns_zero(self):
         """Test 5 (integration): No selling Item Price → returns 0, no crash."""
+        pl_name = self._ensure_selling_price_list("GF-UX-Empty-Selling-USD", "USD")
         spec = frappe._dict(
             raw_sheet_item=RAW_SHEET_ITEM,
             currency="USD",
-            price_list=None,
+            price_list=pl_name,
             company=None,
         )
-        with patch(
-            "glass_factory.glass_factory.piece_pricing.frappe.db.get_value",
-            return_value=None,
-        ):
-            rate = fetch_raw_selling_rate_per_m2(spec)
+        rate = fetch_raw_selling_rate_per_m2(spec)
         self.assertEqual(rate, 0)
 
     def test_missing_selling_price_throws_when_required(self):
         """refresh_pricing()-style strict lookup raises a clear error when nothing is found."""
+        pl_name = self._ensure_selling_price_list("GF-UX-Empty-Selling-USD", "USD")
         spec = frappe._dict(
             raw_sheet_item=RAW_SHEET_ITEM,
             currency="USD",
-            price_list="Standard Selling",
+            price_list=pl_name,
             company=None,
         )
-        with patch(
-            "glass_factory.glass_factory.piece_pricing.frappe.db.get_value",
-            return_value=None,
-        ):
-            with self.assertRaises(frappe.ValidationError) as ctx:
-                fetch_raw_selling_rate_per_m2(spec, throw_if_missing=True)
+        with self.assertRaises(frappe.ValidationError) as ctx:
+            fetch_raw_selling_rate_per_m2(spec, throw_if_missing=True)
         self.assertIn("Missing selling Item Price", str(ctx.exception))
+
+    def test_nonexistent_price_list_is_rejected(self):
+        """Explicitly selected nonexistent Price List must be rejected instead of silently bypassed."""
+        spec = frappe._dict(
+            raw_sheet_item=RAW_SHEET_ITEM,
+            currency="USD",
+            price_list="GF-NONEXISTENT-PRICE-LIST-999",
+            company=None,
+        )
+        with self.assertRaises(frappe.ValidationError) as ctx:
+            fetch_raw_selling_rate_per_m2(spec, throw_if_missing=True)
+        self.assertIn("does not exist", str(ctx.exception))
 
     def test_selling_rate_fetched_from_price_list(self):
         """Test 2 (integration): Selling Item Price (UOM = Square Meter) in spec price_list is fetched."""
-        spec = frappe._dict(
-            raw_sheet_item=RAW_SHEET_ITEM,
-            currency="USD",
-            price_list="Standard Selling",
-            company=None,
-        )
-        with patch(
-            "glass_factory.glass_factory.piece_pricing.frappe.db.get_value",
-            return_value=250,
-        ):
+        from glass_factory.glass_factory.item_resolver import ensure_item_uom_conversion
+        from glass_factory.glass_factory.settings_validation import get_area_uom
+
+        pl_name = self._ensure_selling_price_list("GF-UX-Valid-Selling-USD", "USD")
+        area_uom = get_area_uom()
+        ensure_item_uom_conversion(RAW_SHEET_ITEM, area_uom, flt(1 / 7.2225, 9))
+        frappe.db.savepoint("test_fetch_selling_rate")
+        try:
+            frappe.get_doc(
+                {
+                    "doctype": "Item Price",
+                    "item_code": RAW_SHEET_ITEM,
+                    "price_list": pl_name,
+                    "currency": "USD",
+                    "uom": area_uom,
+                    "selling": 1,
+                    "buying": 0,
+                    "price_list_rate": 250.0,
+                }
+            ).insert(ignore_permissions=True)
+            spec = frappe._dict(
+                raw_sheet_item=RAW_SHEET_ITEM,
+                currency="USD",
+                price_list=pl_name,
+                company=None,
+            )
             rate = fetch_raw_selling_rate_per_m2(spec)
-        self.assertEqual(rate, 250)
+            self.assertEqual(rate, 250.0)
+        finally:
+            frappe.db.rollback(save_point="test_fetch_selling_rate")
 
     def test_raw_sheet_item_remains_non_sales_item(self):
         """Test 4: Raw sheet item must remain is_sales_item=0."""
@@ -616,6 +656,7 @@ class TestRefreshPricingIntegration(IntegrationTestCase):
             _refresh_pricing_context,
         )
 
+        overrides.setdefault("price_list", PRICING_UX_SELLING_PRICE_LIST)
         return _new_spec(**_refresh_pricing_context(**overrides))
 
     def test_refresh_pricing_builds_operation_pricing_rows(self):
@@ -794,7 +835,7 @@ class TestCompatibilitySpec(IntegrationTestCase):
         frappe.db.commit()
 
     def test_add_to_quotation_uses_rate_per_piece(self):
-        """Test 22: Add to Quotation uses final item and rate_per_piece."""
+        """Test 22: Add to Quotation bills finished glass in area UOM with selling_rate_per_m2 so line amount matches rate_per_piece."""
         from glass_factory.glass_factory.tests.test_glass_product_specification_items import (
             _insert_full_spec,
         )
@@ -810,14 +851,15 @@ class TestCompatibilitySpec(IntegrationTestCase):
         from glass_factory.glass_factory.spec_transaction import map_spec_to_transaction_row
         row = map_spec_to_transaction_row(doc)
         self.assertEqual(row["item_code"], doc.final_item_code)
-        self.assertAlmostEqual(row["rate"], flt(doc.rate_per_piece), places=2)
-        self.assertAlmostEqual(row["qty"], flt(doc.qty) or 1, places=2)
+        self.assertAlmostEqual(flt(row["rate"]), flt(doc.selling_rate_per_m2), places=2)
+        self.assertAlmostEqual(flt(row["qty"]), flt(doc.area_m2), places=4)
+        self.assertAlmostEqual(flt(row["qty"]) * flt(row["rate"]), flt(doc.rate_per_piece), places=2)
 
         doc.delete()
         frappe.db.commit()
 
     def test_qty_defaults_to_one_for_transaction(self):
-        """Test 22b: spec.qty=1 (default) maps to transaction qty=1."""
+        """Test 22b: spec.qty=1 (default) maps to 1 physical piece billed at its area in Square Meter."""
         from glass_factory.glass_factory.tests.test_glass_product_specification_items import (
             _insert_full_spec,
         )
@@ -827,7 +869,8 @@ class TestCompatibilitySpec(IntegrationTestCase):
 
         from glass_factory.glass_factory.spec_transaction import map_spec_to_transaction_row
         row = map_spec_to_transaction_row(doc)
-        self.assertEqual(row["qty"], 1)
+        self.assertAlmostEqual(flt(row["qty"]), flt(doc.area_m2), places=4)
+        self.assertAlmostEqual(flt(row["qty"]) * flt(row["conversion_factor"]), 1.0, places=4)
         doc.delete()
         frappe.db.commit()
 

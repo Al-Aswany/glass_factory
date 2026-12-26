@@ -23,23 +23,29 @@ def chargeable_area_m2(length_mm: float, width_mm: float) -> float:
 
 
 def get_buying_price_list(company: str | None = None, currency: str | None = None) -> str | None:
-	# 1. Company's configured buying price list
+	if currency:
+		from glass_factory.glass_factory.price_lists import resolve_buying_price_list
+
+		return resolve_buying_price_list(currency, company=company, throw_if_missing=False)
+
+	# Legacy currency-less caller path
 	if company:
 		price_list = frappe.get_cached_value("Company", company, "buying_price_list")
 		if price_list:
 			return price_list
 
-	# 2. Settings default buying price list
 	if frappe.db.exists("DocType", "Glass Factory Settings"):
 		settings_pl = frappe.db.get_single_value("Glass Factory Settings", "default_buying_price_list")
 		if settings_pl:
 			return settings_pl
 
-	# 3. Any enabled buying price list matching the currency
-	filters = {"buying": 1, "enabled": 1}
-	if currency:
-		filters["currency"] = currency
-	return frappe.db.get_value("Price List", filters, "name", order_by="creation desc")
+	compatible = frappe.get_all(
+		"Price List",
+		filters={"buying": 1, "enabled": 1},
+		pluck="name",
+		order_by="name asc",
+	)
+	return compatible[0] if len(compatible) == 1 else None
 
 
 def get_glass_rate_per_m2(item_code: str | None, price_list: str | None = None, company: str | None = None) -> float:
@@ -68,6 +74,8 @@ def get_raw_glass_selling_rate_per_m2(
 	price_list: str | None = None,
 	*,
 	currency: str | None = None,
+	pricing_date=None,
+	customer: str | None = None,
 ) -> float:
 	"""Look up a raw glass sheet's selling rate per Square Meter from Item Price.
 
@@ -80,6 +88,21 @@ def get_raw_glass_selling_rate_per_m2(
 		return 0
 
 	from glass_factory.glass_factory.settings_validation import get_area_uom
+
+	if pricing_date is not None or customer is not None:
+		from glass_factory.glass_factory.price_lists import lookup_strict_item_price
+
+		if not price_list or not currency:
+			return 0
+		return lookup_strict_item_price(
+			item_code,
+			price_list=price_list,
+			currency=currency,
+			purpose="selling",
+			uom=get_area_uom(),
+			pricing_date=pricing_date,
+			customer=customer,
+		)
 
 	filters = {"item_code": item_code, "selling": 1, "uom": get_area_uom()}
 	if price_list:
@@ -118,33 +141,38 @@ def get_item_buying_rate(
 	company: str | None = None,
 	*,
 	currency: str | None = None,
+	pricing_date=None,
+	supplier: str | None = None,
 ) -> float:
-	if not price_list and company:
+	if not price_list and (company or currency):
 		price_list = get_buying_price_list(company, currency)
 
 	if price_list:
+		if pricing_date is not None or supplier is not None:
+			from glass_factory.glass_factory.price_lists import lookup_strict_item_price
+
+			pl_currency = currency or frappe.db.get_value("Price List", price_list, "currency") or ""
+			stock_uom = (frappe.db.get_value("Item", item_code, "stock_uom") or "Nos").strip()
+			return lookup_strict_item_price(
+				item_code,
+				price_list=price_list,
+				currency=pl_currency,
+				purpose="buying",
+				uom=stock_uom,
+				pricing_date=pricing_date,
+				supplier=supplier,
+			)
+
+		filters = {"item_code": item_code, "price_list": price_list, "buying": 1}
+		if currency:
+			filters["currency"] = currency
 		rate = frappe.db.get_value(
 			"Item Price",
-			{"item_code": item_code, "price_list": price_list, "buying": 1},
+			filters,
 			"price_list_rate",
 			order_by="valid_from desc, creation desc",
 		)
-		if rate:
-			return flt(rate)
-
-	if currency:
-		rate = frappe.db.get_value(
-			"Item Price",
-			{"item_code": item_code, "buying": 1, "currency": currency},
-			"price_list_rate",
-			order_by="valid_from desc, creation desc",
-		)
-		if rate:
-			return flt(rate)
-
-	last_purchase_rate = frappe.db.get_value("Item", item_code, "last_purchase_rate")
-	if last_purchase_rate:
-		return flt(last_purchase_rate)
+		return flt(rate) if rate else 0
 
 	return 0
 

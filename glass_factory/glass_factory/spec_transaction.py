@@ -324,6 +324,11 @@ def add_spec_to_transaction(
 			frappe.throw(f"Cannot add a specification to submitted {target_doctype}.")
 		if not frappe.has_permission(target_doctype, "write", doc=doc):
 			frappe.throw(f"You do not have permission to change this {target_doctype}.", frappe.PermissionError)
+		if spec.get("company") and doc.get("company") and spec.company != doc.company:
+			frappe.throw(
+				f"Specification {spec.name} belongs to company {spec.company}, "
+				f"which does not match {target_doctype} {doc.name} company {doc.company}."
+			)
 	else:
 		from glass_factory.glass_factory.authorization import require_doctype_permission
 

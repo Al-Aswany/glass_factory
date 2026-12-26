@@ -97,9 +97,13 @@ frappe.ui.form.on("Glass Product Specification", {
 			},
 		}));
 
-		frm.set_query("price_list", () => ({
-			filters: { selling: 1, enabled: 1 },
-		}));
+		frm.set_query("price_list", () => {
+			const filters = { selling: 1, enabled: 1 };
+			if (frm.doc.currency) {
+				filters.currency = frm.doc.currency;
+			}
+			return { filters };
+		});
 	},
 
 	raw_sheet_item(frm) {
@@ -412,11 +416,16 @@ function gf_refresh_spec_pricing(frm, options = {}) {
 				]),
 				__("Final Price / Piece: {0}", [format_currency(message.rate_per_piece, currency)]),
 				__("Total Price: {0}", [format_currency(message.amount, currency)]),
-				__("Profit / Piece: {0} ({1}%)", [
-					format_currency(message.gross_profit_per_piece, currency),
-					flt(message.gross_profit_percent, 1),
-				]),
 			];
+
+			if (message.gross_profit_per_piece !== undefined) {
+				lines.push(
+					__("Profit / Piece: {0} ({1}%)", [
+						format_currency(message.gross_profit_per_piece, currency),
+						flt(message.gross_profit_percent, 1),
+					])
+				);
+			}
 
 			if (message.warnings && message.warnings.length) {
 				message.warnings.forEach((w) => lines.push(`<span style="color:orange">${w}</span>`));
