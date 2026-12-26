@@ -170,9 +170,29 @@ def _validate_allowed_glass_types(settings) -> list[str]:
 	return []
 
 
+def company_rename_in_progress(settings) -> str | None:
+	"""Old company name while Frappe's rename_doc re-points these settings to a renamed Company.
+
+	rename_doc renames the Company row first and then saves every Single that links to it,
+	before (or while) the company links on Warehouse and Account rows are updated. Only the
+	company name changes in that save, so ownership checks against the not-yet-updated rows
+	would wrongly block a supported Company rename.
+	"""
+	new = settings.get("company")
+	get_before = getattr(settings, "get_doc_before_save", None)
+	before = get_before() if callable(get_before) else None
+	old = before.get("company") if before else None
+	if not old or not new or old == new:
+		return None
+	if frappe.db.exists("Company", old) or not frappe.db.exists("Company", new):
+		return None
+	return old
+
+
 def _validate_warehouses(settings) -> list[str]:
 	errors: list[str] = []
 	company = settings.get("company")
+	renamed_from = company_rename_in_progress(settings)
 	owners: dict[str, str] = {}
 	for fieldname, label in WAREHOUSE_FIELDS:
 		warehouse = settings.get(fieldname)
@@ -189,7 +209,7 @@ def _validate_warehouses(settings) -> list[str]:
 
 	if company:
 		for label, owner in owners.items():
-			if owner != company:
+			if owner != company and owner != renamed_from:
 				errors.append(
 					f"{label} belongs to company <b>{owner}</b>, but the Operating Company is "
 					f"<b>{company}</b>. Use a warehouse of {company}."
@@ -598,9 +618,17 @@ def _validate_processing_cost_capitalization(settings) -> list[str]:
 	if not cint(settings.get("capitalize_processing_costs")):
 		return []
 
+	def _errors_for(company: str | None) -> list[str]:
+		errors = valuation_account_errors(settings.get("processing_cost_expense_account"), company)
+		errors.extend(_processing_cost_center_errors(settings, company))
+		return errors
+
 	company = settings.get("company") or get_operating_company()
-	errors = valuation_account_errors(settings.get("processing_cost_expense_account"), company)
-	errors.extend(_processing_cost_center_errors(settings, company))
+	errors = _errors_for(company)
+	renamed_from = company_rename_in_progress(settings)
+	if errors and renamed_from and not _errors_for(renamed_from):
+		# Mid-rename the Account and Cost Center rows may still carry the old company name.
+		return []
 	return errors
 
 
