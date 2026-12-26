@@ -29,9 +29,9 @@ class TestManualMVPContract(unittest.TestCase):
 			"sync_glass_pieces_to_items",
 			str(hooks.doc_events["Sales Order"]["before_validate"]),
 		)
-		self.assertEqual(
-			hooks.doc_events["Sales Order"]["before_submit"],
+		self.assertIn(
 			"glass_factory.glass_factory.selling_validations.validate_glass_selling_document",
+			hooks.doc_events["Sales Order"]["before_submit"],
 		)
 		self.assertIn(
 			"glass_factory.glass_factory.selling_validations.validate_delivery_note",
@@ -51,9 +51,9 @@ class TestManualMVPContract(unittest.TestCase):
 				str(hooks.doc_events[doctype]["validate"]),
 			)
 		self.assertEqual(hooks.before_install, "glass_factory.install.before_install")
-		self.assertEqual(
-			hooks.doc_events["Delivery Note"]["on_submit"],
+		self.assertIn(
 			"glass_factory.glass_factory.selling_validations.on_delivery_note_submit",
+			hooks.doc_events["Delivery Note"]["on_submit"],
 		)
 		self.assertEqual(
 			hooks.doc_events["Stock Entry"]["before_validate"],

@@ -29,6 +29,10 @@ frappe.ui.form.on("Sales Order", {
 				);
 			}
 		}
+
+		if (glass_factory && glass_factory.payment_controls) {
+			glass_factory.payment_controls.render(frm);
+		}
 	},
 
 	set_warehouse(frm) {

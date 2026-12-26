@@ -27,7 +27,10 @@ add_to_apps_screen = [
 
 # include js, css files in header of desk.html
 # app_include_css = "/assets/glass_factory/css/glass_factory.css"
-app_include_js = "/assets/glass_factory/js/gf_glass_sync.js"
+app_include_js = [
+	"/assets/glass_factory/js/gf_glass_sync.js",
+	"/assets/glass_factory/js/gf_payment_controls.js",
+]
 
 # include js, css files in header of web template
 # web_include_css = "/assets/glass_factory/css/glass_factory.css"
@@ -45,6 +48,8 @@ app_include_js = "/assets/glass_factory/js/gf_glass_sync.js"
 
 # include js in doctype views
 doctype_js = {
+	"Customer": "public/js/customer_glass.js",
+	"Delivery Note": "public/js/delivery_note_glass.js",
 	"Item": "public/js/item_glass.js",
 	"Quotation": "public/js/quotation_glass.js",
 	"Sales Order": "public/js/sales_order_glass.js",
@@ -145,6 +150,9 @@ after_install = "glass_factory.install.after_install"
 # Hook on document methods and events
 
 doc_events = {
+	"Customer": {
+		"validate": "glass_factory.glass_factory.payment_controls.validate_customer_payment_policy",
+	},
 	"Glass Product Specification": {
 		"on_update": "glass_factory.glass_factory.design_attachments.on_glass_product_specification_save",
 		"on_update_after_submit": "glass_factory.glass_factory.design_attachments.on_glass_product_specification_save",
@@ -171,11 +179,19 @@ doc_events = {
 			"glass_factory.glass_factory.selling_validations.resolve_glass_items",
 			"glass_factory.glass_factory.selling_uom.snap_stock_quantities",
 			"glass_factory.glass_factory.spec_transaction.mark_transaction_rate_overrides",
+			"glass_factory.glass_factory.payment_controls.validate_sales_order_payment_policy",
 		],
-		"before_submit": "glass_factory.glass_factory.selling_validations.validate_glass_selling_document",
+		"before_submit": [
+			"glass_factory.glass_factory.selling_validations.validate_glass_selling_document",
+			"glass_factory.glass_factory.payment_controls.snapshot_sales_order_payment_policy",
+		],
+		"on_cancel": "glass_factory.glass_factory.payment_controls.handle_sales_order_before_cancel_payment_overrides",
+		"before_update_after_submit": "glass_factory.glass_factory.payment_controls.validate_sales_order_payment_policy",
 		"on_update": "glass_factory.glass_factory.design_attachments.on_document_update_sync_design_attachments",
 	},
 	"Cutting Job": {
+		"before_submit": "glass_factory.glass_factory.payment_controls.validate_cutting_job_payment_before_submit",
+		"on_submit": "glass_factory.glass_factory.payment_controls.consume_cutting_job_payment_overrides",
 		"on_update": "glass_factory.glass_factory.design_attachments.on_document_update_sync_design_attachments",
 	},
 	"Glass Processing Job": {
@@ -187,7 +203,11 @@ doc_events = {
 			"glass_factory.glass_factory.selling_uom.snap_stock_quantities",
 			"glass_factory.glass_factory.selling_validations.validate_delivery_note",
 		],
-		"on_submit": "glass_factory.glass_factory.selling_validations.on_delivery_note_submit",
+		"before_submit": "glass_factory.glass_factory.payment_controls.validate_delivery_payment_before_submit",
+		"on_submit": [
+			"glass_factory.glass_factory.selling_validations.on_delivery_note_submit",
+			"glass_factory.glass_factory.payment_controls.consume_delivery_payment_overrides",
+		],
 		"on_cancel": "glass_factory.glass_factory.selling_validations.on_delivery_note_submit",
 	},
 	"Sales Invoice": {
@@ -196,12 +216,17 @@ doc_events = {
 			"glass_factory.glass_factory.selling_uom.snap_stock_quantities",
 			"glass_factory.glass_factory.selling_validations.validate_delivery_note",
 		],
-		"on_submit": "glass_factory.glass_factory.selling_validations.on_delivery_note_submit",
+		"before_submit": "glass_factory.glass_factory.payment_controls.validate_delivery_payment_before_submit",
+		"on_submit": [
+			"glass_factory.glass_factory.selling_validations.on_delivery_note_submit",
+			"glass_factory.glass_factory.payment_controls.consume_delivery_payment_overrides",
+		],
 		"on_cancel": "glass_factory.glass_factory.selling_validations.on_delivery_note_submit",
 	},
 	"Stock Entry": {
 		"before_validate": "glass_factory.glass_factory.stock_entry_hooks.prepare_glass_stock_entry",
 		"validate": "glass_factory.glass_factory.selling_validations.validate_stock_entry",
+		"before_submit": "glass_factory.glass_factory.payment_controls.validate_cutting_stock_entry_payment_before_submit",
 		"before_cancel": "glass_factory.glass_factory.stock_entry_hooks.before_cancel_glass_stock_entry",
 		"on_cancel": "glass_factory.glass_factory.stock_entry_hooks.on_cancel_glass_stock_entry",
 	},

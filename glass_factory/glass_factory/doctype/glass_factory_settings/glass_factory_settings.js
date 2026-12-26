@@ -22,9 +22,29 @@ function gf_update_default_sheet_area(frm) {
 	}
 }
 
+function gf_update_payment_controls_banner(frm) {
+	if (cint(frm.doc.enable_payment_controls)) {
+		const prod = flt(frm.doc.minimum_production_payment_percent, 2);
+		const deliv = flt(frm.doc.minimum_delivery_payment_percent, 2);
+		const ovr = cint(frm.doc.allow_payment_overrides)
+			? __("Overrides Enabled ({0})", [frm.doc.payment_override_role || __("Role Missing")])
+			: __("Overrides Disabled");
+		frm.set_intro(
+			__("Payment Controls: ACTIVE — Production {0}% / Delivery {1}% ({2}).", [prod, deliv, ovr]),
+			prod === 0 && deliv === 0 ? "red" : "blue"
+		);
+	} else {
+		frm.set_intro(
+			__("Payment Controls: DISABLED — No payment gating is enforced on production or delivery."),
+			"orange"
+		);
+	}
+}
+
 frappe.ui.form.on("Glass Factory Settings", {
 	refresh(frm) {
 		gf_update_default_sheet_area(frm);
+		gf_update_payment_controls_banner(frm);
 
 		frm.set_query("buying_price_list", "currency_price_lists", (doc, cdt, cdn) => {
 			const row = locals[cdt][cdn] || {};
@@ -47,6 +67,10 @@ frappe.ui.form.on("Glass Factory Settings", {
 		frm.set_query("currency", "currency_price_lists", () => ({
 			filters: { enabled: 1 },
 		}));
+
+		frm.set_query("payment_override_role", () => ({
+			filters: { disabled: 0 },
+		}));
 	},
 
 	default_sheet_length_mm(frm) {
@@ -55,6 +79,26 @@ frappe.ui.form.on("Glass Factory Settings", {
 
 	default_sheet_width_mm(frm) {
 		gf_update_default_sheet_area(frm);
+	},
+
+	enable_payment_controls(frm) {
+		gf_update_payment_controls_banner(frm);
+	},
+
+	minimum_production_payment_percent(frm) {
+		gf_update_payment_controls_banner(frm);
+	},
+
+	minimum_delivery_payment_percent(frm) {
+		gf_update_payment_controls_banner(frm);
+	},
+
+	allow_payment_overrides(frm) {
+		gf_update_payment_controls_banner(frm);
+	},
+
+	payment_override_role(frm) {
+		gf_update_payment_controls_banner(frm);
 	},
 });
 

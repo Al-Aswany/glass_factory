@@ -145,6 +145,7 @@ def _collect_setup_errors(settings, scope: str = "items") -> list[str]:
 		errors.extend(_validate_price_lists(settings))
 		errors.extend(_validate_currency_price_lists(settings))
 		errors.extend(_validate_processing_cost_capitalization(settings))
+		errors.extend(_validate_payment_controls(settings))
 
 	if scope in ("stock", "full"):
 		errors.extend(_validate_warehouses(settings))
@@ -641,3 +642,78 @@ def _validate_scrap_item(settings) -> list[str]:
 			f"Create the Item or update Glass Factory Settings."
 		]
 	return []
+
+
+def _parse_percentage_value(raw_value, label: str, *, allow_empty: bool = False) -> tuple[float | None, str | None]:
+	"""Parse and validate a percentage strictly in [0, 100], preserving explicit zero."""
+	if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
+		if allow_empty:
+			return None, None
+		return None, f"{label} is required."
+	if isinstance(raw_value, bool):
+		return None, f"{label} must be a finite percentage between 0 and 100."
+	try:
+		value = float(raw_value)
+	except (TypeError, ValueError):
+		return None, f"{label} ({raw_value!r}) must be a valid percentage between 0 and 100."
+	if not math.isfinite(value) or value < 0 or value > 100:
+		return None, f"{label} must be between 0 and 100."
+	return value, None
+
+
+def _validate_payment_controls(settings) -> list[str]:
+	"""Validate global Payment Controls configuration in Glass Factory Settings."""
+	errors: list[str] = []
+	enabled = cint(settings.get("enable_payment_controls"))
+	allow_overrides = cint(settings.get("allow_payment_overrides"))
+	override_role = (settings.get("payment_override_role") or "").strip()
+
+	prod_raw = settings.get("minimum_production_payment_percent")
+	deliv_raw = settings.get("minimum_delivery_payment_percent")
+
+	prod_pct, prod_err = _parse_percentage_value(
+		prod_raw,
+		"Minimum Production Payment (%)",
+		allow_empty=not enabled,
+	)
+	deliv_pct, deliv_err = _parse_percentage_value(
+		deliv_raw,
+		"Minimum Delivery Payment (%)",
+		allow_empty=not enabled,
+	)
+
+	if prod_err:
+		errors.append(prod_err)
+	if deliv_err:
+		errors.append(deliv_err)
+
+	if prod_pct is not None and deliv_pct is not None and prod_pct > deliv_pct:
+		errors.append(
+			f"Minimum Production Payment ({prod_pct:g}%) cannot exceed "
+			f"Minimum Delivery Payment ({deliv_pct:g}%)."
+		)
+
+	if enabled and prod_pct is not None and deliv_pct is not None and prod_pct == 0 and deliv_pct == 0:
+		errors.append(
+			"When Payment Controls are enabled, both Minimum Production Payment (%) and "
+			"Minimum Delivery Payment (%) cannot remain 0%. Configure at least "
+			"Minimum Delivery Payment (%) greater than 0% (for example 50% production and "
+			"100% delivery, or 0% production and 100% delivery)."
+		)
+
+	if allow_overrides and not override_role:
+		errors.append(
+			"Payment Override Role is required when Allow Manager Overrides is enabled."
+		)
+
+	if override_role:
+		if not frappe.db.exists("Role", override_role):
+			errors.append(
+				f"Payment Override Role <b>{override_role}</b> does not exist."
+			)
+		elif cint(frappe.db.get_value("Role", override_role, "disabled")):
+			errors.append(
+				f"Payment Override Role <b>{override_role}</b> is disabled. Choose an active Role."
+			)
+
+	return errors

@@ -230,7 +230,8 @@ def create_glass_custom_fields():
 			},
 		],
 		"Quotation": _glass_piece_parent_fields(),
-		"Sales Order": _glass_piece_parent_fields(),
+		"Sales Order": _glass_piece_parent_fields() + _sales_order_payment_policy_fields(),
+		"Customer": _customer_payment_policy_fields(),
 		"Quotation Item": quotation_item_glass_fields,
 		"Sales Order Item": common_selling_fields + [
 			{"fieldname": "gf_cutting_job", "label": "Cutting Job", "fieldtype": "Link", "options": "Cutting Job", "read_only": 1, "insert_after": "gf_transaction_rate_overridden"},
@@ -289,6 +290,146 @@ def _glass_piece_parent_fields():
 			"hidden": 1,
 		},
 	]
+
+
+def _customer_payment_policy_fields():
+	return [
+		{
+			"fieldname": "gf_payment_policy_section",
+			"fieldtype": "Section Break",
+			"label": "Glass Factory Payment Policy",
+			"insert_after": "payment_terms",
+			"collapsible": 1,
+		},
+		{
+			"fieldname": "gf_payment_policy",
+			"label": "Payment Policy",
+			"fieldtype": "Select",
+			"options": "Inherit Global Settings\nCustom\nApproved Credit",
+			"default": "Inherit Global Settings",
+			"insert_after": "gf_payment_policy_section",
+			"description": "Controls how Glass Factory payment gates apply to this customer. Only authorized management or finance roles may change this policy.",
+		},
+		{
+			"fieldname": "gf_production_payment_percent",
+			"label": "Production Payment (%)",
+			"fieldtype": "Percent",
+			"insert_after": "gf_payment_policy",
+			"depends_on": "eval:doc.gf_payment_policy == 'Custom'",
+			"description": "Minimum percentage of the Sales Order payable total required before cutting begins (0 to 100).",
+		},
+		{
+			"fieldname": "gf_column_break_payment_policy",
+			"fieldtype": "Column Break",
+			"insert_after": "gf_production_payment_percent",
+		},
+		{
+			"fieldname": "gf_delivery_payment_percent",
+			"label": "Delivery Payment (%)",
+			"fieldtype": "Percent",
+			"insert_after": "gf_column_break_payment_policy",
+			"depends_on": "eval:doc.gf_payment_policy == 'Custom'",
+			"description": "Minimum percentage of the Sales Order payable total required before delivery (0 to 100).",
+		},
+		{
+			"fieldname": "gf_allow_credit_delivery_exemption",
+			"label": "Allow Delivery Under Approved Credit",
+			"fieldtype": "Check",
+			"default": "0",
+			"insert_after": "gf_delivery_payment_percent",
+			"depends_on": "eval:doc.gf_payment_policy == 'Approved Credit'",
+			"description": "Explicitly authorize delivery without 100% prepayment for an Approved Credit customer (standard ERPNext credit limits still apply). Leave unchecked to require full payment before delivery.",
+		},
+	]
+
+
+def _sales_order_payment_policy_fields():
+	return [
+		{
+			"fieldname": "gf_payment_policy_section",
+			"fieldtype": "Section Break",
+			"label": "Glass Factory Payment Policy",
+			"insert_after": "payment_terms_template",
+			"collapsible": 1,
+		},
+		{
+			"fieldname": "gf_payment_controls_applicable",
+			"label": "Payment Controls Applicable",
+			"fieldtype": "Check",
+			"default": "0",
+			"read_only": 1,
+			"no_copy": 1,
+			"insert_after": "gf_payment_policy_section",
+		},
+		{
+			"fieldname": "gf_payment_policy_source",
+			"label": "Payment Policy Source",
+			"fieldtype": "Data",
+			"read_only": 1,
+			"no_copy": 1,
+			"insert_after": "gf_payment_controls_applicable",
+		},
+		{
+			"fieldname": "gf_credit_exemption",
+			"label": "Approved Credit Exemption",
+			"fieldtype": "Check",
+			"default": "0",
+			"read_only": 1,
+			"no_copy": 1,
+			"insert_after": "gf_payment_policy_source",
+		},
+		{
+			"fieldname": "gf_column_break_so_payment_policy",
+			"fieldtype": "Column Break",
+			"insert_after": "gf_credit_exemption",
+		},
+		{
+			"fieldname": "gf_production_payment_percent",
+			"label": "Required Production Payment (%)",
+			"fieldtype": "Percent",
+			"read_only": 1,
+			"no_copy": 1,
+			"insert_after": "gf_column_break_so_payment_policy",
+		},
+		{
+			"fieldname": "gf_delivery_payment_percent",
+			"label": "Required Delivery Payment (%)",
+			"fieldtype": "Percent",
+			"read_only": 1,
+			"no_copy": 1,
+			"insert_after": "gf_production_payment_percent",
+		},
+		{
+			"fieldname": "gf_credit_delivery_exemption",
+			"label": "Credit Delivery Exemption",
+			"fieldtype": "Check",
+			"default": "0",
+			"read_only": 1,
+			"no_copy": 1,
+			"insert_after": "gf_delivery_payment_percent",
+		},
+		{
+			"fieldname": "gf_payment_policy_snapshotted",
+			"label": "Payment Policy Snapshotted",
+			"fieldtype": "Check",
+			"default": "0",
+			"read_only": 1,
+			"hidden": 1,
+			"no_copy": 1,
+			"insert_after": "gf_credit_delivery_exemption",
+		},
+	]
+
+
+def create_payment_control_custom_fields():
+	"""Idempotently install Customer and Sales Order payment-control custom fields."""
+	create_custom_fields(
+		{
+			"Customer": _customer_payment_policy_fields(),
+			"Sales Order": _sales_order_payment_policy_fields(),
+		},
+		ignore_validate=True,
+	)
 
 
 def create_item_groups():

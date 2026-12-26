@@ -29,33 +29,35 @@ class TestQuotationGlassSave(IntegrationTestCase):
 		if not price_list:
 			self.skipTest("No selling price list matches company currency on this site.")
 
-		doc = frappe.new_doc("Quotation")
-		doc.quotation_to = "Customer"
-		doc.party_name = customer
-		doc.customer = customer
-		doc.company = company
-		doc.transaction_date = "2026-06-09"
-		doc.selling_price_list = price_list
-		doc.append("glass_pieces", {
-			"raw_sheet_item": "GLS-CLEAR-8MM-3210X2250",
-			"length_mm": 600,
-			"width_mm": 400,
-			"thickness_mm": 8,
-			"qty": 1,
-			"process_polish": 1,
-		})
-		from glass_factory.glass_factory.quotation_glass import sync_glass_pieces_to_items
+		sp = "sp_test_quotation_glass_save"
+		frappe.db.savepoint(sp)
+		try:
+			doc = frappe.new_doc("Quotation")
+			doc.quotation_to = "Customer"
+			doc.party_name = customer
+			doc.customer = customer
+			doc.company = company
+			doc.transaction_date = "2026-06-09"
+			doc.selling_price_list = price_list
+			doc.append("glass_pieces", {
+				"raw_sheet_item": "GLS-CLEAR-8MM-3210X2250",
+				"length_mm": 600,
+				"width_mm": 400,
+				"thickness_mm": 8,
+				"qty": 1,
+				"process_polish": 1,
+			})
+			from glass_factory.glass_factory.quotation_glass import sync_glass_pieces_to_items
 
-		sync_glass_pieces_to_items(doc)
+			sync_glass_pieces_to_items(doc)
 
-		doc.save()
-		self.assertEqual(len(doc.items), 1)
-		self.assertTrue(doc.items[0].gf_is_glass_item)
-		self.assertTrue(doc.items[0].item_code)
-		self.assertEqual(doc.items[0].qty, 1)
-
-		doc.delete()
-		frappe.db.commit()
+			doc.save()
+			self.assertEqual(len(doc.items), 1)
+			self.assertTrue(doc.items[0].gf_is_glass_item)
+			self.assertTrue(doc.items[0].item_code)
+			self.assertEqual(doc.items[0].qty, 1)
+		finally:
+			frappe.db.rollback(save_point=sp)
 
 
 class TestQuotationGlass(unittest.TestCase):
