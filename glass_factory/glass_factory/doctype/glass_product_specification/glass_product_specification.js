@@ -15,7 +15,6 @@ const GF_SPEC_PREVIEW_FIELDS = [
 
 const GF_SPEC_PRICING_FIELDS = [
 	"manual_selling_rate_per_m2",
-	"currency",
 	"price_list",
 	"qty",
 	"polish",
@@ -84,32 +83,95 @@ const GF_SPEC_PRICING_REFRESHED_STATUSES = new Set(["Priced", "Ready", "Items Ge
 
 frappe.ui.form.on("Glass Product Specification", {
 	refresh(frm) {
+		// Mandatory field filters MUST register before optional UI buttons so a missing
+		// shared bundle can never break raw_sheet_item or price_list restrictions.
+		gf_setup_spec_field_queries(frm);
 		gf_set_spec_status_indicator(frm);
 		gf_apply_spec_form_locks(frm);
 		gf_setup_spec_operation_pricing_grid(frm);
 		gf_setup_spec_custom_buttons(frm);
+	},
 
-		frm.set_query("raw_sheet_item", () => ({
-			filters: {
-				gf_glass_item_role: ["in", ["Raw Sheet", "Remnant"]],
-				is_sales_item: 0,
-				is_purchase_item: 1,
-			},
-		}));
+	company(frm) {
+		gf_setup_spec_field_queries(frm);
+	},
 
-		frm.set_query("price_list", () => {
-			const filters = { selling: 1, enabled: 1 };
-			if (frm.doc.currency) {
-				filters.currency = frm.doc.currency;
-			}
-			return { filters };
-		});
+	currency(frm) {
+		if (gf_spec_is_locked(frm)) {
+			return;
+		}
+		gf_setup_spec_field_queries(frm);
+		gf_handle_spec_currency_change(frm);
 	},
 
 	raw_sheet_item(frm) {
 		gf_pull_from_raw_sheet_item(frm);
 	},
 });
+
+function gf_setup_spec_field_queries(frm) {
+	frm.set_query("raw_sheet_item", () => ({
+		query: "glass_factory.glass_factory.doctype.glass_product_specification.glass_product_specification.raw_sheet_item_query",
+		filters: {
+			company: frm.doc.company || "",
+		},
+	}));
+
+	frm.set_query("price_list", () => {
+		const filters = { selling: 1, enabled: 1 };
+		if (frm.doc.currency) {
+			filters.currency = frm.doc.currency;
+		}
+		return { filters };
+	});
+}
+
+function gf_handle_spec_currency_change(frm) {
+	if (!frm.doc.currency) {
+		frm.set_value("price_list", "");
+		frm.set_value("manual_selling_rate_per_m2", 0);
+		frm.set_value("price_override", 0);
+		return;
+	}
+
+	frappe.call({
+		method: "glass_factory.glass_factory.doctype.glass_product_specification.glass_product_specification.resolve_currency_pricing_context",
+		args: {
+			currency: frm.doc.currency,
+			company: frm.doc.company || "",
+			current_price_list: frm.doc.price_list || "",
+		},
+		callback: ({ message }) => {
+			if (!message) {
+				return;
+			}
+			const next_price_list = message.price_list || "";
+			if (frm.doc.manual_selling_rate_per_m2) {
+				frm.set_value("manual_selling_rate_per_m2", 0);
+			}
+			if (frm.doc.price_override) {
+				frm.set_value("price_override", 0);
+			}
+			if ((frm.doc.price_list || "") !== next_price_list) {
+				frm.set_value("price_list", next_price_list);
+			}
+			if (message.cleared_incompatible) {
+				frappe.show_alert({
+					message: next_price_list
+						? __("Incompatible price list cleared. Selected {0} for {1}.", [
+								next_price_list,
+								frm.doc.currency,
+						  ])
+						: __("Incompatible price list cleared. Select a selling price list in {0}.", [
+								frm.doc.currency,
+						  ]),
+					indicator: "orange",
+				});
+			}
+			gf_refresh_spec_preview(frm);
+		},
+	});
+}
 
 GF_SPEC_PREVIEW_FIELDS.forEach((fieldname) => {
 	frappe.ui.form.on("Glass Product Specification", fieldname, (frm) => {
@@ -307,13 +369,24 @@ function gf_setup_spec_custom_buttons(frm) {
 		});
 	}
 
-	if (glass_factory.sync.spec_transaction_buttons_visible(frm)) {
+	const gf_sync = window.glass_factory && window.glass_factory.sync;
+	if (!gf_sync || typeof gf_sync.spec_transaction_buttons_visible !== "function") {
+		console.error(
+			"[glass_factory] Missing window.glass_factory.sync. Ensure glass_factory.bundle.js is built and readable by nginx."
+		);
+		frappe.show_alert({
+			message: __(
+				"Glass Factory shared scripts failed to load. Contact your administrator to rebuild assets and check static file permissions."
+			),
+			indicator: "orange",
+		});
+	} else if (gf_sync.spec_transaction_buttons_visible(frm)) {
 		frm.add_custom_button(__("Create Quotation"), () => {
-			glass_factory.sync.show_add_spec_from_spec_dialog(frm, "Quotation");
+			gf_sync.show_add_spec_from_spec_dialog(frm, "Quotation");
 		}, __("Create"));
 
 		frm.add_custom_button(__("Create Sales Order"), () => {
-			glass_factory.sync.show_add_spec_from_spec_dialog(frm, "Sales Order");
+			gf_sync.show_add_spec_from_spec_dialog(frm, "Sales Order");
 		}, __("Create"));
 	}
 

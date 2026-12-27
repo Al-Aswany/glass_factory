@@ -46,6 +46,9 @@ class CuttingJob(Document):
 
 	def before_cancel(self):
 		assert_job_cancel_allowed(self)
+		# Cancelled Processing Job / Stock Entry keep their audit back-links; after downstream
+		# checks pass, allow cancelling Cutting Job cleanly.
+		self.flags.ignore_links = True
 
 	def _save_after_submit(self):
 		if self.docstatus == 1:

@@ -151,16 +151,15 @@ class TestGlassProductSpecificationItems(IntegrationTestCase):
 			self.skipTest("Final sample Item is not installed on this site.")
 
 		doc = _new_spec(raw_sheet_item=final_code, currency="USD")
-		doc.insert()
-		doc.raw_sheet_rate_per_piece = 100
-		doc.raw_selling_rate_per_m2 = 120
-		doc.save()
-		doc.reload()
 		with self.assertRaises(frappe.ValidationError) as ctx:
-			doc.generate_items()
-		self.assertIn("Raw Sheet Item must be a Glass Raw Sheet item.", str(ctx.exception))
-		doc.delete()
-		frappe.db.commit()
+			doc.insert()
+		self.assertIn("cannot be used as a Raw Glass Sheet", str(ctx.exception))
+
+		from glass_factory.glass_factory.item_resolver import ensure_raw_item_from_spec
+
+		with self.assertRaises(frappe.ValidationError) as ctx2:
+			ensure_raw_item_from_spec(frappe._dict(raw_sheet_item=final_code))
+		self.assertIn("Raw Sheet Item must be a Glass Raw Sheet", str(ctx2.exception))
 
 	def test_final_item_uses_counted_operation_codes(self):
 		doc = _insert_full_spec()

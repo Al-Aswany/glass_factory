@@ -750,7 +750,7 @@
  ],
  "is_submittable": 1,
  "links": [],
- "modified": "2026-11-11 03:30:00.000000",
+ "modified": "2026-12-27 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "Glass Factory",
  "name": "Glass Product Specification",
@@ -766,6 +766,7 @@
    "export": 1,
    "print": 1,
    "read": 1,
+   "report": 1,
    "role": "System Manager",
    "share": 1,
    "submit": 1,
@@ -780,6 +781,7 @@
    "export": 1,
    "print": 1,
    "read": 1,
+   "report": 1,
    "role": "Glass Manager",
    "share": 1,
    "submit": 1,
@@ -791,6 +793,7 @@
    "export": 1,
    "print": 1,
    "read": 1,
+   "report": 1,
    "role": "Glass Production Planner",
    "share": 1,
    "write": 1
@@ -800,6 +803,7 @@
    "email": 1,
    "print": 1,
    "read": 1,
+   "report": 1,
    "role": "Glass Sales User",
    "write": 1
   },
@@ -808,6 +812,7 @@
    "export": 1,
    "print": 1,
    "read": 1,
+   "report": 1,
    "role": "Glass Cutting Operator",
    "share": 1
   },
@@ -828,6 +833,16 @@
    "read": 1,
    "role": "Glass Production Planner",
    "write": 1
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "role": "Glass Stock User"
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "role": "Glass Processing Operator"
   }
  ],
  "row_format": "Dynamic",

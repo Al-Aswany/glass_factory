@@ -54,7 +54,6 @@
    "default": "Draft",
    "fieldname": "status",
    "fieldtype": "Select",
-   "allow_on_submit": 1,
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Status",
@@ -103,26 +102,26 @@
    "options": "Cutting Job Source Sheet"
   },
   {
-   "collapsible": 1,
    "collapsed": 1,
+   "collapsible": 1,
    "fieldname": "section_optimization",
    "fieldtype": "Section Break",
    "label": "Glass Optimizer (Experimental)"
   },
   {
+   "allow_on_submit": 1,
    "default": "Not Exported",
    "fieldname": "optimization_status",
    "fieldtype": "Select",
-   "allow_on_submit": 1,
    "in_list_view": 1,
    "label": "Optimization Status",
    "options": "Not Exported\nExported\nImported\nFailed",
    "read_only": 1
   },
   {
+   "allow_on_submit": 1,
    "fieldname": "optimization_message",
    "fieldtype": "Small Text",
-   "allow_on_submit": 1,
    "label": "Optimization Message",
    "read_only": 1
   },
@@ -131,74 +130,74 @@
    "fieldtype": "Column Break"
   },
   {
+   "allow_on_submit": 1,
    "fieldname": "optimization_waste_area_m2",
    "fieldtype": "Float",
-   "allow_on_submit": 1,
-   "label": "Optimization Waste Area (m²)",
+   "label": "Optimization Waste Area (m\u00b2)",
    "read_only": 1
   },
   {
+   "allow_on_submit": 1,
    "fieldname": "optimization_job_file",
    "fieldtype": "Attach",
-   "allow_on_submit": 1,
    "label": "Optimization Job File",
    "read_only": 1
   },
   {
+   "allow_on_submit": 1,
    "fieldname": "optimization_result_file",
    "fieldtype": "Attach",
-   "allow_on_submit": 1,
    "label": "Optimization Result File",
    "read_only": 1
   },
   {
+   "allow_on_submit": 1,
    "fieldname": "optimization_exported_at",
    "fieldtype": "Datetime",
-   "allow_on_submit": 1,
    "label": "Optimization Exported At",
    "read_only": 1
   },
   {
+   "allow_on_submit": 1,
    "fieldname": "optimization_imported_at",
    "fieldtype": "Datetime",
-   "allow_on_submit": 1,
    "label": "Optimization Imported At",
    "read_only": 1
   },
   {
-   "collapsible": 1,
    "collapsed": 1,
+   "collapsible": 1,
    "fieldname": "section_optimization_results",
    "fieldtype": "Section Break",
    "label": "Optimization Results"
   },
   {
+   "allow_on_submit": 1,
    "fieldname": "optimization_used_sheets",
    "fieldtype": "Table",
-   "allow_on_submit": 1,
    "label": "Used Sheets",
    "options": "Cutting Job Optimization Used Sheet",
    "read_only": 1
   },
   {
+   "allow_on_submit": 1,
    "fieldname": "optimization_placed_pieces",
    "fieldtype": "Table",
-   "allow_on_submit": 1,
    "label": "Placed Pieces",
    "options": "Cutting Job Optimization Placed Piece",
    "read_only": 1
   },
   {
+   "allow_on_submit": 1,
    "fieldname": "optimization_remnants",
    "fieldtype": "Table",
-   "allow_on_submit": 1,
    "label": "Remnants",
    "options": "Cutting Job Optimization Remnant",
    "read_only": 1
   },
   {
-   "collapsible": 1,
    "collapsed": 1,
+   "collapsible": 1,
    "fieldname": "section_cop",
    "fieldtype": "Section Break",
    "label": "COP Files (Experimental)"
@@ -247,7 +246,7 @@
   }
  ],
  "is_submittable": 1,
- "modified": "2026-06-29 02:00:00.000000",
+ "modified": "2026-12-27 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "Glass Factory",
  "name": "Cutting Job",
@@ -262,6 +261,7 @@
    "export": 1,
    "print": 1,
    "read": 1,
+   "report": 1,
    "role": "System Manager",
    "share": 1,
    "submit": 1,
@@ -276,6 +276,7 @@
    "export": 1,
    "print": 1,
    "read": 1,
+   "report": 1,
    "role": "Glass Manager",
    "share": 1,
    "submit": 1,
@@ -287,6 +288,7 @@
    "export": 1,
    "print": 1,
    "read": 1,
+   "report": 1,
    "role": "Glass Production Planner",
    "share": 1,
    "write": 1
@@ -296,9 +298,15 @@
    "export": 1,
    "print": 1,
    "read": 1,
+   "report": 1,
    "role": "Glass Cutting Operator",
    "share": 1,
    "write": 1
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "role": "Glass Stock User"
   }
  ],
  "search_fields": "status,company",

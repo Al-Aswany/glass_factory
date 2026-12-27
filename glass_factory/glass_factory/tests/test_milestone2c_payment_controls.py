@@ -229,6 +229,7 @@ class _PaymentControlTestBase(unittest.TestCase):
 				"gf_thickness_mm": 8,
 				"gf_processing_flags": "POL",
 				"gf_area_m2": 1.0,
+				"is_free_item": 1 if flt(rate) == 0.0 else 0,
 			},
 		)
 		if include_accessory_qty:

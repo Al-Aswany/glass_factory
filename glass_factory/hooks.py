@@ -27,10 +27,7 @@ add_to_apps_screen = [
 
 # include js, css files in header of desk.html
 # app_include_css = "/assets/glass_factory/css/glass_factory.css"
-app_include_js = [
-	"/assets/glass_factory/js/gf_glass_sync.js",
-	"/assets/glass_factory/js/gf_payment_controls.js",
-]
+app_include_js = "glass_factory.bundle.js"
 
 # include js, css files in header of web template
 # web_include_css = "/assets/glass_factory/css/glass_factory.css"
@@ -98,7 +95,10 @@ doctype_js = {
 
 before_install = "glass_factory.install.before_install"
 after_install = "glass_factory.install.after_install"
-after_migrate = "glass_factory.legacy_reference.ensure_legacy_references"
+after_migrate = [
+	"glass_factory.legacy_reference.ensure_legacy_references",
+	"glass_factory.install.sync_glass_report_permissions",
+]
 
 # Uninstallation
 # ------------
@@ -167,6 +167,7 @@ doc_events = {
 		"validate": [
 			"glass_factory.glass_factory.selling_uom.snap_stock_quantities",
 			"glass_factory.glass_factory.spec_transaction.mark_transaction_rate_overrides",
+			"glass_factory.glass_factory.selling_validations.validate_commercial_glass_rows",
 		],
 		"before_submit": "glass_factory.glass_factory.selling_validations.validate_glass_selling_document",
 		"on_update": "glass_factory.glass_factory.design_attachments.on_document_update_sync_design_attachments",
@@ -180,6 +181,7 @@ doc_events = {
 			"glass_factory.glass_factory.selling_validations.resolve_glass_items",
 			"glass_factory.glass_factory.selling_uom.snap_stock_quantities",
 			"glass_factory.glass_factory.spec_transaction.mark_transaction_rate_overrides",
+			"glass_factory.glass_factory.selling_validations.validate_commercial_glass_rows",
 			"glass_factory.glass_factory.payment_controls.validate_sales_order_payment_policy",
 		],
 		"before_submit": [

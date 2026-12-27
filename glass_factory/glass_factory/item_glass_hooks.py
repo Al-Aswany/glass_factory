@@ -94,7 +94,7 @@ def validate_glass_item(doc, method=None):
 		if cint(doc.get("has_serial_no")):
 			doc.has_serial_no = 0
 
-	if role in ("Raw Sheet", "Final"):
+	if role in ("Raw Sheet", "Remnant", "Final"):
 		from glass_factory.glass_factory.selling_uom import ensure_area_uom_conversion
 
 		# Square Meter conversion from the Item's own dimensions: pieces per m².

@@ -17,6 +17,7 @@ from frappe.utils import cint, flt
 
 from glass_factory.glass_factory.item_resolver import _parse_raw_item_code, calculate_sheet_area_m2
 from glass_factory.glass_factory.report.report_utils import (
+	apply_company_permission_filter,
 	apply_creation_date_filter,
 	pct,
 	totals_summary,
@@ -207,8 +208,7 @@ def _data(filters: Dict) -> List[Dict]:
 		.where(CJ.docstatus < 2)
 		.where(CJ.status != "Cancelled")
 	)
-	if filters.get("company"):
-		query = query.where(CJ.company == filters["company"])
+	query = apply_company_permission_filter(query, CJ, filters.get("company"))
 	if filters.get("cutting_job"):
 		query = query.where(CJ.name == filters["cutting_job"])
 	query = apply_creation_date_filter(query, CJ, filters.get("from_date"), filters.get("to_date"))

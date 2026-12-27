@@ -22,7 +22,6 @@
    "type": "Card Break"
   },
   {
-   "dependencies": "",
    "hidden": 0,
    "is_query_report": 0,
    "label": "Glass Product Specification",
@@ -33,7 +32,6 @@
    "type": "Link"
   },
   {
-   "dependencies": "",
    "hidden": 0,
    "is_query_report": 0,
    "label": "Quotation",
@@ -44,7 +42,6 @@
    "type": "Link"
   },
   {
-   "dependencies": "",
    "hidden": 0,
    "is_query_report": 0,
    "label": "Sales Order",
@@ -55,7 +52,6 @@
    "type": "Link"
   },
   {
-   "dependencies": "",
    "hidden": 0,
    "is_query_report": 0,
    "label": "Delivery Note",
@@ -74,7 +70,6 @@
    "type": "Card Break"
   },
   {
-   "dependencies": "",
    "hidden": 0,
    "is_query_report": 0,
    "label": "Cutting Job",
@@ -85,7 +80,6 @@
    "type": "Link"
   },
   {
-   "dependencies": "",
    "hidden": 0,
    "is_query_report": 0,
    "label": "Glass Processing Job",
@@ -104,7 +98,6 @@
    "type": "Card Break"
   },
   {
-   "dependencies": "",
    "hidden": 0,
    "is_query_report": 0,
    "label": "Stock Entry",
@@ -115,7 +108,6 @@
    "type": "Link"
   },
   {
-   "dependencies": "",
    "hidden": 0,
    "is_query_report": 0,
    "label": "Batch",
@@ -129,13 +121,72 @@
    "hidden": 0,
    "is_query_report": 0,
    "label": "Reports",
-   "link_count": 1,
+   "link_count": 8,
    "onboard": 0,
    "type": "Card Break"
   },
   {
-   "dependencies": "",
-   "hidden": 1,
+   "hidden": 0,
+   "is_query_report": 1,
+   "label": "Glass Product Specification Summary",
+   "link_count": 0,
+   "link_to": "Glass Product Specification Summary",
+   "link_type": "Report",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 1,
+   "label": "Glass Costing and Margin Report",
+   "link_count": 0,
+   "link_to": "Glass Costing and Margin Report",
+   "link_type": "Report",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 1,
+   "label": "Glass Production Progress Report",
+   "link_count": 0,
+   "link_to": "Glass Production Progress Report",
+   "link_type": "Report",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 1,
+   "label": "Glass Cutting Yield and Waste Report",
+   "link_count": 0,
+   "link_to": "Glass Cutting Yield and Waste Report",
+   "link_type": "Report",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 1,
+   "label": "Glass Processing Cost Report",
+   "link_count": 0,
+   "link_to": "Glass Processing Cost Report",
+   "link_type": "Report",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 1,
+   "label": "Glass Stock Traceability Report",
+   "link_count": 0,
+   "link_to": "Glass Stock Traceability Report",
+   "link_type": "Report",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
    "is_query_report": 1,
    "label": "Layout Visualizer",
    "link_count": 0,
@@ -145,7 +196,6 @@
    "type": "Link"
   },
   {
-   "dependencies": "",
    "hidden": 0,
    "is_query_report": 1,
    "label": "Remnant Inventory",
@@ -159,12 +209,21 @@
    "hidden": 0,
    "is_query_report": 0,
    "label": "Settings",
-   "link_count": 1,
+   "link_count": 2,
    "onboard": 0,
    "type": "Card Break"
   },
   {
-   "dependencies": "",
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Glass Payment Override",
+   "link_count": 0,
+   "link_to": "Glass Payment Override",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
    "hidden": 0,
    "is_query_report": 0,
    "label": "Glass Factory Settings",
@@ -175,9 +234,9 @@
    "type": "Link"
   }
  ],
- "module": "Glass Factory",
- "modified": "2026-06-29 02:00:00.000000",
+ "modified": "2026-12-27 18:00:00.000000",
  "modified_by": "Administrator",
+ "module": "Glass Factory",
  "name": "Glass Factory",
  "number_cards": [],
  "owner": "Administrator",

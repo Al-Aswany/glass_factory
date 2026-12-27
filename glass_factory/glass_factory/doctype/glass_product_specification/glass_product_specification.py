@@ -10,7 +10,9 @@ from glass_factory.glass_factory.item_resolver import (
     build_final_item_code_from_spec,
     build_glass_operation_code,
     generate_items_from_spec,
+    get_allowed_glass_types,
     get_item_glass_meta,
+    infer_glass_role_from_item_code,
     spec_is_used_in_transaction,
     validate_glass_type,
 )
@@ -67,11 +69,205 @@ REFRESH_PRICING_REQUIRED_FIELDS = (
     "qty",
 )
 
+ELIGIBLE_SOURCE_GLASS_ROLES = ("Raw Sheet", "Remnant")
+
+
+def validate_raw_sheet_item_eligibility(item_code: str, *, company: str | None = None) -> dict:
+    """Validate that an Item is an eligible Raw Sheet or reusable Remnant for specifications.
+
+    - Raw Sheet items must be enabled stock items, non-sales, purchase-enabled, with valid glass
+      dimensions and an allowed glass type.
+    - Remnant items are eligible reusable sources even when is_purchase_item is unchecked.
+    - Accessories, Cut WIP, Final goods, Scrap, disabled items, templates, and non-glass items
+      are rejected with clear business-friendly messages.
+    """
+    if not item_code:
+        frappe.throw("Raw Glass Sheet is required.")
+
+    if not frappe.db.exists("Item", item_code):
+        frappe.throw(f"Selected Raw Glass Sheet Item {item_code} does not exist.")
+
+    item = frappe.get_doc("Item", item_code)
+    if frappe.session.user != "Administrator" and not frappe.has_permission("Item", "read", doc=item):
+        frappe.throw(
+            f"You do not have permission to use Item {item_code}.",
+            frappe.PermissionError,
+        )
+
+    if cint(item.get("disabled")):
+        frappe.throw(f"Item {item_code} is disabled and cannot be used as a raw glass source.")
+
+    if not cint(item.get("is_stock_item")):
+        frappe.throw(f"Item {item_code} is not a stock item and cannot be used as a raw glass source.")
+
+    if cint(item.get("has_variants")):
+        frappe.throw(
+            f"Item {item_code} is a template item with variants. Select a concrete Raw Sheet or Remnant item."
+        )
+
+    role = (item.get("gf_glass_item_role") or infer_glass_role_from_item_code(item_code) or "").strip()
+    if role not in ELIGIBLE_SOURCE_GLASS_ROLES:
+        role_label = role or "non-glass / ordinary item"
+        frappe.throw(
+            f"Item {item_code} ({role_label}) cannot be used as a Raw Glass Sheet. "
+            "Select an eligible Raw Sheet or reusable Remnant glass item."
+        )
+
+    if cint(item.get("is_sales_item")):
+        frappe.throw(
+            f"{role} item {item_code} is marked for sales. "
+            "Raw Sheets and Remnants used in specifications must have 'Allow Sales' unchecked."
+        )
+
+    if role == "Raw Sheet" and not cint(item.get("is_purchase_item")):
+        frappe.throw(
+            f"Raw Sheet item {item_code} is not enabled for purchase. "
+            "Enable 'Allow Purchase' on the Raw Sheet item or select a reusable Remnant."
+        )
+
+    meta = get_item_glass_meta(item_code)
+    glass_type = (meta.get("gf_base_glass_type") or item.get("gf_base_glass_type") or "").strip()
+    thickness_mm = flt(meta.get("gf_thickness_mm")) or flt(item.get("gf_thickness_mm"))
+    length_mm = flt(meta.get("gf_length_mm")) or flt(item.get("gf_length_mm"))
+    width_mm = flt(meta.get("gf_width_mm")) or flt(item.get("gf_width_mm"))
+
+    if not glass_type:
+        frappe.throw(f"Item {item_code} is missing a glass type and cannot be used as a raw glass source.")
+    validate_glass_type(glass_type, context=f"Item {item_code}")
+
+    if thickness_mm <= 0 or length_mm <= 0 or width_mm <= 0:
+        frappe.throw(
+            f"Item {item_code} must have positive thickness, length, and width dimensions "
+            "to be used as a raw glass source."
+        )
+
+    if company and item.get("item_defaults"):
+        companies_with_defaults = {
+            row.company for row in item.get("item_defaults") if row.get("company")
+        }
+        if companies_with_defaults and company not in companies_with_defaults:
+            frappe.throw(
+                f"Item {item_code} is restricted to company {', '.join(sorted(companies_with_defaults))} "
+                f"and cannot be used for company {company}."
+            )
+
+    return {
+        "item_code": item_code,
+        "role": role,
+        "glass_type": glass_type,
+        "thickness_mm": thickness_mm,
+        "length_mm": length_mm,
+        "width_mm": width_mm,
+    }
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def raw_sheet_item_query(doctype, txt, searchfield, start, page_len, filters):
+    """Link query exposing only eligible Raw Sheet and reusable Remnant glass items."""
+    from frappe.desk.reportview import get_match_cond
+
+    filters = frappe.parse_json(filters) if isinstance(filters, str) else (filters or {})
+    company = (filters.get("company") or "").strip()
+    allowed_types = [t.upper() for t in (get_allowed_glass_types() or []) if t]
+
+    conditions = [
+        "i.disabled = 0",
+        "i.is_stock_item = 1",
+        "i.has_variants = 0",
+        "i.is_sales_item = 0",
+        "((i.gf_glass_item_role = 'Raw Sheet' AND i.is_purchase_item = 1) OR i.gf_glass_item_role = 'Remnant')",
+        "i.gf_thickness_mm > 0",
+        "i.gf_length_mm > 0",
+        "i.gf_width_mm > 0",
+    ]
+    params: dict = {
+        "txt": f"%{txt or ''}%",
+        "start": cint(start),
+        "page_len": cint(page_len) or 20,
+    }
+
+    if allowed_types:
+        conditions.append("UPPER(COALESCE(i.gf_base_glass_type, '')) IN %(allowed_types)s")
+        params["allowed_types"] = tuple(allowed_types)
+
+    if company:
+        conditions.append(
+            "(NOT EXISTS (SELECT 1 FROM `tabItem Default` idf WHERE idf.parent = i.name AND idf.company IS NOT NULL AND idf.company != '') "
+            "OR EXISTS (SELECT 1 FROM `tabItem Default` idf WHERE idf.parent = i.name AND idf.company = %(company)s))"
+        )
+        params["company"] = company
+
+    search_clauses = ["i.name LIKE %(txt)s", "i.item_name LIKE %(txt)s"]
+    if frappe.get_meta("Item").has_field("gf_legacy_reference"):
+        search_clauses.append("COALESCE(i.gf_legacy_reference, '') LIKE %(txt)s")
+    conditions.append(f"({' OR '.join(search_clauses)})")
+
+    match_cond = get_match_cond("Item")
+    if match_cond:
+        match_cond = match_cond.replace("`tabItem`", "i")
+
+    sql = f"""
+        SELECT i.name, i.item_name, i.gf_glass_item_role
+        FROM `tabItem` i
+        WHERE {' AND '.join(conditions)}
+        {match_cond}
+        ORDER BY
+            CASE WHEN i.gf_glass_item_role = 'Raw Sheet' THEN 0 ELSE 1 END,
+            i.name ASC
+        LIMIT %(page_len)s OFFSET %(start)s
+    """
+    return frappe.db.sql(sql, params)
+
+
+@frappe.whitelist()
+def resolve_currency_pricing_context(
+    currency: str,
+    company: str | None = None,
+    current_price_list: str | None = None,
+) -> dict:
+    """Validate/resolve selling Price List when currency changes on Glass Product Specification."""
+    from glass_factory.glass_factory.authorization import require_logged_in_glass_user
+    from glass_factory.glass_factory.price_lists import (
+        _price_list_record,
+        resolve_selling_price_list,
+    )
+
+    require_logged_in_glass_user()
+    req_currency = (currency or "").strip()
+    if not req_currency:
+        return {"price_list": "", "cleared_incompatible": bool(current_price_list)}
+
+    current_pl = (current_price_list or "").strip()
+    cleared = False
+    if current_pl:
+        rec = _price_list_record(current_pl)
+        if (
+            rec
+            and cint(rec.get("enabled"))
+            and cint(rec.get("selling"))
+            and (rec.get("currency") or "").strip() == req_currency
+        ):
+            return {"price_list": current_pl, "cleared_incompatible": False}
+        cleared = True
+
+    resolved = (
+        resolve_selling_price_list(
+            req_currency,
+            company=(company or "").strip() or None,
+            throw_if_missing=False,
+        )
+        or ""
+    )
+    return {"price_list": resolved, "cleared_incompatible": cleared}
+
 
 class GlassProductSpecification(Document):
     def validate(self):
         if self.docstatus != 1:
             self._handle_pricing_context_changes()
+            self._validate_raw_sheet_item()
+            self._validate_price_list()
             self.pull_from_raw_sheet_item()
         self._validate_glass_dimensions()
         self.calculate_area()
@@ -82,6 +278,23 @@ class GlassProductSpecification(Document):
         if self.docstatus != 1:
             self.calculate_pricing()
         self._check_regeneration_required()
+
+    def _validate_raw_sheet_item(self):
+        if not self.raw_sheet_item:
+            return
+        validate_raw_sheet_item_eligibility(self.raw_sheet_item, company=self.get("company"))
+
+    def _validate_price_list(self):
+        if not self.get("price_list"):
+            return
+        from glass_factory.glass_factory.price_lists import _validate_price_list_for_purpose
+
+        _validate_price_list_for_purpose(
+            self.price_list,
+            currency=get_spec_currency(self),
+            purpose="selling",
+            source_label="Specification selling",
+        )
 
     def _handle_pricing_context_changes(self):
         """Clear stale cached rates, enforce cost authority, and clear incompatible overrides."""
@@ -200,6 +413,8 @@ class GlassProductSpecification(Document):
             frappe.throw(f"{self.meta.get_label('qty')} must be greater than zero.")
 
         self._handle_pricing_context_changes()
+        self._validate_raw_sheet_item()
+        self._validate_price_list()
         self.pull_from_raw_sheet_item(force_price_lookup=True)
         self._validate_glass_dimensions()
         self.calculate_area()
@@ -480,6 +695,8 @@ class GlassProductSpecification(Document):
     def refresh_preview(self):
         if self.docstatus != 1:
             self._handle_pricing_context_changes()
+            self._validate_raw_sheet_item()
+            self._validate_price_list()
             self.pull_from_raw_sheet_item(force_price_lookup=True)
         self.calculate_area()
         self.update_item_code_preview()

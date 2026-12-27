@@ -38,6 +38,37 @@ def apply_creation_date_filter(query, doctype_table, from_date: Optional[str], t
 	return query
 
 
+def get_permitted_companies() -> Optional[List[str]]:
+	"""Return explicitly restricted companies from User Permissions, or None if unrestricted."""
+	if frappe.session.user == "Administrator":
+		return None
+	rows = frappe.get_all(
+		"User Permission",
+		filters={"user": frappe.session.user, "allow": "Company"},
+		pluck="for_value",
+	)
+	if not rows:
+		return None
+	return sorted(set(rows))
+
+
+def apply_company_permission_filter(query, doctype_table, requested_company: Optional[str] = None):
+	"""Enforce Company User Permission restrictions inside script report queries."""
+	permitted = get_permitted_companies()
+	if requested_company:
+		if permitted is not None and requested_company not in permitted:
+			frappe.throw(
+				_("You do not have permission to view report data for company {0}.").format(
+					requested_company
+				),
+				frappe.PermissionError,
+			)
+		return query.where(doctype_table.company == requested_company)
+	if permitted is not None:
+		return query.where(doctype_table.company.isin(permitted))
+	return query
+
+
 def operations_summary_from_spec(spec: Dict[str, Any]) -> str:
 	"""Compact operations label from spec boolean/count fields."""
 	parts: List[str] = []

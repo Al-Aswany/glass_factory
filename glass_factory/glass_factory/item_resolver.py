@@ -641,13 +641,15 @@ def spec_from_glass_product_specification(spec) -> GlassSpec:
 
 
 def ensure_raw_item_from_spec(spec) -> str:
-	"""Reuse or create the Raw Sheet Item for a Glass Product Specification."""
+	"""Reuse or create the Raw Sheet (or reusable Remnant) Item for a Glass Product Specification."""
 	raw_item = spec.get("raw_sheet_item")
 	if raw_item:
 		raw_doc = frappe.get_doc("Item", raw_item)
+		if cint(raw_doc.get("disabled")):
+			frappe.throw(f"Raw Sheet Item {raw_item} is disabled.")
 		role = raw_doc.get("gf_glass_item_role") or infer_glass_role_from_item_code(raw_doc.name)
-		if role != "Raw Sheet":
-			frappe.throw("Raw Sheet Item must be a Glass Raw Sheet item.")
+		if role not in ("Raw Sheet", "Remnant"):
+			frappe.throw("Raw Sheet Item must be a Glass Raw Sheet or reusable Remnant item.")
 		return raw_doc.name
 
 	length = flt(spec.get("raw_sheet_length_mm"))

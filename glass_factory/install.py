@@ -116,6 +116,59 @@ def seed_standard_permissions():
 	frappe.db.commit()
 
 
+def sync_glass_report_permissions():
+	"""Ensure Custom DocPerm overrides never shadow standard Glass report permissions.
+
+	In Frappe, if even one Custom DocPerm row exists for a DocType, standard DocPerm rows
+	from the DocType JSON are ignored. Keep report=1 synchronized for authorized roles on
+	Glass Factory DocTypes whenever Custom DocPerm rows are present.
+	"""
+	matrix = {
+		"Glass Product Specification": (
+			"System Manager",
+			"Glass Manager",
+			"Glass Production Planner",
+			"Glass Sales User",
+			"Glass Stock User",
+			"Glass Cutting Operator",
+			"Glass Processing Operator",
+		),
+		"Cutting Job": (
+			"System Manager",
+			"Glass Manager",
+			"Glass Production Planner",
+			"Glass Cutting Operator",
+			"Glass Stock User",
+		),
+		"Glass Processing Job": (
+			"System Manager",
+			"Glass Manager",
+			"Glass Production Planner",
+			"Glass Processing Operator",
+		),
+	}
+	for doctype, roles in matrix.items():
+		if not frappe.db.exists("DocType", doctype):
+			continue
+		if not frappe.db.exists("Custom DocPerm", {"parent": doctype}):
+			continue
+		for role in roles:
+			if not frappe.db.exists("Role", role):
+				continue
+			existing = frappe.db.get_value(
+				"Custom DocPerm",
+				{"parent": doctype, "role": role, "permlevel": 0},
+				"name",
+			)
+			if existing:
+				frappe.db.set_value("Custom DocPerm", existing, "report", 1, update_modified=False)
+			else:
+				frappe.permissions.add_permission(doctype, role, 0)
+				frappe.permissions.update_permission_property(doctype, role, 0, "read", 1)
+				frappe.permissions.update_permission_property(doctype, role, 0, "report", 1)
+		frappe.clear_cache(doctype=doctype)
+
+
 def create_glass_custom_fields():
 	hidden_glass_meta = {"hidden": 1, "read_only": 1, "allow_on_submit": 1}
 	quotation_item_glass_fields = [

@@ -1,9 +1,18 @@
 // Shared Payment Controls UX for Sales Order, Cutting Job, and Delivery Note (Milestone 2C).
 
-frappe.provide("glass_factory.payment_controls");
+(function (global) {
+	if (typeof frappe !== "undefined" && typeof frappe.provide === "function") {
+		frappe.provide("glass_factory.payment_controls");
+	}
 
-glass_factory.payment_controls = {
-	render(frm) {
+	const root = (global.glass_factory = global.glass_factory || {});
+	if (root.payment_controls && root.payment_controls.__initialized) {
+		return;
+	}
+
+	const payment_controls_api = {
+		__initialized: true,
+		render(frm) {
 		if (!frm || frm.is_new() || !frm.doc || !frm.doc.name) {
 			return;
 		}
@@ -252,4 +261,11 @@ glass_factory.payment_controls = {
 		});
 		dialog.show();
 	},
-};
+	};
+
+	if (typeof root.register_module === "function") {
+		root.register_module("payment_controls", () => payment_controls_api);
+	} else {
+		root.payment_controls = payment_controls_api;
+	}
+})(typeof window !== "undefined" ? window : globalThis);

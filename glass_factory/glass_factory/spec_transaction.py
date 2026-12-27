@@ -124,6 +124,10 @@ def map_spec_to_transaction_row(spec) -> dict:
 		"conversion_factor": conversion_factor,
 		"stock_qty": pieces,
 		"rate": rate,
+		"price_list_rate": rate,
+		"discount_percentage": 0,
+		"discount_amount": 0,
+		"ignore_pricing_rule": 1,
 		"amount": amount,
 		"net_rate": rate,
 		"net_amount": amount,
@@ -300,6 +304,104 @@ def _ensure_sales_order_row_warehouse(doc, row) -> None:
 		doc.set_warehouse = warehouse
 
 
+def _transaction_customer(doc_or_dict, target_doctype: str) -> str:
+	if target_doctype == "Quotation":
+		q_to = (doc_or_dict.get("quotation_to") or "Customer").strip()
+		if q_to != "Customer":
+			return ""
+		return (doc_or_dict.get("party_name") or doc_or_dict.get("customer") or "").strip()
+	return (doc_or_dict.get("customer") or "").strip()
+
+
+def _validate_spec_matches_transaction(spec, target_doctype: str, target_doc_or_header) -> None:
+	spec_company = (spec.get("company") or "").strip()
+	target_company = (target_doc_or_header.get("company") or "").strip()
+	if spec_company and target_company and spec_company != target_company:
+		target_label = target_doc_or_header.get("name") or f"new {target_doctype}"
+		frappe.throw(
+			f"Specification {spec.name} belongs to company {spec_company}, "
+			f"which does not match {target_doctype} ({target_label}) company {target_company}."
+		)
+
+	spec_customer = (spec.get("customer") or "").strip()
+	target_customer = _transaction_customer(target_doc_or_header, target_doctype)
+	if spec_customer and target_customer and spec_customer != target_customer:
+		frappe.throw(
+			f"Specification {spec.name} is for customer {spec_customer}, "
+			f"which does not match {target_doctype} customer {target_customer}."
+		)
+
+	spec_currency = (spec.get("currency") or "").strip()
+	target_currency = (target_doc_or_header.get("currency") or "").strip()
+	if spec_currency and target_currency and spec_currency != target_currency:
+		frappe.throw(
+			f"Specification {spec.name} uses currency {spec_currency}, "
+			f"which does not match {target_doctype} currency {target_currency}."
+		)
+
+
+def _strip_empty_item_rows(doc) -> None:
+	if not doc.get("items"):
+		return
+	kept = [row for row in doc.items if (row.get("item_code") or "").strip()]
+	if len(kept) != len(doc.items):
+		doc.set("items", kept)
+
+
+def _apply_header_to_new_transaction(doc, target_doctype: str, header: dict) -> None:
+	allowed_fields = (
+		"transaction_date",
+		"valid_till",
+		"delivery_date",
+		"set_warehouse",
+		"order_type",
+		"po_no",
+		"terms",
+		"tc_name",
+	)
+	for fieldname in allowed_fields:
+		value = header.get(fieldname)
+		if value not in (None, "") and doc.meta.has_field(fieldname):
+			doc.set(fieldname, value)
+
+	pl = (header.get("selling_price_list") or "").strip()
+	if pl and frappe.db.exists("Price List", pl):
+		pl_currency = frappe.db.get_value("Price List", pl, "currency")
+		if not doc.get("currency") or pl_currency == doc.get("currency"):
+			doc.selling_price_list = pl
+
+
+def _append_existing_ordinary_items(doc, existing_items: list) -> None:
+	for raw_row in existing_items or []:
+		if not isinstance(raw_row, dict):
+			continue
+		item_code = (raw_row.get("item_code") or "").strip()
+		if not item_code:
+			continue
+		row_dict = {"item_code": item_code}
+		for fieldname in (
+			"item_name",
+			"description",
+			"qty",
+			"uom",
+			"stock_uom",
+			"conversion_factor",
+			"rate",
+			"price_list_rate",
+			"discount_percentage",
+			"discount_amount",
+			"warehouse",
+			"delivery_date",
+			"is_free_item",
+			"gf_is_glass_item",
+			"gf_from_glass_specification",
+			"gf_glass_specification",
+		):
+			if raw_row.get(fieldname) not in (None, ""):
+				row_dict[fieldname] = raw_row.get(fieldname)
+		doc.append("items", row_dict)
+
+
 @frappe.whitelist()
 def add_spec_to_transaction(
 	spec_name,
@@ -307,6 +409,8 @@ def add_spec_to_transaction(
 	target_name=None,
 	update_existing=False,
 	allow_zero_price=False,
+	target_header=None,
+	existing_items=None,
 ):
 	"""Add or update a Glass Product Specification row on Quotation / Sales Order."""
 	target_doctype = (target_doctype or "").strip()
@@ -318,17 +422,19 @@ def add_spec_to_transaction(
 		frappe.throw("You do not have permission to read this specification.", frappe.PermissionError)
 	validate_spec_ready_for_transaction(spec, allow_zero_price=cint(allow_zero_price))
 
+	parsed_header = frappe.parse_json(target_header) if isinstance(target_header, str) else (target_header or {})
+	parsed_existing_items = (
+		frappe.parse_json(existing_items) if isinstance(existing_items, str) else (existing_items or [])
+	)
+
 	if target_name:
 		doc = frappe.get_doc(target_doctype, target_name)
 		if doc.docstatus != 0:
 			frappe.throw(f"Cannot add a specification to submitted {target_doctype}.")
 		if not frappe.has_permission(target_doctype, "write", doc=doc):
 			frappe.throw(f"You do not have permission to change this {target_doctype}.", frappe.PermissionError)
-		if spec.get("company") and doc.get("company") and spec.company != doc.company:
-			frappe.throw(
-				f"Specification {spec.name} belongs to company {spec.company}, "
-				f"which does not match {target_doctype} {doc.name} company {doc.company}."
-			)
+		_validate_spec_matches_transaction(spec, target_doctype, doc)
+		_strip_empty_item_rows(doc)
 	else:
 		from glass_factory.glass_factory.authorization import require_doctype_permission
 
@@ -338,7 +444,13 @@ def add_spec_to_transaction(
 			company=spec.get("company"),
 			message=f"You do not have permission to create a {target_doctype}.",
 		)
+		if parsed_header:
+			_validate_spec_matches_transaction(spec, target_doctype, parsed_header)
 		doc = _new_transaction_from_spec(target_doctype, spec)
+		if parsed_header:
+			_apply_header_to_new_transaction(doc, target_doctype, parsed_header)
+		if parsed_existing_items:
+			_append_existing_ordinary_items(doc, parsed_existing_items)
 
 	existing_row = _find_existing_spec_row(doc, spec.name)
 	update_existing = cint(update_existing)
@@ -360,6 +472,21 @@ def add_spec_to_transaction(
 
 	mark_transaction_rate_overrides(doc)
 	doc.save()
+
+	# Guard against standard ERPNext price-list lookup overwriting the spec selling rate on insert.
+	if not existing_row and not allow_zero_price:
+		expected_rate = flt(row_data["rate"])
+		if abs(flt(item_row.rate) - expected_rate) > 1e-6:
+			item_row.rate = expected_rate
+			item_row.price_list_rate = expected_rate
+			item_row.discount_percentage = 0
+			item_row.discount_amount = 0
+			item_row.ignore_pricing_rule = 1
+			item_row.amount = flt(flt(item_row.qty) * expected_rate, 2)
+			item_row.net_rate = expected_rate
+			item_row.net_amount = item_row.amount
+			mark_transaction_rate_overrides(doc)
+			doc.save()
 
 	return {
 		"doctype": doc.doctype,

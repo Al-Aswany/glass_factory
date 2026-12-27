@@ -3,8 +3,12 @@ frappe.ui.form.on("Cutting Job", {
 		frm.trigger("set_status_indicator");
 		frm.trigger("set_source_sheet_queries");
 		frm.trigger("add_custom_buttons");
-		if (glass_factory && glass_factory.payment_controls) {
-			glass_factory.payment_controls.render(frm);
+		if (window.glass_factory && window.glass_factory.payment_controls) {
+			window.glass_factory.payment_controls.render(frm);
+		} else {
+			console.error(
+				"[glass_factory] Missing window.glass_factory.payment_controls; verify glass_factory.bundle.js."
+			);
 		}
 	},
 

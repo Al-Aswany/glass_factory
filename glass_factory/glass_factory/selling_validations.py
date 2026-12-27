@@ -55,14 +55,86 @@ def resolve_glass_items(doc, method=None):
 			_reject_non_commercial_item(row, doc.doctype)
 
 
-def validate_glass_selling_document(doc, method=None):
-	"""Before submit guard: glass rows must sell exact final Items only."""
+def validate_commercial_glass_rows(doc, method=None):
+	"""Enforce commercial policy for finished glass lines on Quotation and Sales Order.
+
+	- Ordinary non-glass ERPNext items and accessories are unaffected.
+	- Raw Sheet, Cut WIP, Remnant, and Scrap are blocked everywhere.
+	- Finished glass items (role = Final) cannot be added manually without a linked
+	  Glass Product Specification (or legacy gf_is_glass_item resolution).
+	- Spec-linked finished glass lines must reference a valid non-cancelled specification,
+	  preserve positive area/pieces, and carry a positive rate unless explicitly marked
+	  as a Free Item. Authorized positive discounts remain allowed.
+	"""
 	if doc.doctype not in ("Quotation", "Sales Order"):
 		return
+
+	is_real_doc = isinstance(doc, frappe.model.document.Document)
+	for row in doc.get("items") or []:
+		if not row.get("item_code"):
+			continue
+		_reject_non_commercial_item(row, doc.doctype)
+		if is_spec_transaction_row(row):
+			spec_name = (row.get("gf_glass_specification") or "").strip()
+			if not spec_name or not frappe.db.exists("Glass Product Specification", spec_name):
+				frappe.throw(
+					f"{doc.doctype} row {row.idx}: Finished glass item {row.item_code} requires a valid linked "
+					"Glass Product Specification. Use Glass > Add Glass Specification."
+				)
+			spec_meta = frappe.db.get_value(
+				"Glass Product Specification",
+				spec_name,
+				["docstatus", "status", "final_item_code", "generated_item"],
+				as_dict=True,
+			)
+			if cint(spec_meta.docstatus) == 2 or spec_meta.status == "Cancelled":
+				frappe.throw(
+					f"{doc.doctype} row {row.idx}: Glass Product Specification {spec_name} is cancelled."
+				)
+			expected_final = spec_meta.final_item_code or spec_meta.generated_item
+			if expected_final and row.item_code != expected_final:
+				frappe.throw(
+					f"{doc.doctype} row {row.idx}: Item {row.item_code} does not match specification "
+					f"{spec_name} finished item {expected_final}."
+				)
+			if flt(row.get("gf_area_m2")) <= 0 or row_pieces(row) < 1:
+				frappe.throw(
+					f"{doc.doctype} row {row.idx}: Finished glass line must have positive area and at least 1 piece."
+				)
+			if not cint(row.get("gf_is_glass_item")):
+				row.gf_is_glass_item = 1
+			if is_real_doc and not cint(row.get("is_free_item")) and flt(row.get("rate")) <= 0:
+				frappe.throw(
+					f"{doc.doctype} row {row.idx}: Finished glass item {row.item_code} cannot be priced at zero. "
+					"Refresh specification pricing, enter a positive discounted rate, or mark the row as a Free Item."
+				)
+			continue
+
+		if cint(row.get("gf_is_glass_item")):
+			continue
+
+		if item_role(row.item_code) == "Final":
+			frappe.throw(
+				f"{doc.doctype} row {row.idx}: Finished glass item {row.item_code} requires a linked "
+				"Glass Product Specification. Use Glass > Add Glass Specification instead of adding the item manually."
+			)
+
+
+def validate_glass_selling_document(doc, method=None):
+	"""Before submit guard: glass rows must sell exact final Items only with valid pricing."""
+	if doc.doctype not in ("Quotation", "Sales Order"):
+		return
+	validate_commercial_glass_rows(doc)
+	is_real_doc = isinstance(doc, frappe.model.document.Document)
 	for row in doc.get("items") or []:
 		if cint(row.get("gf_is_glass_item")):
 			_reject_non_commercial_item(row, doc.doctype)
 			validate_no_manufacturing_for_glass(row)
+			if is_real_doc and not cint(row.get("is_free_item")) and flt(row.get("rate")) <= 0:
+				frappe.throw(
+					f"{doc.doctype} row {row.idx}: Finished glass item {row.item_code} cannot be submitted "
+					"at zero price unless explicitly marked as a Free Item."
+				)
 		validate_final_item_matches_row(row)
 
 
@@ -85,13 +157,32 @@ def validate_delivery_note(doc, method=None):
 	from a Delivery Note, ordinary items, and returns of those finished goods stay allowed.
 	"""
 	if doc.doctype == "Sales Invoice":
+		is_opening = doc.get("is_opening") == "Yes"
+		is_return = bool(cint(doc.get("is_return")))
+		is_real_doc = isinstance(doc, frappe.model.document.Document)
 		for row in doc.get("items") or []:
 			_reject_non_commercial_item(row, "Sales Invoice")
+			if not cint(doc.get("update_stock")) and not is_opening and not is_return and row.get("item_code"):
+				if item_role(row.item_code) == "Final":
+					has_link = any(
+						row.get(f) for f in ("sales_order", "so_detail", "delivery_note", "dn_detail")
+					)
+					if not has_link:
+						frappe.throw(
+							f"Sales Invoice row {row.idx}: Finished glass item {row.item_code} must be "
+							"invoiced from a Sales Order or Delivery Note."
+						)
+					if is_real_doc and not cint(row.get("is_free_item")) and flt(row.get("rate")) <= 0:
+						frappe.throw(
+							f"Sales Invoice row {row.idx}: Finished glass item {row.item_code} cannot be "
+							"invoiced at zero price unless explicitly marked as a Free Item."
+						)
 
 	if not _delivers_stock(doc):
 		return
 	label = doc.doctype
 	is_invoice = doc.doctype == "Sales Invoice"
+	is_real_doc = isinstance(doc, frappe.model.document.Document)
 
 	for row in doc.get("items") or []:
 		is_glass = cint(row.get("gf_is_glass_item"))
@@ -112,10 +203,19 @@ def validate_delivery_note(doc, method=None):
 
 		if not is_glass:
 			_reject_non_commercial_item(row, label)
-			continue
+			if row.get("item_code") and item_role(row.item_code) == "Final":
+				is_glass = 1
+			else:
+				continue
 
 		if not (row.get("against_sales_order") or row.get("sales_order")) or not row.get("so_detail"):
 			frappe.throw(f"{label} row {row.idx}: glass delivery must be created from a Sales Order.")
+
+		if is_real_doc and not cint(doc.get("is_return")) and not cint(row.get("is_free_item")) and flt(row.get("rate")) <= 0:
+			frappe.throw(
+				f"{label} row {row.idx}: Finished glass item {row.item_code} cannot be priced at zero "
+				"unless explicitly marked as a Free Item."
+			)
 
 		so_values = frappe.db.get_value(
 			"Sales Order Item",
@@ -297,15 +397,16 @@ def _ensure_glass_row_warehouse(doc, row) -> None:
 
 
 def _sync_glass_fields_from_quotation(doc) -> None:
-	"""Copy gf_* metadata from Quotation Item when making a Sales Order."""
+	"""Copy gf_* metadata (including spec transaction fields) from Quotation Item when making a Sales Order."""
+	sync_fields = list(dict.fromkeys(GLASS_ROW_FIELDS + SPEC_TRANSACTION_ROW_FIELDS))
 	for row in doc.get("items") or []:
-		if not row.get("quotation_item") or cint(row.get("gf_is_glass_item")):
+		if not row.get("quotation_item"):
 			continue
 
-		source = frappe.db.get_value("Quotation Item", row.quotation_item, GLASS_ROW_FIELDS, as_dict=True)
-		if not source or not cint(source.gf_is_glass_item):
+		source = frappe.db.get_value("Quotation Item", row.quotation_item, sync_fields, as_dict=True)
+		if not source or not (cint(source.gf_is_glass_item) or cint(source.gf_from_glass_specification)):
 			continue
 
-		for fieldname in GLASS_ROW_FIELDS + SPEC_TRANSACTION_ROW_FIELDS:
+		for fieldname in sync_fields:
 			if not row.get(fieldname) and source.get(fieldname) not in (None, ""):
 				row.set(fieldname, source.get(fieldname))

@@ -9,6 +9,7 @@ from frappe.query_builder import DocType
 from frappe.utils import flt
 
 from glass_factory.glass_factory.report.report_utils import (
+	apply_company_permission_filter,
 	apply_creation_date_filter,
 	compute_spec_internal_processing_cost,
 	margin_summary_card,
@@ -108,8 +109,7 @@ def _data(filters: Dict) -> List[Dict]:
 		.where(Spec.docstatus < 2)
 	)
 
-	if filters.get("company"):
-		query = query.where(Spec.company == filters["company"])
+	query = apply_company_permission_filter(query, Spec, filters.get("company"))
 	if filters.get("customer"):
 		query = query.where(Spec.customer == filters["customer"])
 	if filters.get("status"):

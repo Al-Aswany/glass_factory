@@ -1,7 +1,27 @@
+function gf_get_so_sync_module() {
+	const sync = window.glass_factory && window.glass_factory.sync;
+	if (!sync || typeof sync.show_add_spec_to_transaction_dialog !== "function") {
+		console.error(
+			"[glass_factory] Missing window.glass_factory.sync. Ensure glass_factory.bundle.js is built and readable by nginx."
+		);
+		frappe.msgprint({
+			title: __("Glass Factory Script Not Loaded"),
+			indicator: "red",
+			message: __(
+				"Glass Factory shared scripts (glass_factory.bundle.js) are not loaded. Contact your administrator to rebuild assets and check static file permissions."
+			),
+		});
+		return null;
+	}
+	return sync;
+}
+
 frappe.ui.form.on("Sales Order", {
 	refresh(frm) {
-		if (!frm.is_new() && frm.doc.docstatus === 0) {
+		if (frm.doc.docstatus === 0) {
 			frm.add_custom_button(__("Add Glass Specification"), () => {
+				const sync = gf_get_so_sync_module();
+				if (!sync) return;
 				glass_factory.sync.show_add_spec_to_transaction_dialog(frm, "Sales Order");
 			}, __("Glass"));
 
@@ -10,6 +30,8 @@ frappe.ui.form.on("Sales Order", {
 			);
 			if (has_spec_rows) {
 				frm.add_custom_button(__("Open Glass Specification"), () => {
+					const sync = gf_get_so_sync_module();
+					if (!sync) return;
 					glass_factory.sync.open_selected_glass_specification(frm);
 				}, __("Glass"));
 			}
@@ -30,18 +52,36 @@ frappe.ui.form.on("Sales Order", {
 			}
 		}
 
-		if (glass_factory && glass_factory.payment_controls) {
-			glass_factory.payment_controls.render(frm);
+		if (window.glass_factory && window.glass_factory.payment_controls) {
+			window.glass_factory.payment_controls.render(frm);
+		} else {
+			console.error(
+				"[glass_factory] Missing window.glass_factory.payment_controls; verify glass_factory.bundle.js."
+			);
 		}
 	},
 
 	set_warehouse(frm) {
-		glass_factory.sync.apply_sales_order_warehouses(frm);
+		const sync = window.glass_factory && window.glass_factory.sync;
+		if (!sync) {
+			console.error(
+				"[glass_factory] Missing window.glass_factory.sync; verify glass_factory.bundle.js."
+			);
+			return;
+		}
+		sync.apply_sales_order_warehouses(frm);
 		frm.refresh_field("items");
 	},
 
 	delivery_date(frm) {
-		glass_factory.sync.apply_sales_order_delivery_dates(frm);
+		const sync = window.glass_factory && window.glass_factory.sync;
+		if (!sync) {
+			console.error(
+				"[glass_factory] Missing window.glass_factory.sync; verify glass_factory.bundle.js."
+			);
+			return;
+		}
+		sync.apply_sales_order_delivery_dates(frm);
 		frm.refresh_field("items");
 	},
 });

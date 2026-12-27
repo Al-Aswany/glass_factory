@@ -93,6 +93,9 @@ class GlassProcessingJob(Document):
 
 	def before_cancel(self):
 		assert_job_cancel_allowed(self)
+		# Cutting Job retains linked_processing_job for audit; after downstream checks pass,
+		# allow cancellation without triggering a mutual LinkExistsError deadlock.
+		self.flags.ignore_links = True
 
 	@frappe.whitelist()
 	def create_repack_stock_entry(self):
