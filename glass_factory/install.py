@@ -32,7 +32,10 @@ def before_install():
 
 def after_install():
 	"""Set up the Phase 0 manual glass MVP foundation."""
+	from glass_factory.legacy_reference import ensure_legacy_references
+
 	create_phase0_foundation()
+	ensure_legacy_references()
 
 
 def validate_install_prerequisites(company: str | None = None) -> str:

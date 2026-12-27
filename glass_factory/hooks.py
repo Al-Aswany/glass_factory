@@ -98,6 +98,7 @@ doctype_js = {
 
 before_install = "glass_factory.install.before_install"
 after_install = "glass_factory.install.after_install"
+after_migrate = "glass_factory.legacy_reference.ensure_legacy_references"
 
 # Uninstallation
 # ------------
