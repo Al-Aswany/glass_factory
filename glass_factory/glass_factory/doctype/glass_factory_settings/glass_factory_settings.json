@@ -34,6 +34,7 @@
   "min_remnant_side_mm",
   "min_chargeable_area_m2",
   "kerf_mm",
+  "default_waste_percent",
   "price_lists_section",
   "currency_price_lists",
   "default_buying_price_list",
@@ -235,6 +236,13 @@
    "fieldname": "kerf_mm",
    "fieldtype": "Float",
    "label": "Kerf / Cutting Loss (mm)"
+  },
+  {
+   "default": "0",
+   "description": "Default waste percentage (0 to less than 100) used to initialize Waste % on new draft Glass Product Specifications for estimated material costing only. Does not change selling prices or stock valuation.",
+   "fieldname": "default_waste_percent",
+   "fieldtype": "Percent",
+   "label": "Default Waste %"
   },
   {
    "description": "Configure deterministic buying and selling price lists per currency. Legacy single default price lists below remain supported when their currency matches.",

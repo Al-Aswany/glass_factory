@@ -141,6 +141,7 @@ def _collect_setup_errors(settings, scope: str = "items") -> list[str]:
 
 	if scope in ("full",):
 		errors.extend(_validate_raw_sheet_defaults(settings))
+		errors.extend(_validate_default_waste_percent(settings))
 		errors.extend(_validate_operation_rates(settings))
 		errors.extend(_validate_price_lists(settings))
 		errors.extend(_validate_currency_price_lists(settings))
@@ -669,6 +670,23 @@ def _validate_scrap_item(settings) -> list[str]:
 			f"Scrap Item <b>{scrap_item}</b> does not exist. "
 			f"Create the Item or update Glass Factory Settings."
 		]
+	return []
+
+
+def _validate_default_waste_percent(settings) -> list[str]:
+	"""Validate Default Waste % strictly in [0, 100)."""
+	raw_value = settings.get("default_waste_percent")
+	if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
+		settings.default_waste_percent = 0.0
+		return []
+	if isinstance(raw_value, bool):
+		return ["Default Waste % must be a finite percentage >= 0 and < 100."]
+	try:
+		value = float(raw_value)
+	except (TypeError, ValueError):
+		return [f"Default Waste % ({raw_value!r}) must be a valid percentage >= 0 and < 100."]
+	if not math.isfinite(value) or value < 0 or value >= 100:
+		return ["Default Waste % must be at least 0% and strictly less than 100%."]
 	return []
 
 

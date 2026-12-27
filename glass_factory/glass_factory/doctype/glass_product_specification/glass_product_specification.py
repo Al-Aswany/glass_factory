@@ -18,6 +18,9 @@ from glass_factory.glass_factory.item_resolver import (
 )
 from glass_factory.glass_factory.design_attachments import sync_design_attachments_to_item
 from glass_factory.glass_factory.spec_pricing import (
+    OPERATION_ORDER,
+    OPERATION_QUANTITY_FIELD,
+    _is_operation_selected,
     build_operation_pricing_rows,
     calculate_raw_cost,
     calculate_spec_pricing,
@@ -26,7 +29,9 @@ from glass_factory.glass_factory.spec_pricing import (
     fetch_raw_sheet_rate,
     get_spec_currency,
     pricing_result,
+    validate_waste_percent,
 )
+from glass_factory.glass_factory.operation_rates import OPERATION_PRICING_BASIS
 
 OPERATION_LABELS = {
     "polish": "Polish",
@@ -262,6 +267,17 @@ def resolve_currency_pricing_context(
     return {"price_list": resolved, "cleared_incompatible": cleared}
 
 
+@frappe.whitelist()
+def get_default_waste_percent() -> float:
+    """Return Default Waste % configured in Glass Factory Settings (defaults to 0)."""
+    from glass_factory.glass_factory.authorization import require_logged_in_glass_user
+
+    require_logged_in_glass_user()
+    if frappe.db.exists("DocType", "Glass Factory Settings"):
+        return flt(frappe.db.get_single_value("Glass Factory Settings", "default_waste_percent") or 0)
+    return 0.0
+
+
 class GlassProductSpecification(Document):
     def validate(self):
         if self.docstatus != 1:
@@ -276,8 +292,18 @@ class GlassProductSpecification(Document):
         self.update_item_code_preview()
         self.build_technical_summary()
         if self.docstatus != 1:
+            self._initialize_and_validate_waste_percent()
+            self.calculate_processing_quantities()
+            build_operation_pricing_rows(self, reset_overrides=False)
             self.calculate_pricing()
         self._check_regeneration_required()
+
+    def _initialize_and_validate_waste_percent(self):
+        raw_waste = self.get("waste_percent")
+        if self.is_new() and (raw_waste is None or (isinstance(raw_waste, str) and not raw_waste.strip())):
+            self.waste_percent = get_default_waste_percent()
+        else:
+            self.waste_percent = validate_waste_percent(raw_waste, label="Waste %")
 
     def _validate_raw_sheet_item(self):
         if not self.raw_sheet_item:
@@ -399,6 +425,102 @@ class GlassProductSpecification(Document):
             frappe.throw("Final item must exist before submit.")
         if self.get("generation_status") not in ("Generated",):
             frappe.throw("Generation status must be Generated before submit.")
+        validate_waste_percent(self.get("waste_percent"), label="Waste %")
+        self._validate_operation_pricing_for_submit()
+
+    def _validate_operation_pricing_for_submit(self):
+        expected_ops = [op for op in OPERATION_ORDER if _is_operation_selected(self, op)]
+        rows = list(self.get("operation_pricing") or [])
+
+        if not expected_ops:
+            if rows:
+                frappe.throw("Operation Pricing rows must be empty when no processing operations are selected.")
+            if abs(flt(self.get("processing_cost_per_piece"), 2)) > 0.01:
+                frappe.throw("Internal Processing Cost / Piece must be zero when no processing operations are selected.")
+            return
+
+        if not rows:
+            frappe.throw(
+                "Operation Pricing rows are missing for selected operations: "
+                + ", ".join(expected_ops)
+                + ". Save draft or refresh pricing before submitting."
+            )
+
+        spec_currency = get_spec_currency(self)
+        seen_ops: set[str] = set()
+        expected_set = set(expected_ops)
+        cost_sum = 0.0
+        selling_sum = 0.0
+
+        for row in rows:
+            op = (row.get("operation") or "").strip()
+            if not op:
+                frappe.throw(f"Operation Pricing row {row.idx}: Operation is required.")
+            if op in seen_ops:
+                frappe.throw(f"Operation Pricing contains duplicate rows for {op}.")
+            seen_ops.add(op)
+            if op not in expected_set:
+                frappe.throw(f"Operation Pricing row {op} is not selected on this specification.")
+
+            expected_basis = OPERATION_PRICING_BASIS[op]
+            if (row.get("pricing_basis") or "").strip() != expected_basis:
+                frappe.throw(
+                    f"Operation Pricing row {op}: Pricing Basis must be {expected_basis}, not {row.get('pricing_basis') or 'blank'}."
+                )
+
+            qty_field = OPERATION_QUANTITY_FIELD[op]
+            expected_qty = cint(self.get(qty_field)) if expected_basis == "Per Unit" else flt(self.get(qty_field))
+            row_qty = flt(row.get("quantity"))
+            if row_qty <= 0 or abs(row_qty - expected_qty) > 1e-4:
+                frappe.throw(
+                    f"Operation Pricing row {op}: Quantity {row_qty} does not match expected {expected_qty}."
+                )
+
+            row_currency = (row.get("currency") or "").strip()
+            if not row_currency or row_currency != spec_currency:
+                frappe.throw(
+                    f"Operation Pricing row {op}: Currency {row_currency or 'blank'} must match specification currency {spec_currency}."
+                )
+
+            rate = flt(row.get("rate"))
+            cost_rate = flt(row.get("cost_rate"))
+            if rate < 0 or cost_rate < 0:
+                frappe.throw(f"Operation Pricing row {op}: Rates cannot be negative.")
+
+            expected_amt = flt(row_qty * rate, 2)
+            row_amt = flt(row.get("amount"), 2)
+            if abs(row_amt - expected_amt) > 0.01:
+                frappe.throw(
+                    f"Operation Pricing row {op}: Amount {row_amt} does not match Quantity × Rate ({expected_amt})."
+                )
+
+            expected_cost_amt = flt(row_qty * cost_rate, 2)
+            row_cost_amt = flt(row.get("cost_amount"), 2)
+            if abs(row_cost_amt - expected_cost_amt) > 0.01:
+                frappe.throw(
+                    f"Operation Pricing row {op}: Cost Amount {row_cost_amt} does not match Quantity × Cost Rate ({expected_cost_amt})."
+                )
+
+            cost_sum += row_cost_amt
+            selling_sum += row_amt
+
+        missing_ops = [op for op in expected_ops if op not in seen_ops]
+        if missing_ops:
+            frappe.throw(
+                "Operation Pricing is incomplete. Missing selected operations: " + ", ".join(missing_ops) + "."
+            )
+
+        parent_cost = flt(self.get("processing_cost_per_piece"), 2)
+        if abs(flt(cost_sum, 2) - parent_cost) > 0.01:
+            frappe.throw(
+                f"Operation Pricing total cost ({flt(cost_sum, 2)}) does not match Internal Processing Cost / Piece ({parent_cost})."
+            )
+
+        parent_selling = flt(self.get("processing_amount_per_piece"), 2)
+        if abs(flt(selling_sum, 2) - parent_selling) > 0.01:
+            frappe.throw(
+                f"Operation Pricing total selling amount ({flt(selling_sum, 2)}) does not match Processing Charge ({parent_selling})."
+            )
 
     def _validate_refresh_pricing_prerequisites(self):
         # Allow explicit currency mapping to supply price_list if blank

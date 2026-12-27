@@ -350,7 +350,8 @@ class TestSpecProductionRepack(unittest.TestCase):
 				return True
 			return real_exists(doctype, name, *args, **kwargs)
 
-		def _fake_get_value(doctype, name=None, fieldname=None, *args, **kwargs):
+		def _fake_get_value(doctype, *args, **kwargs):
+			name = args[0] if args else kwargs.get("filters")
 			if doctype == "Sales Order Item":
 				return frappe._dict(
 					item_code="GLS-CLEAR-8MM-1200X800-POL-HOL02-SHOL01-SLT03-SSLT01-TMP",
@@ -365,7 +366,7 @@ class TestSpecProductionRepack(unittest.TestCase):
 					account_name="Expenses Included In Valuation",
 					report_type="Profit and Loss",
 				)
-			return real_get_value(doctype, name, fieldname, *args, **kwargs)
+			return real_get_value(doctype, *args, **kwargs)
 
 		with patch("glass_factory.glass_factory.stock_posting._settings", return_value=frappe._dict({"cut_wip_warehouse": "WIP - U5", "final_goods_warehouse": "Finished - U5"})), \
 			patch("glass_factory.glass_factory.stock_posting._glass_factory_settings", return_value=usd_settings), \
@@ -1260,7 +1261,13 @@ class TestUAT5TwoModeProcessingCosting(unittest.TestCase):
 		self.assertEqual(add_row["expense_account"], self.val_account)
 		self.assertAlmostEqual(add_row["amount"], expected_two_pcs, places=2)
 		self.assertAlmostEqual(add_row["base_amount"], expected_two_pcs, places=2)
-		self.assertAlmostEqual(flt(ev_on["r2_gl"].get(inv_acct, 0.0), 2), expected_two_pcs, places=2)
+		final_wh_acct = frappe.db.get_value("Warehouse", settings_on.final_goods_warehouse, "account") or inv_acct
+		cut_wip_wh_acct = frappe.db.get_value("Warehouse", settings_on.cut_wip_warehouse, "account") or inv_acct
+		if final_wh_acct != cut_wip_wh_acct:
+			net_inv_delta = flt(ev_on["r2_gl"].get(final_wh_acct, 0.0) + ev_on["r2_gl"].get(cut_wip_wh_acct, 0.0), 2)
+		else:
+			net_inv_delta = flt(ev_on["r2_gl"].get(inv_acct, 0.0), 2)
+		self.assertAlmostEqual(net_inv_delta, expected_two_pcs, places=2)
 		self.assertAlmostEqual(flt(ev_on["r2_gl"].get(self.val_account, 0.0), 2), -expected_two_pcs, places=2)
 		self.assertAlmostEqual(ev_on["fin_sle_val"], flt(ev_on["wip_val"] + expected_two_pcs, 2), places=2)
 		self.assertAlmostEqual(ev_on["fin_unit_rate"], flt((ev_on["wip_val"] + expected_two_pcs) / 2, 4), places=4)

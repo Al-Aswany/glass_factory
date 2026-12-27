@@ -34,17 +34,23 @@ def _item_code_or_doc_area_m2(item_code: Optional[str], cache: Optional[Dict[str
 
 
 def execute(filters=None):
+	from glass_factory.glass_factory.authorization import can_view_costs
+
 	filters = filters or {}
-	columns = _columns()
-	data = _data(filters)
+	show_costs = can_view_costs()
+	columns = _columns(show_costs=show_costs)
+	data = _data(filters, show_costs=show_costs)
+	field_map = {
+		"raw_area_m2": "Total Raw Input Area (m²)",
+		"finished_area_m2": "Total Produced Area (m²)",
+		"remnant_area_m2": "Total Reusable Remnant Area (m²)",
+		"waste_area_m2": "Total Actual Waste Area (m²)",
+	}
+	if show_costs:
+		field_map["total_scrap_cost"] = "Total Scrap Cost"
 	summary = totals_summary(
 		data,
-		field_map={
-			"raw_area_m2": "Total Raw Input Area (m²)",
-			"finished_area_m2": "Total Produced Area (m²)",
-			"remnant_area_m2": "Total Reusable Remnant Area (m²)",
-			"waste_area_m2": "Total Actual Waste Area (m²)",
-		},
+		field_map=field_map,
 	)
 	valid_rows = [r for r in data if flt(r.get("raw_area_m2")) > 0]
 	if valid_rows:
@@ -75,8 +81,8 @@ def execute(filters=None):
 	return columns, data, None, None, summary
 
 
-def _columns() -> List[Dict]:
-	return [
+def _columns(*, show_costs: bool = True) -> List[Dict]:
+	cols = [
 		{"fieldname": "cutting_job", "label": _("Cutting Job"), "fieldtype": "Link",
 		 "options": "Cutting Job", "width": 130},
 		{"fieldname": "company", "label": _("Company"), "fieldtype": "Link",
@@ -96,6 +102,10 @@ def _columns() -> List[Dict]:
 		 "precision": 6, "width": 125},
 		{"fieldname": "reconciliation_diff_m2", "label": _("Scrap / Loss Variance (m²)"), "fieldtype": "Float",
 		 "precision": 6, "width": 145},
+	]
+	if show_costs:
+		cols.append({"fieldname": "total_scrap_cost", "label": _("Total Scrap Cost"), "fieldtype": "Currency", "width": 130})
+	cols.extend([
 		{"fieldname": "qty_produced", "label": _("Qty Produced"), "fieldtype": "Float", "width": 95},
 		{"fieldname": "production_yield_percent", "label": _("Production Yield %"), "fieldtype": "Percent", "width": 120},
 		{"fieldname": "remnant_percent", "label": _("Reusable Remnant %"), "fieldtype": "Percent", "width": 125},
@@ -108,7 +118,10 @@ def _columns() -> List[Dict]:
 		 "options": "Warehouse", "width": 150},
 		{"fieldname": "cutting_stock_entry", "label": _("Cutting Stock Entry"), "fieldtype": "Link",
 		 "options": "Stock Entry", "width": 140},
-	]
+		{"fieldname": "currency", "label": _("Currency"), "fieldtype": "Link",
+		 "options": "Currency", "hidden": 1},
+	])
+	return cols
 
 
 def compute_cutting_yield_metrics(
@@ -165,7 +178,7 @@ def compute_cutting_yield_metrics(
 	}
 
 
-def _data(filters: Dict) -> List[Dict]:
+def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 	CJ = DocType("Cutting Job")
 	query = (
 		frappe.qb.from_(CJ)
@@ -211,6 +224,7 @@ def _data(filters: Dict) -> List[Dict]:
 			se_docstatus_map[se_row["name"]] = cint(se_row["docstatus"])
 
 	area_cache: Dict[str, float] = {}
+	company_currency_cache: Dict[str, str] = {}
 	out: List[Dict] = []
 	for job in jobs:
 		job_name = job["name"]
@@ -310,9 +324,15 @@ def _data(filters: Dict) -> List[Dict]:
 		if linked_se and se_docstatus_map.get(linked_se) == 2:
 			linked_se = ""
 
-		out.append({
+		# Informational Total Scrap Cost using actual issued material valuation per m2
+		# multiplied by exact unrounded physical scrap area (waste_area_m2).
+		comp = job.get("company") or ""
+		if comp not in company_currency_cache:
+			company_currency_cache[comp] = frappe.get_cached_value("Company", comp, "default_currency") or "" if comp else ""
+
+		row_out = {
 			"cutting_job": job_name,
-			"company": job.get("company") or "",
+			"company": comp,
 			"raw_sheet_item": raw_item,
 			"raw_dimensions": raw_dims,
 			**metrics,
@@ -320,7 +340,25 @@ def _data(filters: Dict) -> List[Dict]:
 			"source_warehouse": source_wh,
 			"wip_warehouse": wip_wh,
 			"cutting_stock_entry": linked_se,
-		})
+			"currency": company_currency_cache[comp],
+		}
+		if show_costs:
+			total_scrap_cost: Optional[float] = None
+			if se_details:
+				issued_area = 0.0
+				issued_value = 0.0
+				for row in se_details:
+					if row.get("s_warehouse") and not row.get("t_warehouse"):
+						u_area = _item_code_or_doc_area_m2(row.get("item_code"), area_cache)
+						qty = flt(row.get("transfer_qty") or row.get("qty"))
+						issued_area += u_area * qty
+						issued_value += flt(row.get("basic_amount"))
+				if issued_area > 0 and issued_value > 0:
+					rate_per_m2 = issued_value / issued_area
+					waste_m2 = flt(metrics.get("waste_area_m2"))
+					total_scrap_cost = flt(rate_per_m2 * max(waste_m2, 0.0), 2) if waste_m2 >= 0 else 0.0
+			row_out["total_scrap_cost"] = total_scrap_cost
+		out.append(row_out)
 	return out
 
 
@@ -432,7 +470,16 @@ def _submitted_cutting_se_details(job_names: List[str]) -> Dict[str, List[Dict]]
 	out: Dict[str, List[Dict]] = {job: [] for job in se_to_job.values()}
 	details = (
 		frappe.qb.from_(sed)
-		.select(sed.parent, sed.item_code, sed.qty, sed.t_warehouse, sed.gf_source_item_role)
+		.select(
+			sed.parent,
+			sed.item_code,
+			sed.qty,
+			sed.transfer_qty,
+			sed.basic_amount,
+			sed.s_warehouse,
+			sed.t_warehouse,
+			sed.gf_source_item_role,
+		)
 		.where(sed.parent.isin(list(se_to_job.keys())))
 		.run(as_dict=True)
 	)

@@ -15,6 +15,7 @@ const GF_SPEC_PREVIEW_FIELDS = [
 
 const GF_SPEC_PRICING_FIELDS = [
 	"manual_selling_rate_per_m2",
+	"waste_percent",
 	"price_list",
 	"qty",
 	"polish",
@@ -36,6 +37,8 @@ const GF_SPEC_PRICING_RESULT_FIELDS = [
 	"raw_cost_per_m2",
 	"raw_selling_rate_per_m2",
 	"raw_cost_per_finished_piece",
+	"waste_percent",
+	"adjusted_material_cost_per_piece",
 	"raw_selling_amount_per_finished_piece",
 	"edge_meter",
 	"chargeable_area_m2",
@@ -82,6 +85,19 @@ const GF_SPEC_STATUS_COLORS = {
 const GF_SPEC_PRICING_REFRESHED_STATUSES = new Set(["Priced", "Ready", "Items Generated", "Used", "Submitted"]);
 
 frappe.ui.form.on("Glass Product Specification", {
+	onload(frm) {
+		if (frm.is_new() && (frm.doc.waste_percent === undefined || frm.doc.waste_percent === null || frm.doc.waste_percent === "")) {
+			frappe.call({
+				method: "glass_factory.glass_factory.doctype.glass_product_specification.glass_product_specification.get_default_waste_percent",
+				callback: ({ message }) => {
+					if (frm.is_new() && message !== undefined && (frm.doc.waste_percent === undefined || frm.doc.waste_percent === null || frm.doc.waste_percent === "")) {
+						frm.set_value("waste_percent", flt(message));
+					}
+				},
+			});
+		}
+	},
+
 	refresh(frm) {
 		// Mandatory field filters MUST register before optional UI buttons so a missing
 		// shared bundle can never break raw_sheet_item or price_list restrictions.
@@ -280,6 +296,8 @@ function gf_apply_spec_form_locks(frm) {
 		"raw_cost_per_m2",
 		"raw_selling_rate_per_m2",
 		"raw_cost_per_finished_piece",
+		"waste_percent",
+		"adjusted_material_cost_per_piece",
 	].forEach((fieldname) => {
 		frm.set_df_property(fieldname, "read_only", pricing_locked);
 	});

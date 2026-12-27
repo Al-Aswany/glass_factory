@@ -25,6 +25,13 @@ frappe.query_reports["Glass Costing and Margin Report"] = {
 			label: __("Customer"),
 			fieldtype: "Link",
 			options: "Customer"
+		},
+		{
+			fieldname: "document_status",
+			label: __("Document Status"),
+			fieldtype: "Select",
+			options: "Submitted\nDraft\nAll",
+			default: "Submitted"
 		}
 	]
 };

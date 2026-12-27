@@ -69,6 +69,31 @@ def apply_company_permission_filter(query, doctype_table, requested_company: Opt
 	return query
 
 
+def apply_document_status_filter(query, doctype_table, document_status: Optional[str] = None):
+	"""Filter Glass Product Specifications by Document Status, always excluding Cancelled.
+
+	- Default (blank / 'Submitted'): docstatus == 1
+	- 'Draft': docstatus == 0
+	- 'All': docstatus in (0, 1)
+	"""
+	choice = (document_status or "Submitted").strip()
+	query = query.where(doctype_table.docstatus < 2).where(doctype_table.status != "Cancelled")
+	if choice == "Draft":
+		return query.where(doctype_table.docstatus == 0)
+	if choice == "All":
+		return query.where(doctype_table.docstatus.isin([0, 1]))
+	return query.where(doctype_table.docstatus == 1)
+
+
+def document_status_label(docstatus: int) -> str:
+	ds = cint(docstatus)
+	if ds == 1:
+		return "Submitted"
+	if ds == 0:
+		return "Draft"
+	return "Cancelled"
+
+
 def operations_summary_from_spec(spec: Dict[str, Any]) -> str:
 	"""Compact operations label from spec boolean/count fields."""
 	parts: List[str] = []
@@ -178,14 +203,34 @@ def resolve_operation_row_internal_cost(
 	return 0.0, 0.0, "Missing"
 
 
+def effective_spec_unit_material_cost(spec: Dict[str, Any]) -> float:
+	"""Return saved waste-adjusted material cost / piece for reports (never alters historical specs)."""
+	adjusted = flt(spec.get("adjusted_material_cost_per_piece"))
+	if adjusted > 0:
+		return adjusted
+	raw = flt(spec.get("raw_cost_per_finished_piece"))
+	waste = flt(spec.get("waste_percent"))
+	if raw > 0 and 0 < waste < 100:
+		return flt(raw / (1.0 - waste / 100.0), 6)
+	return raw
+
+
 def compute_spec_internal_processing_cost(spec: Dict[str, Any], *, settings=None) -> float:
-	"""Internal processing cost per piece from operation snapshot (never selling rates)."""
+	"""Internal processing cost per piece from operation snapshot (never selling rates).
+
+	For historical specifications missing operation_pricing child rows, fall back to the
+	saved parent processing_cost_per_piece — never reconstruct from live Settings.
+	"""
+	op_rows = spec.get("operation_pricing") or []
+	if not op_rows:
+		return flt(spec.get("processing_cost_per_piece"), 2)
+
 	currency = spec.get("currency") or frappe.get_cached_value(
 		"Company", spec.get("company"), "default_currency"
 	) or "USD"
 	docstatus = cint(spec.get("docstatus"))
 	total = 0.0
-	for row in spec.get("operation_pricing") or []:
+	for row in op_rows:
 		_cost_rate, cost_amount, _source = resolve_operation_row_internal_cost(
 			row,
 			currency=currency,
@@ -205,7 +250,7 @@ def compute_spec_estimated_costing(
 ) -> Dict[str, float]:
 	"""Unified snapshot-first estimated costing calculation for specification reports."""
 	pieces = flt(qty) if qty is not None else (flt(spec.get("qty")) or 1.0)
-	unit_material = flt(spec.get("raw_cost_per_finished_piece"))
+	unit_material = effective_spec_unit_material_cost(spec)
 	unit_processing = compute_spec_internal_processing_cost(spec, settings=settings)
 	material_cost = flt(unit_material * pieces, 2)
 	processing_cost = flt(unit_processing * pieces, 2)

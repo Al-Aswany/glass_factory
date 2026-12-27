@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import frappe
 from frappe import _
 from frappe.model.document import Document
@@ -328,6 +330,32 @@ def calculate_processing_quantities(spec) -> None:
         spec.chargeable_area_m2 = chargeable_area_m2(length, width)
 
 
+def validate_waste_percent(raw_value, label: str = "Waste %") -> float:
+    """Validate and return a waste percentage strictly in [0, 100)."""
+    if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
+        return 0.0
+    if isinstance(raw_value, bool):
+        frappe.throw(f"{label} must be a finite percentage >= 0 and < 100.")
+    try:
+        value = float(raw_value)
+    except (TypeError, ValueError):
+        frappe.throw(f"{label} ({raw_value!r}) must be a valid percentage >= 0 and < 100.")
+    if not math.isfinite(value) or value < 0 or value >= 100:
+        frappe.throw(f"{label} must be at least 0% and strictly less than 100%.")
+    return flt(value, 6)
+
+
+def calculate_adjusted_material_cost(raw_cost: float, waste_percent: float) -> float:
+    """Return raw_cost / (1 - waste_percent / 100) for estimated costing only."""
+    cost = flt(raw_cost)
+    if cost <= 0:
+        return 0.0
+    waste = validate_waste_percent(waste_percent)
+    if waste == 0:
+        return flt(cost, 6)
+    return flt(cost / (1.0 - waste / 100.0), 6)
+
+
 def calculate_raw_cost(spec) -> None:
     raw_rate = flt(spec.get("raw_sheet_rate_per_piece"))
     raw_area = flt(spec.get("raw_sheet_area_m2"))
@@ -342,6 +370,10 @@ def calculate_raw_cost(spec) -> None:
         spec.raw_cost_per_m2 = 0
 
     spec.raw_cost_per_finished_piece = flt(spec.raw_cost_per_m2 * area_m2, 6) if area_m2 > 0 else 0
+    waste_pct = validate_waste_percent(spec.get("waste_percent"))
+    spec.adjusted_material_cost_per_piece = calculate_adjusted_material_cost(
+        spec.raw_cost_per_finished_piece, waste_pct
+    )
 
 
 def calculate_raw_selling_price(spec) -> None:
@@ -522,16 +554,23 @@ def calculate_internal_processing_cost(spec, *, settings=None) -> float:
 
 
 def calculate_margin_fields(spec) -> None:
-    """Compute gross profit from material cost plus internal processing cost."""
+    """Compute gross profit from waste-adjusted material cost plus internal processing cost."""
     area_m2 = flt(spec.get("area_m2"))
     qty = flt(spec.get("qty")) or 1
 
+    raw_cost = flt(spec.get("raw_cost_per_finished_piece"))
+    waste_pct = validate_waste_percent(spec.get("waste_percent"))
+    adjusted_material = flt(spec.get("adjusted_material_cost_per_piece"))
+    if raw_cost > 0 and (adjusted_material <= 0 or waste_pct > 0):
+        adjusted_material = calculate_adjusted_material_cost(raw_cost, waste_pct)
+        spec.adjusted_material_cost_per_piece = adjusted_material
+
     # processing_cost_per_piece is the sum of the operation rows' internal cost amounts.
-    estimated_cost = flt(spec.get("raw_cost_per_finished_piece")) + flt(spec.get("processing_cost_per_piece"))
+    estimated_cost = adjusted_material + flt(spec.get("processing_cost_per_piece"))
     spec.estimated_cost_per_piece = flt(estimated_cost, 2)
 
     rate_per_piece = flt(spec.get("rate_per_piece"))
-    gross_profit_per_piece = flt(rate_per_piece - estimated_cost, 2)
+    gross_profit_per_piece = flt(rate_per_piece - spec.estimated_cost_per_piece, 2)
     spec.gross_profit_per_piece = gross_profit_per_piece
     spec.gross_profit_per_m2 = flt(gross_profit_per_piece / area_m2, 6) if area_m2 > 0 else 0
     spec.gross_profit_percent = (
@@ -588,6 +627,7 @@ COST_RESULT_KEYS = (
     "raw_sheet_rate_per_piece",
     "raw_cost_per_m2",
     "raw_cost_per_finished_piece",
+    "adjusted_material_cost_per_piece",
     "processing_cost_per_piece",
     "estimated_cost_per_piece",
     "gross_profit_per_piece",
@@ -614,6 +654,8 @@ def _pricing_result(spec) -> dict:
         "raw_sheet_rate_per_piece": flt(spec.get("raw_sheet_rate_per_piece")),
         "raw_cost_per_m2": flt(spec.get("raw_cost_per_m2")),
         "raw_cost_per_finished_piece": flt(spec.get("raw_cost_per_finished_piece")),
+        "waste_percent": flt(spec.get("waste_percent")),
+        "adjusted_material_cost_per_piece": flt(spec.get("adjusted_material_cost_per_piece")),
         "raw_sheet_selling_rate_per_piece": flt(spec.get("raw_sheet_selling_rate_per_piece")),
         "raw_selling_rate_per_m2": flt(spec.get("raw_selling_rate_per_m2")),
         "raw_selling_amount_per_finished_piece": flt(

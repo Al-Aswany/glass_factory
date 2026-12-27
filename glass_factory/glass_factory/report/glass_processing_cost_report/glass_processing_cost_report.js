@@ -31,6 +31,13 @@ frappe.query_reports["Glass Processing Cost Report"] = {
 			label: __("Operation"),
 			fieldtype: "Select",
 			options: "\nPolish\nBevel\nHole\nSpecial Hole\nSlot\nSpecial Slot\nTemper\nSandblast\nLaminate"
+		},
+		{
+			fieldname: "document_status",
+			label: __("Document Status"),
+			fieldtype: "Select",
+			options: "Submitted\nDraft\nAll",
+			default: "Submitted"
 		}
 	]
 };
