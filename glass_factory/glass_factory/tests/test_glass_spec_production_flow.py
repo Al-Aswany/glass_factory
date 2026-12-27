@@ -254,26 +254,215 @@ class TestSpecProductionRepack(unittest.TestCase):
 				),
 			],
 			operations=[
-				frappe._dict(idx=1, operation="POL", operation_label="Polish", status="Completed"),
-				frappe._dict(idx=2, operation="SHOL", operation_label="Special Hole", status="Completed"),
-				frappe._dict(idx=3, operation="TMP", operation_label="Temper", status="Completed"),
+				frappe._dict(idx=1, operation="POL", operation_label="Polish", status="Completed", qty=2, operation_count=1, sales_order_item="SOI-SPEC-001"),
+				frappe._dict(idx=2, operation="SHOL", operation_label="Special Hole", status="Completed", qty=2, operation_count=1, sales_order_item="SOI-SPEC-001"),
+				frappe._dict(idx=3, operation="TMP", operation_label="Temper", status="Completed", qty=2, operation_count=1, sales_order_item="SOI-SPEC-001"),
 			],
 		)
 
+		real_get_cached_value = frappe.get_cached_value
+
+		def _fake_cached_value(doctype, name, fieldname=None, *args, **kwargs):
+			if doctype == "Company" and name == "_Test Company" and fieldname == "default_currency":
+				return "TZS"
+			return real_get_cached_value(doctype, name, fieldname, *args, **kwargs)
+
 		with patch("glass_factory.glass_factory.stock_posting._settings", return_value=frappe._dict({"cut_wip_warehouse": "WIP - _TC", "final_goods_warehouse": "Finished - _TC"})), \
+			patch("glass_factory.glass_factory.stock_posting._glass_factory_settings", return_value=frappe._dict({"capitalize_processing_costs": 0})), \
 			patch("glass_factory.glass_factory.stock_posting._company_from_processing_job", return_value="_Test Company"), \
 			patch("glass_factory.glass_factory.stock_posting.item_role", side_effect=lambda item: "Cut WIP" if "CUT" in item else "Final"), \
 			patch("glass_factory.glass_factory.stock_posting._stock_uom", return_value="Nos"), \
 			patch("glass_factory.glass_factory.stock_posting.ensure_output_batch", side_effect=lambda item, *args, **kwargs: "CUT-BATCH" if "CUT" in item else "FINAL-BATCH"), \
 			patch("glass_factory.glass_factory.stock_posting.batch_row_fields", side_effect=lambda item, batch: {"batch_no": batch, "use_serial_batch_fields": 1} if batch else {}), \
+			patch("frappe.get_cached_value", side_effect=_fake_cached_value), \
 			patch("frappe.db.get_value", return_value=frappe._dict(item_code="GLS-CLEAR-8MM-1200X800-POL-HOL02-SHOL01-SLT03-SSLT01-TMP", gf_final_item="GLS-CLEAR-8MM-1200X800-POL-HOL02-SHOL01-SLT03-SSLT01-TMP")):
 			se = build_processing_repack(processing_job)
 
 		final_rows = [row for row in se.items if row.item_code.endswith("-TMP")]
 		self.assertEqual(len(final_rows), 1)
+		self.assertEqual(final_rows[0].item_code, "GLS-CLEAR-8MM-1200X800-POL-HOL02-SHOL01-SLT03-SSLT01-TMP")
 		self.assertEqual(final_rows[0].batch_no, "FINAL-BATCH")
 		self.assertEqual(cint(final_rows[0].gf_from_glass_specification), 1)
 		self.assertEqual(final_rows[0].gf_glass_specification, "GF-SPEC-001")
+		self.assertEqual(final_rows[0].gf_technical_summary, "CLEAR 8mm")
+		self.assertEqual(se.get("additional_costs") or [], [])
+
+	def test_repack2_usd_path_with_complete_rates_and_intentional_zero(self):
+		processing_job = frappe._dict(
+			name="GPJ-UAT5-USD-OK",
+			cutting_job="CJ-UAT5-USD-OK",
+			company="UAT5 USD Co",
+			inputs=[
+				frappe._dict(
+					idx=1,
+					cut_wip_item="GLS-CLEAR-8MM-1200X800-CUT",
+					sales_order="SO-UAT5-USD",
+					sales_order_item="SOI-UAT5-USD",
+					glass_specification="GF-SPEC-UAT5-USD",
+					from_glass_specification=1,
+					technical_summary="CLEAR 8mm USD",
+					length_mm=1200,
+					width_mm=800,
+					qty=2,
+				),
+			],
+			outputs=[
+				frappe._dict(
+					idx=1,
+					final_item="GLS-CLEAR-8MM-1200X800-POL-HOL02-SHOL01-SLT03-SSLT01-TMP",
+					sales_order="SO-UAT5-USD",
+					sales_order_item="SOI-UAT5-USD",
+					glass_specification="GF-SPEC-UAT5-USD",
+					from_glass_specification=1,
+					technical_summary="CLEAR 8mm USD",
+					length_mm=1200,
+					width_mm=800,
+					qty=2,
+				),
+			],
+			operations=[
+				frappe._dict(idx=1, operation="POL", operation_label="Polish", status="Completed", qty=2, operation_count=1, sales_order_item="SOI-UAT5-USD"),
+				frappe._dict(idx=2, operation="SHOL", operation_label="Special Hole", status="Completed", qty=2, operation_count=1, sales_order_item="SOI-UAT5-USD"),
+				frappe._dict(idx=3, operation="TMP", operation_label="Temper", status="Completed", qty=2, operation_count=1, sales_order_item="SOI-UAT5-USD"),
+			],
+		)
+		usd_settings = frappe._dict(
+			company="UAT5 USD Co",
+			capitalize_processing_costs=1,
+			processing_cost_expense_account="Expenses Included In Valuation - U5",
+			operation_rates=[
+				frappe._dict(operation="Polish", currency="USD", pricing_basis="Per Edge Meter", rate=4.0, cost_rate=2.0, cost_rate_set=1, enabled=1),
+				frappe._dict(operation="Special Hole", currency="USD", pricing_basis="Per Unit", rate=0.0, cost_rate=0.0, cost_rate_set=1, enabled=1),
+				frappe._dict(operation="Temper", currency="USD", pricing_basis="Per Square Meter", rate=10.0, cost_rate=5.0, cost_rate_set=1, enabled=1),
+			],
+		)
+		real_get_value = frappe.db.get_value
+		real_exists = frappe.db.exists
+		real_get_cached_value = frappe.get_cached_value
+
+		def _fake_cached_value(doctype, name, fieldname=None, *args, **kwargs):
+			if doctype == "Company" and name == "UAT5 USD Co" and fieldname == "default_currency":
+				return "USD"
+			return real_get_cached_value(doctype, name, fieldname, *args, **kwargs)
+
+		def _fake_exists(doctype, name=None, *args, **kwargs):
+			if doctype == "Account" and name == "Expenses Included In Valuation - U5":
+				return True
+			return real_exists(doctype, name, *args, **kwargs)
+
+		def _fake_get_value(doctype, name=None, fieldname=None, *args, **kwargs):
+			if doctype == "Sales Order Item":
+				return frappe._dict(
+					item_code="GLS-CLEAR-8MM-1200X800-POL-HOL02-SHOL01-SLT03-SSLT01-TMP",
+					gf_final_item="GLS-CLEAR-8MM-1200X800-POL-HOL02-SHOL01-SLT03-SSLT01-TMP",
+				)
+			if doctype == "Account" and name == "Expenses Included In Valuation - U5":
+				return frappe._dict(
+					disabled=0,
+					is_group=0,
+					company="UAT5 USD Co",
+					account_type="Expenses Included In Valuation",
+					account_name="Expenses Included In Valuation",
+					report_type="Profit and Loss",
+				)
+			return real_get_value(doctype, name, fieldname, *args, **kwargs)
+
+		with patch("glass_factory.glass_factory.stock_posting._settings", return_value=frappe._dict({"cut_wip_warehouse": "WIP - U5", "final_goods_warehouse": "Finished - U5"})), \
+			patch("glass_factory.glass_factory.stock_posting._glass_factory_settings", return_value=usd_settings), \
+			patch("glass_factory.glass_factory.processing_cost.frappe.get_single", return_value=usd_settings), \
+			patch("glass_factory.glass_factory.spec_pricing.frappe.get_single", return_value=usd_settings), \
+			patch("glass_factory.glass_factory.stock_posting._company_from_processing_job", return_value="UAT5 USD Co"), \
+			patch("glass_factory.glass_factory.stock_posting.item_role", side_effect=lambda item: "Cut WIP" if "CUT" in item else "Final"), \
+			patch("glass_factory.glass_factory.stock_posting._stock_uom", return_value="Nos"), \
+			patch("glass_factory.glass_factory.stock_posting.ensure_output_batch", side_effect=lambda item, *args, **kwargs: "UAT5-CUT-BATCH" if "CUT" in item else "UAT5-FINAL-BATCH"), \
+			patch("glass_factory.glass_factory.stock_posting.batch_row_fields", side_effect=lambda item, batch: {"batch_no": batch, "use_serial_batch_fields": 1} if batch else {}), \
+			patch("frappe.get_cached_value", side_effect=_fake_cached_value), \
+			patch("frappe.db.exists", side_effect=_fake_exists), \
+			patch("frappe.db.get_value", side_effect=_fake_get_value):
+			se = build_processing_repack(processing_job)
+
+		# Independent calculation: Polish (2.0 * 4.0 edge m * 2 pcs = 16.0) + Special Hole (0.0 intentional * 1 * 2 = 0.0) + Temper (5.0 * 0.96 m2 * 2 pcs = 9.6) = 25.60
+		expected_cost = flt(2.0 * 4.0 * 2 + 0.0 * 1 * 2 + 5.0 * 0.96 * 2, 2)
+		self.assertEqual(expected_cost, 25.60)
+		self.assertEqual(len(se.get("additional_costs") or []), 1)
+		self.assertEqual(se.additional_costs[0].account_currency, "USD")
+		self.assertEqual(se.additional_costs[0].expense_account, "Expenses Included In Valuation - U5")
+		self.assertAlmostEqual(flt(se.additional_costs[0].amount), expected_cost, places=2)
+		self.assertAlmostEqual(flt(se.additional_costs[0].base_amount), expected_cost, places=2)
+
+		final_rows = [row for row in se.items if row.item_code.endswith("-TMP")]
+		self.assertEqual(len(final_rows), 1)
+		self.assertAlmostEqual(flt(final_rows[0].gf_processing_cost), expected_cost, places=2)
+		self.assertEqual(final_rows[0].batch_no, "UAT5-FINAL-BATCH")
+		self.assertEqual(cint(final_rows[0].gf_from_glass_specification), 1)
+		self.assertEqual(final_rows[0].gf_glass_specification, "GF-SPEC-UAT5-USD")
+
+	def test_repack2_usd_path_blocks_missing_and_unset_zero_rates(self):
+		processing_job = frappe._dict(
+			name="GPJ-UAT5-USD-MISS",
+			cutting_job="CJ-UAT5-USD-MISS",
+			company="UAT5 USD Co",
+			inputs=[
+				frappe._dict(
+					idx=1,
+					cut_wip_item="GLS-CLEAR-8MM-1200X800-CUT",
+					sales_order="SO-UAT5-USD",
+					sales_order_item="SOI-UAT5-USD",
+					length_mm=1200,
+					width_mm=800,
+					qty=2,
+				),
+			],
+			outputs=[
+				frappe._dict(
+					idx=1,
+					final_item="GLS-CLEAR-8MM-1200X800-POL-HOL02-SHOL01-SLT03-SSLT01-TMP",
+					sales_order="SO-UAT5-USD",
+					sales_order_item="SOI-UAT5-USD",
+					length_mm=1200,
+					width_mm=800,
+					qty=2,
+				),
+			],
+			operations=[
+				frappe._dict(idx=1, operation="POL", operation_label="Polish", status="Completed", qty=2, operation_count=1, sales_order_item="SOI-UAT5-USD"),
+				frappe._dict(idx=2, operation="SHOL", operation_label="Special Hole", status="Completed", qty=2, operation_count=1, sales_order_item="SOI-UAT5-USD"),
+				frappe._dict(idx=3, operation="TMP", operation_label="Temper", status="Completed", qty=2, operation_count=1, sales_order_item="SOI-UAT5-USD"),
+			],
+		)
+		incomplete_usd_settings = frappe._dict(
+			company="UAT5 USD Co",
+			capitalize_processing_costs=1,
+			processing_cost_expense_account="Expenses Included In Valuation - U5",
+			operation_rates=[
+				frappe._dict(operation="Polish", currency="USD", pricing_basis="Per Edge Meter", rate=4.0, cost_rate=2.0, cost_rate_set=1, enabled=1),
+				frappe._dict(operation="Special Hole", currency="USD", pricing_basis="Per Unit", rate=0.0, cost_rate=0.0, cost_rate_set=0, enabled=1),
+			],
+		)
+		real_get_cached_value = frappe.get_cached_value
+
+		def _fake_cached_value(doctype, name, fieldname=None, *args, **kwargs):
+			if doctype == "Company" and name == "UAT5 USD Co" and fieldname == "default_currency":
+				return "USD"
+			return real_get_cached_value(doctype, name, fieldname, *args, **kwargs)
+
+		with patch("glass_factory.glass_factory.stock_posting._settings", return_value=frappe._dict({"cut_wip_warehouse": "WIP - U5", "final_goods_warehouse": "Finished - U5"})), \
+			patch("glass_factory.glass_factory.stock_posting._glass_factory_settings", return_value=incomplete_usd_settings), \
+			patch("glass_factory.glass_factory.processing_cost.frappe.get_single", return_value=incomplete_usd_settings), \
+			patch("glass_factory.glass_factory.stock_posting._company_from_processing_job", return_value="UAT5 USD Co"), \
+			patch("glass_factory.glass_factory.stock_posting.item_role", side_effect=lambda item: "Cut WIP" if "CUT" in item else "Final"), \
+			patch("glass_factory.glass_factory.stock_posting._stock_uom", return_value="Nos"), \
+			patch("glass_factory.glass_factory.stock_posting.ensure_output_batch", side_effect=lambda item, *args, **kwargs: "UAT5-CUT-BATCH" if "CUT" in item else "UAT5-FINAL-BATCH"), \
+			patch("glass_factory.glass_factory.stock_posting.batch_row_fields", side_effect=lambda item, batch: {"batch_no": batch, "use_serial_batch_fields": 1} if batch else {}), \
+			patch("frappe.get_cached_value", side_effect=_fake_cached_value), \
+			patch("frappe.db.get_value", return_value=frappe._dict(item_code="GLS-CLEAR-8MM-1200X800-POL-HOL02-SHOL01-SLT03-SSLT01-TMP", gf_final_item="GLS-CLEAR-8MM-1200X800-POL-HOL02-SHOL01-SLT03-SSLT01-TMP")):
+			with self.assertRaises(frappe.ValidationError) as ctx:
+				build_processing_repack(processing_job)
+
+		msg = str(ctx.exception)
+		self.assertIn("Special Hole (Per Unit, USD)", msg)
+		self.assertIn("Temper (Per Square Meter, USD)", msg)
+		self.assertNotIn("Polish (Per Edge Meter, USD)", msg)
 
 	def test_pending_special_operations_block_repack2(self):
 		processing_job = frappe._dict(
@@ -647,3 +836,644 @@ class TestSpecProductionIntegration(IntegrationTestCase):
 		_cancel_and_delete("Cutting Job", job.name)
 		so.cancel()
 		_cancel_and_delete("Quotation", quotation.name)
+
+
+class TestUAT5TwoModeProcessingCosting(unittest.TestCase):
+	"""Strictly savepoint-isolated UAT-5 verification of both capitalization modes and USD policy."""
+
+	CUSTOMER = "UAT5-CUST-COSTING"
+	BUY_PL_TZS = "UAT5-BUY-TZS"
+	SELL_PL_TZS = "UAT5-SELL-TZS"
+	BUY_PL_USD = "UAT5-BUY-USD"
+	SELL_PL_USD = "UAT5-SELL-USD"
+
+	def setUp(self):
+		from glass_factory.glass_factory.settings_validation import get_operating_company
+
+		frappe.set_user("Administrator")
+		self._sp = f"sp_uat5_{self._testMethodName[-30:]}"
+		frappe.db.savepoint(self._sp)
+
+		self.company = get_operating_company()
+		if not self.company:
+			self.skipTest("Operating company is not configured on this site.")
+		self.company_currency = frappe.get_cached_value("Company", self.company, "default_currency") or "TZS"
+		self.raw_item = (
+			"GLS-CLEAR-8MM-3201X2601"
+			if frappe.db.exists("Item", "GLS-CLEAR-8MM-3201X2601")
+			else frappe.db.get_value("Item", {"gf_glass_item_role": "Raw Sheet"}, "name")
+		)
+		if not self.raw_item:
+			self.skipTest("No Raw Sheet Item available on this site.")
+		self.val_account = frappe.db.get_value(
+			"Account",
+			{"company": self.company, "account_type": "Expenses Included In Valuation", "is_group": 0, "disabled": 0},
+			"name",
+		)
+		if not self.val_account:
+			self.skipTest("No active Expenses Included In Valuation account on operating company.")
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.db.rollback(save_point=self._sp)
+		frappe.clear_document_cache("Glass Factory Settings", "Glass Factory Settings")
+		super().tearDown()
+
+	def _ensure_customer(self) -> str:
+		if not frappe.db.exists("Customer", self.CUSTOMER):
+			c = frappe.new_doc("Customer")
+			c.customer_name = self.CUSTOMER
+			c.customer_group = frappe.db.get_value("Customer Group", {"is_group": 0}, "name") or "All Customer Groups"
+			c.territory = frappe.db.get_value("Territory", {"is_group": 0}, "name") or "All Territories"
+			c.insert(ignore_permissions=True)
+		return self.CUSTOMER
+
+	def _ensure_price_list(self, name: str, currency: str, *, buying: int = 0, selling: int = 0) -> str:
+		if not frappe.db.exists("Price List", name):
+			pl = frappe.new_doc("Price List")
+			pl.price_list_name = name
+			pl.currency = currency
+			pl.buying = buying
+			pl.selling = selling
+			pl.enabled = 1
+			pl.insert(ignore_permissions=True)
+		return name
+
+	def _ensure_item_price(self, item_code: str, price_list: str, currency: str, uom: str, rate: float, *, buying: int = 0, selling: int = 0):
+		existing = frappe.db.get_value(
+			"Item Price",
+			{"item_code": item_code, "price_list": price_list, "currency": currency, "uom": uom},
+			"name",
+		)
+		if existing:
+			frappe.db.set_value("Item Price", existing, "price_list_rate", rate, update_modified=False)
+			return existing
+		ip = frappe.new_doc("Item Price")
+		ip.item_code = item_code
+		ip.price_list = price_list
+		ip.currency = currency
+		ip.uom = uom
+		ip.buying = buying
+		ip.selling = selling
+		ip.price_list_rate = rate
+		ip.insert(ignore_permissions=True)
+		return ip.name
+
+	def _ensure_batch(self, item_code: str, batch_id: str) -> str:
+		if not frappe.db.exists("Batch", batch_id):
+			b = frappe.new_doc("Batch")
+			b.batch_id = batch_id
+			b.item = item_code
+			b.insert(ignore_permissions=True)
+		return batch_id
+
+	def _configure_tzs_test_settings(self, *, capitalize: int, op_specs: list[tuple]):
+		from glass_factory.glass_factory.settings_validation import get_area_uom
+
+		area_uom = get_area_uom()
+		self._ensure_price_list(self.BUY_PL_TZS, "TZS", buying=1)
+		self._ensure_price_list(self.SELL_PL_TZS, "TZS", selling=1)
+		self._ensure_item_price(self.raw_item, self.BUY_PL_TZS, "TZS", "Nos", 83258.01, buying=1)
+		self._ensure_item_price(self.raw_item, self.SELL_PL_TZS, "TZS", area_uom, 15000.0, selling=1)
+
+		settings = frappe.get_single("Glass Factory Settings")
+		settings.default_buying_price_list = self.BUY_PL_TZS
+		settings.default_selling_price_list = self.SELL_PL_TZS
+		settings.capitalize_processing_costs = 1 if capitalize else 0
+		settings.processing_cost_expense_account = self.val_account
+
+		cpls = [r for r in (settings.get("currency_price_lists") or []) if r.currency != "TZS"]
+		cpls.append(
+			{
+				"currency": "TZS",
+				"buying_price_list": self.BUY_PL_TZS,
+				"selling_price_list": self.SELL_PL_TZS,
+				"enabled": 1,
+			}
+		)
+		settings.set("currency_price_lists", cpls)
+
+		rates = [r for r in (settings.get("operation_rates") or []) if r.currency != "TZS"]
+		for op, basis, sell_rate, cost_rate, cost_set, enabled in op_specs:
+			rates.append(
+				{
+					"operation": op,
+					"currency": "TZS",
+					"pricing_basis": basis,
+					"rate": sell_rate,
+					"cost_rate": cost_rate,
+					"cost_rate_set": cost_set,
+					"enabled": enabled,
+				}
+			)
+		settings.set("operation_rates", rates)
+		settings.save(ignore_permissions=True)
+		frappe.clear_document_cache("Glass Factory Settings", "Glass Factory Settings")
+		return settings
+
+	def _run_two_piece_flow(self, *, prefix: str, sell_price_list: str, raw_batch_id: str, settings, deliver_and_invoice: bool = True):
+		from erpnext.selling.doctype.quotation.quotation import make_sales_order
+		from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
+		from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_invoice
+
+		customer = self._ensure_customer()
+		raw_batch = self._ensure_batch(self.raw_item, raw_batch_id)
+
+		mr = frappe.new_doc("Stock Entry")
+		mr.stock_entry_type = "Material Receipt"
+		mr.purpose = "Material Receipt"
+		mr.company = self.company
+		mr.posting_date = today()
+		mr.append(
+			"items",
+			{
+				"item_code": self.raw_item,
+				"t_warehouse": settings.raw_warehouse,
+				"qty": 1,
+				"basic_rate": 83258.01,
+				"batch_no": raw_batch,
+				"use_serial_batch_fields": 1,
+			},
+		)
+		mr.insert(ignore_permissions=True)
+		mr.submit()
+
+		spec = frappe.new_doc("Glass Product Specification")
+		spec.company = self.company
+		spec.customer = customer
+		spec.currency = "TZS"
+		spec.price_list = sell_price_list
+		spec.raw_sheet_item = self.raw_item
+		spec.length_mm = 1200
+		spec.width_mm = 800
+		spec.qty = 2
+		spec.polish = 1
+		spec.hole_count = 2
+		spec.temper = 1
+		spec.insert(ignore_permissions=True)
+		spec.refresh_pricing()
+		spec.reload()
+		spec.generate_items()
+		spec.reload()
+		spec.submit()
+		spec.reload()
+
+		q_res = add_spec_to_transaction(
+			spec.name,
+			"Quotation",
+			target_header={
+				"quotation_to": "Customer",
+				"party_name": customer,
+				"company": self.company,
+				"currency": "TZS",
+				"selling_price_list": sell_price_list,
+			},
+			existing_items=[],
+		)
+		qtn = frappe.get_doc("Quotation", q_res["name"])
+		qtn.submit()
+
+		so = frappe.get_doc(make_sales_order(qtn.name))
+		so.delivery_date = today()
+		so.insert(ignore_permissions=True)
+		so.submit()
+
+		cj = make_cutting_job(so.name)
+		cj.source_sheets[0].batch_no = raw_batch
+		cj.source_sheets[0].qty_consumed = 1
+		cj.source_sheets[0].remnant_length_mm = 3201
+		cj.source_sheets[0].remnant_width_mm = 1801
+		cj.source_sheets[0].remnant_qty = 1
+		cj.source_sheets[0].scrap_qty = 0.640800
+		cj.save(ignore_permissions=True)
+		cj.submit()
+
+		r1_name = cj.create_repack_stock_entry()["stock_entry"]
+		cj.submit_repack_stock_entry()
+		r1 = frappe.get_doc("Stock Entry", r1_name)
+
+		gpj = frappe.get_doc("Glass Processing Job", cj.start_processing()["processing_job"])
+		for op in gpj.operations:
+			op.status = "Completed"
+		gpj.save(ignore_permissions=True)
+		gpj.submit()
+
+		r2_name = gpj.create_repack_stock_entry()["stock_entry"]
+		gpj.submit_repack_stock_entry()
+		r2 = frappe.get_doc("Stock Entry", r2_name)
+
+		dn = si = None
+		fin_batch = next((r.batch_no for r in r2.items if r.t_warehouse and r.get("gf_source_item_role") == "Final"), None)
+		if deliver_and_invoice:
+			dn = frappe.get_doc(make_delivery_note(so.name))
+			dn.posting_date = today()
+			dn.items[0].warehouse = settings.final_goods_warehouse
+			dn.items[0].batch_no = fin_batch
+			dn.items[0].use_serial_batch_fields = 1
+			dn.insert(ignore_permissions=True)
+			dn.submit()
+
+			si = frappe.get_doc(make_sales_invoice(dn.name))
+			si.posting_date = today()
+			si.insert(ignore_permissions=True)
+			si.submit()
+
+		vouchers = [
+			("Stock Entry", mr.name),
+			("Stock Entry", r1.name),
+			("Stock Entry", r2.name),
+		]
+		if dn:
+			vouchers.append(("Delivery Note", dn.name))
+		if si:
+			vouchers.append(("Sales Invoice", si.name))
+
+		batches = list({r.batch_no for se in (mr, r1, r2) for r in se.items if r.get("batch_no")})
+		cut_row = next(r for r in r1.items if r.t_warehouse and r.get("gf_source_item_role") == "Cut WIP")
+		rem_row = next((r for r in r1.items if r.t_warehouse and r.get("gf_source_item_role") == "Remnant"), None)
+		scrap_row = next((r for r in r1.items if r.t_warehouse and r.get("gf_source_item_role") == "Scrap"), None)
+		fin_row = next(r for r in r2.items if r.t_warehouse and r.get("gf_source_item_role") == "Final")
+
+		r1_cut_sle_val = flt(
+			frappe.db.get_value(
+				"Stock Ledger Entry",
+				{"voucher_type": "Stock Entry", "voucher_no": r1.name, "item_code": cut_row.item_code, "is_cancelled": 0},
+				"stock_value_difference",
+			),
+			2,
+		)
+		r2_fin_sle = frappe.db.get_value(
+			"Stock Ledger Entry",
+			{"voucher_type": "Stock Entry", "voucher_no": r2.name, "item_code": fin_row.item_code, "is_cancelled": 0},
+			["stock_value_difference", "valuation_rate"],
+			as_dict=True,
+		)
+		r2_gl = {
+			r.account: flt(r.debit - r.credit, 2)
+			for r in frappe.db.sql(
+				"SELECT account, SUM(debit) AS debit, SUM(credit) AS credit "
+				"FROM `tabGL Entry` WHERE voucher_type='Stock Entry' AND voucher_no=%s AND is_cancelled=0 GROUP BY account",
+				(r2.name,),
+				as_dict=True,
+			)
+		}
+		dn_gl = {}
+		if dn:
+			dn_gl = {
+				r.account: flt(r.debit - r.credit, 2)
+				for r in frappe.db.sql(
+					"SELECT account, SUM(debit) AS debit, SUM(credit) AS credit "
+					"FROM `tabGL Entry` WHERE voucher_type='Delivery Note' AND voucher_no=%s AND is_cancelled=0 GROUP BY account",
+					(dn.name,),
+					as_dict=True,
+				)
+			}
+
+		evidence = {
+			"prefix": prefix,
+			"spec_processing_cost_per_piece": flt(spec.processing_cost_per_piece, 2),
+			"wip_val": r1_cut_sle_val,
+			"remnant_val": flt(rem_row.basic_amount, 2) if rem_row else 0.0,
+			"scrap_qty": flt(scrap_row.qty, 6) if scrap_row else 0.0,
+			"scrap_val": flt(scrap_row.basic_amount, 2) if scrap_row else 0.0,
+			"r2_additional_costs": [
+				{
+					"expense_account": c.expense_account,
+					"amount": flt(c.amount, 2),
+					"base_amount": flt(c.base_amount, 2),
+					"account_currency": c.account_currency,
+				}
+				for c in (r2.get("additional_costs") or [])
+			],
+			"fin_sle_val": flt(r2_fin_sle.stock_value_difference, 2) if r2_fin_sle else 0.0,
+			"fin_unit_rate": flt(r2_fin_sle.valuation_rate, 4) if r2_fin_sle else 0.0,
+			"r2_gl": r2_gl,
+			"dn_gl": dn_gl,
+			"si_grand_total": flt(si.grand_total, 2) if si else 0.0,
+		}
+
+		# Reverse-cancel all UAT5 vouchers in strict dependency order
+		if si:
+			si.reload()
+			si.cancel()
+		if dn:
+			dn.reload()
+			dn.cancel()
+		r2.reload()
+		r2.cancel()
+		gpj.reload()
+		gpj.cancel()
+		r1.reload()
+		r1.cancel()
+		cj.reload()
+		cj.cancel()
+		so.reload()
+		so.cancel()
+		qtn.reload()
+		qtn.cancel()
+		mr.reload()
+		mr.cancel()
+
+		# Assert zero active GL, SLE, batch qty, and AR for this UAT5 run
+		active_gl = 0
+		active_sle = 0
+		for vtype, vno in vouchers:
+			active_gl += frappe.db.count("GL Entry", {"voucher_type": vtype, "voucher_no": vno, "is_cancelled": 0})
+			active_sle += frappe.db.count("Stock Ledger Entry", {"voucher_type": vtype, "voucher_no": vno, "is_cancelled": 0})
+		self.assertEqual(active_gl, 0, f"{prefix}: expected 0 active GL entries after cancel")
+		self.assertEqual(active_sle, 0, f"{prefix}: expected 0 active SLE entries after cancel")
+		for bno in batches:
+			bqty = flt(
+				frappe.db.sql(
+					"SELECT COALESCE(SUM(actual_qty), 0) FROM `tabStock Ledger Entry` "
+					"WHERE batch_no=%s AND is_cancelled=0",
+					(bno,),
+				)[0][0],
+				6,
+			)
+			self.assertEqual(bqty, 0.0, f"{prefix}: batch {bno} not zeroed after cancel")
+		if si:
+			ar_net = flt(
+				frappe.db.sql(
+					"SELECT COALESCE(SUM(debit - credit), 0) FROM `tabGL Entry` "
+					"WHERE party_type='Customer' AND party=%s AND is_cancelled=0",
+					(customer,),
+				)[0][0],
+				2,
+			)
+			self.assertEqual(ar_net, 0.0, f"{prefix}: expected 0 AR net for {customer} after cancel")
+
+		return evidence
+
+	def test_uat5_tzs_two_piece_capitalization_off_and_on_reconciliation(self):
+		op_specs = [
+			("Polish", "Per Edge Meter", 1000.0, 500.0, 1, 1),
+			("Hole", "Per Unit", 2000.0, 1000.0, 1, 1),
+			("Temper", "Per Square Meter", 5000.0, 2500.0, 1, 1),
+		]
+		# Independent calculation for 2 pcs of 1200x800 (edge=4.0m, area=0.96m2, holes=2)
+		expected_per_piece = flt(500.0 * 4.0 + 1000.0 * 2 + 2500.0 * 0.96, 2)
+		expected_two_pcs = flt(expected_per_piece * 2, 2)
+		self.assertEqual(expected_per_piece, 6400.0)
+		self.assertEqual(expected_two_pcs, 12800.0)
+
+		inv_acct = frappe.db.get_value("Company", self.company, "default_inventory_account")
+		cogs_acct = frappe.db.get_value("Company", self.company, "default_expense_account")
+
+		# Mode A: Capitalization OFF
+		frappe.db.savepoint("sp_uat5_mode_off")
+		try:
+			settings_off = self._configure_tzs_test_settings(capitalize=0, op_specs=op_specs)
+			ev_off = self._run_two_piece_flow(
+				prefix="UAT5-OFF",
+				sell_price_list=self.SELL_PL_TZS,
+				raw_batch_id="UAT5-OFF-RAW-01",
+				settings=settings_off,
+			)
+		finally:
+			frappe.db.rollback(save_point="sp_uat5_mode_off")
+			frappe.clear_document_cache("Glass Factory Settings", "Glass Factory Settings")
+
+		self.assertEqual(ev_off["spec_processing_cost_per_piece"], expected_per_piece)
+		self.assertEqual(ev_off["r2_additional_costs"], [])
+		self.assertAlmostEqual(ev_off["fin_sle_val"], ev_off["wip_val"], places=2)
+		self.assertEqual(flt(ev_off["r2_gl"].get(self.val_account, 0.0), 2), 0.0)
+		self.assertAlmostEqual(flt(ev_off["dn_gl"].get(cogs_acct, 0.0), 2), ev_off["wip_val"], places=2)
+
+		# Mode B: Capitalization ON
+		frappe.db.savepoint("sp_uat5_mode_on")
+		try:
+			settings_on = self._configure_tzs_test_settings(capitalize=1, op_specs=op_specs)
+			ev_on = self._run_two_piece_flow(
+				prefix="UAT5-ON",
+				sell_price_list=self.SELL_PL_TZS,
+				raw_batch_id="UAT5-ON-RAW-01",
+				settings=settings_on,
+			)
+		finally:
+			frappe.db.rollback(save_point="sp_uat5_mode_on")
+			frappe.clear_document_cache("Glass Factory Settings", "Glass Factory Settings")
+
+		self.assertEqual(ev_on["spec_processing_cost_per_piece"], expected_per_piece)
+		self.assertEqual(len(ev_on["r2_additional_costs"]), 1)
+		add_row = ev_on["r2_additional_costs"][0]
+		self.assertEqual(add_row["expense_account"], self.val_account)
+		self.assertAlmostEqual(add_row["amount"], expected_two_pcs, places=2)
+		self.assertAlmostEqual(add_row["base_amount"], expected_two_pcs, places=2)
+		self.assertAlmostEqual(flt(ev_on["r2_gl"].get(inv_acct, 0.0), 2), expected_two_pcs, places=2)
+		self.assertAlmostEqual(flt(ev_on["r2_gl"].get(self.val_account, 0.0), 2), -expected_two_pcs, places=2)
+		self.assertAlmostEqual(ev_on["fin_sle_val"], flt(ev_on["wip_val"] + expected_two_pcs, 2), places=2)
+		self.assertAlmostEqual(ev_on["fin_unit_rate"], flt((ev_on["wip_val"] + expected_two_pcs) / 2, 4), places=4)
+		self.assertAlmostEqual(flt(ev_on["dn_gl"].get(cogs_acct, 0.0), 2), flt(ev_on["wip_val"] + expected_two_pcs, 2), places=2)
+		self.assertAlmostEqual(ev_on["si_grand_total"], ev_off["si_grand_total"], places=2)
+
+	def test_uat5_live_deployed_settings_tzs_job_and_zero_vs_unset_policy(self):
+		from glass_factory.glass_factory.processing_cost import missing_operation_cost_rates
+		from glass_factory.glass_factory.stock_posting import build_processing_repack
+
+		live_settings = frappe.get_single("Glass Factory Settings")
+		if not live_settings.default_selling_price_list:
+			self.skipTest("No default selling price list configured on live site.")
+
+		mock_job = frappe._dict(
+			name="GPJ-UAT5-LIVE-CHECK",
+			operations=[
+				frappe._dict(operation="POL"),
+				frappe._dict(operation="HOL"),
+				frappe._dict(operation="TMP"),
+			],
+		)
+		# Missing USD rates must NOT affect a valid TZS job on EAGLE MANUFACTURING LIMITED.
+		self.assertEqual(missing_operation_cost_rates(mock_job, self.company), [])
+
+		# Compute expected addition directly from live Settings (read-only)
+		live_map = {
+			(r.operation, r.currency, r.pricing_basis): flt(r.cost_rate)
+			for r in (live_settings.get("operation_rates") or [])
+			if cint(r.enabled)
+		}
+		if cint(live_settings.get("capitalize_processing_costs")):
+			expected_live_add = flt(
+				(
+					live_map.get(("Polish", self.company_currency, "Per Edge Meter"), 0.0) * 4.0
+					+ live_map.get(("Hole", self.company_currency, "Per Unit"), 0.0) * 2
+					+ live_map.get(("Temper", self.company_currency, "Per Square Meter"), 0.0) * 0.96
+				)
+				* 2,
+				2,
+			)
+		else:
+			expected_live_add = 0.0
+
+		ev_live = self._run_two_piece_flow(
+			prefix="UAT5-LIVE",
+			sell_price_list=live_settings.default_selling_price_list,
+			raw_batch_id="UAT5-LIVE-RAW-01",
+			settings=live_settings,
+			deliver_and_invoice=False,
+		)
+		actual_live_add = flt(sum(r["amount"] for r in ev_live["r2_additional_costs"]), 2)
+		self.assertAlmostEqual(actual_live_add, expected_live_add, places=2)
+
+		# Verify unset zero (cost_rate=0, cost_rate_set=0) blocks Repack #2,
+		# while intentional zero (cost_rate=0, cost_rate_set=1) succeeds with 0 added.
+		self._configure_tzs_test_settings(
+			capitalize=1,
+			op_specs=[
+				("Polish", "Per Edge Meter", 1000.0, 500.0, 1, 1),
+				("Special Hole", "Per Unit", 0.0, 0.0, 0, 1),
+			],
+		)
+		shol_job = frappe._dict(
+			name="GPJ-UAT5-SHOL",
+			cutting_job="CJ-UAT5-SHOL",
+			company=self.company,
+			inputs=[
+				frappe._dict(
+					idx=1,
+					cut_wip_item="GLS-CLEAR-8MM-1200X800-CUT",
+					sales_order="SO-UAT5-SHOL",
+					sales_order_item="SOI-UAT5-SHOL",
+					length_mm=1200,
+					width_mm=800,
+					qty=1,
+				)
+			],
+			outputs=[
+				frappe._dict(
+					idx=1,
+					final_item="GLS-CLEAR-8MM-1200X800-POL-HOL02-TMP",
+					sales_order="SO-UAT5-SHOL",
+					sales_order_item="SOI-UAT5-SHOL",
+					length_mm=1200,
+					width_mm=800,
+					qty=1,
+				)
+			],
+			operations=[
+				frappe._dict(idx=1, operation="POL", operation_label="Polish", status="Completed", qty=1, operation_count=1, sales_order_item="SOI-UAT5-SHOL"),
+				frappe._dict(idx=2, operation="SHOL", operation_label="Special Hole", status="Completed", qty=1, operation_count=1, sales_order_item="SOI-UAT5-SHOL"),
+			],
+		)
+		real_get_value = frappe.db.get_value
+
+		def _fake_get_value(doctype, *args, **kwargs):
+			if doctype == "Sales Order Item":
+				return frappe._dict(item_code="GLS-CLEAR-8MM-1200X800-POL-HOL02-TMP", gf_final_item="GLS-CLEAR-8MM-1200X800-POL-HOL02-TMP")
+			return real_get_value(doctype, *args, **kwargs)
+
+		with patch("glass_factory.glass_factory.stock_posting.item_role", side_effect=lambda item: "Cut WIP" if "CUT" in item else "Final"), \
+			patch("glass_factory.glass_factory.stock_posting._stock_uom", return_value="Nos"), \
+			patch("glass_factory.glass_factory.stock_posting.ensure_output_batch", side_effect=lambda item, *a, **kw: "UAT5-CUT-SHOL" if "CUT" in item else "UAT5-FIN-SHOL"), \
+			patch("glass_factory.glass_factory.stock_posting.batch_row_fields", side_effect=lambda item, b: {"batch_no": b, "use_serial_batch_fields": 1}), \
+			patch("frappe.db.get_value", side_effect=_fake_get_value):
+			with self.assertRaises(frappe.ValidationError) as ctx:
+				build_processing_repack(shol_job)
+			self.assertIn("Special Hole (Per Unit, TZS)", str(ctx.exception))
+
+			# Flip Special Hole to intentional zero (cost_rate_set=1)
+			self._configure_tzs_test_settings(
+				capitalize=1,
+				op_specs=[
+					("Polish", "Per Edge Meter", 1000.0, 500.0, 1, 1),
+					("Special Hole", "Per Unit", 0.0, 0.0, 1, 1),
+				],
+			)
+			se = build_processing_repack(shol_job)
+			self.assertEqual(len(se.additional_costs), 1)
+			self.assertAlmostEqual(flt(se.additional_costs[0].amount), 2000.0, places=2)
+
+	def test_uat5_usd_commercial_spec_complete_rates_and_missing_rate_policy(self):
+		from glass_factory.glass_factory.settings_validation import get_area_uom
+		from glass_factory.glass_factory.spec_pricing import collect_pricing_warnings
+
+		if not frappe.db.exists("Currency", "USD") or not cint(frappe.db.get_value("Currency", "USD", "enabled")):
+			self.skipTest("USD currency is not enabled on this site.")
+
+		area_uom = get_area_uom()
+		customer = self._ensure_customer()
+		self._ensure_price_list(self.BUY_PL_USD, "USD", buying=1)
+		self._ensure_price_list(self.SELL_PL_USD, "USD", selling=1)
+		self._ensure_item_price(self.raw_item, self.BUY_PL_USD, "USD", "Nos", 35.0, buying=1)
+		self._ensure_item_price(self.raw_item, self.SELL_PL_USD, "USD", area_uom, 6.0, selling=1)
+
+		settings = frappe.get_single("Glass Factory Settings")
+		cpls = [r for r in (settings.get("currency_price_lists") or []) if r.currency != "USD"]
+		cpls.append(
+			{
+				"currency": "USD",
+				"buying_price_list": self.BUY_PL_USD,
+				"selling_price_list": self.SELL_PL_USD,
+				"enabled": 1,
+			}
+		)
+		settings.set("currency_price_lists", cpls)
+		rates = [r for r in (settings.get("operation_rates") or []) if r.currency != "USD"]
+		rates.extend(
+			[
+				{"operation": "Polish", "currency": "USD", "pricing_basis": "Per Edge Meter", "rate": 1.0, "cost_rate": 0.5, "cost_rate_set": 1, "enabled": 1},
+				{"operation": "Hole", "currency": "USD", "pricing_basis": "Per Unit", "rate": 2.0, "cost_rate": 1.0, "cost_rate_set": 1, "enabled": 1},
+				{"operation": "Temper", "currency": "USD", "pricing_basis": "Per Square Meter", "rate": 5.0, "cost_rate": 2.5, "cost_rate_set": 1, "enabled": 1},
+				{"operation": "Bevel", "currency": "USD", "pricing_basis": "Per Edge Meter", "rate": 1.5, "cost_rate": 0.0, "cost_rate_set": 1, "enabled": 1},
+			]
+		)
+		settings.set("operation_rates", rates)
+		settings.save(ignore_permissions=True)
+		frappe.clear_document_cache("Glass Factory Settings", "Glass Factory Settings")
+
+		# Complete USD spec
+		spec_ok = frappe.new_doc("Glass Product Specification")
+		spec_ok.company = self.company
+		spec_ok.customer = customer
+		spec_ok.currency = "USD"
+		spec_ok.price_list = self.SELL_PL_USD
+		spec_ok.raw_sheet_item = self.raw_item
+		spec_ok.length_mm = 1200
+		spec_ok.width_mm = 800
+		spec_ok.qty = 2
+		spec_ok.polish = 1
+		spec_ok.hole_count = 2
+		spec_ok.temper = 1
+		spec_ok.insert(ignore_permissions=True)
+		spec_ok.refresh_pricing()
+		spec_ok.reload()
+
+		expected_usd_cost = flt(0.5 * 4.0 + 1.0 * 2 + 2.5 * 0.96, 2)
+		expected_usd_sell_ops = flt(1.0 * 4.0 + 2.0 * 2 + 5.0 * 0.96, 2)
+		self.assertEqual(expected_usd_cost, 6.40)
+		self.assertAlmostEqual(flt(spec_ok.processing_cost_per_piece), expected_usd_cost, places=2)
+		self.assertAlmostEqual(flt(spec_ok.processing_amount_per_piece), expected_usd_sell_ops, places=2)
+
+		# Intentional zero cost on Bevel USD must NOT emit missing-cost warning
+		spec_bev = frappe.new_doc("Glass Product Specification")
+		spec_bev.company = self.company
+		spec_bev.customer = customer
+		spec_bev.currency = "USD"
+		spec_bev.price_list = self.SELL_PL_USD
+		spec_bev.raw_sheet_item = self.raw_item
+		spec_bev.length_mm = 1200
+		spec_bev.width_mm = 800
+		spec_bev.qty = 1
+		spec_bev.bevel = 1
+		spec_bev.insert(ignore_permissions=True)
+		spec_bev.refresh_pricing()
+		spec_bev.reload()
+		warnings = collect_pricing_warnings(spec_bev)
+		self.assertFalse(any("Bevel" in w for w in warnings), f"Intentional zero should not warn: {warnings}")
+
+		# Missing USD rate (Sandblast) must raise ValidationError (no silent mispricing)
+		spec_miss = frappe.new_doc("Glass Product Specification")
+		spec_miss.company = self.company
+		spec_miss.customer = customer
+		spec_miss.currency = "USD"
+		spec_miss.price_list = self.SELL_PL_USD
+		spec_miss.raw_sheet_item = self.raw_item
+		spec_miss.length_mm = 1200
+		spec_miss.width_mm = 800
+		spec_miss.qty = 1
+		spec_miss.sandblast = 1
+		spec_miss.insert(ignore_permissions=True)
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			spec_miss.refresh_pricing()
+		self.assertIn("Missing operation rate", str(ctx.exception))
+		self.assertIn("Sandblast", str(ctx.exception))
