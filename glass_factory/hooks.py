@@ -196,6 +196,7 @@ doc_events = {
 		"on_update": "glass_factory.glass_factory.design_attachments.on_document_update_sync_design_attachments",
 	},
 	"Glass Processing Job": {
+		"before_submit": "glass_factory.glass_factory.payment_controls.validate_processing_job_payment_before_submit",
 		"on_update": "glass_factory.glass_factory.design_attachments.on_document_update_sync_design_attachments",
 	},
 	"Delivery Note": {

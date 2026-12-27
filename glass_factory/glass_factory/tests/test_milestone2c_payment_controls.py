@@ -1783,3 +1783,131 @@ class TestPaymentIntegrityHardening(_PaymentControlTestBase):
 		self.assertTrue(st_x["ambiguous_allocation"])
 		self.assertFalse(st_x["production_allowed"])
 		self.assertFalse(st_x["delivery_allowed"])
+
+
+class TestProcessingJobAndWorkspaceHardening(_PaymentControlTestBase):
+	"""Regression tests for Glass Processing Job payment gating and Workspace/Sidebar integrity."""
+
+	def _make_draft_processing_job(self, so, *, cutting_job=None, qty=1):
+		gpj = frappe.new_doc("Glass Processing Job")
+		gpj.company = self.company
+		if cutting_job:
+			gpj.cutting_job = cutting_job
+		gpj.append(
+			"inputs",
+			{
+				"sales_order": so.name,
+				"sales_order_item": so.items[0].name,
+				"cut_wip_item": self.wip_item,
+				"warehouse": self.wip_wh,
+				"qty": qty,
+			},
+		)
+		gpj.append(
+			"outputs",
+			{
+				"sales_order": so.name,
+				"sales_order_item": so.items[0].name,
+				"final_item": self.final_item,
+				"warehouse": self.final_wh,
+				"qty": qty,
+			},
+		)
+		gpj.append("operations", {"operation": "POL", "operation_label": "Polish", "status": "Pending"})
+		gpj.insert(ignore_permissions=True)
+		return gpj
+
+	def test_standalone_processing_job_blocked_without_advance(self):
+		self._enable_controls(enabled=1, prod_pct=50.0, deliv_pct=100.0)
+		so = self._create_glass_so(qty=2, rate=50000.0)
+		gpj = self._make_draft_processing_job(so, qty=1)
+		with self.assertRaisesRegex(frappe.ValidationError, "Production cannot begin"):
+			gpj.submit()
+		# Recording exact 50% advance allows submission
+		self._record_advance(so, 50000.0, ref_no="GPJ-ADV")
+		gpj.reload()
+		gpj.submit()
+		self.assertEqual(gpj.docstatus, 1)
+
+	def test_linked_processing_job_honors_cutting_job_override_and_blocks_on_payment_loss(self):
+		self._enable_controls(enabled=1, prod_pct=50.0, deliv_pct=100.0, allow_overrides=1)
+		raw_batch = self._receive_stock(self.raw_item, self.raw_wh, 2, rate=100000.0)
+		so = self._create_glass_so(qty=2, rate=50000.0)
+		cj = make_cutting_job(so.name)
+		cj.source_sheets[0].batch_no = raw_batch
+		cj.save()
+		ovr = request_payment_override(so.name, STAGE_PRODUCTION, "Cutting Job", cj.name, "Approved rush run")
+		approve_payment_override(ovr["name"])
+		cj.submit()
+		# Linked processing job reuses the Cutting Job's consumed Production override
+		gpj = self._make_draft_processing_job(so, cutting_job=cj.name, qty=1)
+		gpj.submit()
+		self.assertEqual(gpj.docstatus, 1)
+		# A processing repack Stock Entry without a Sales Order must be blocked on submit
+		wip_batch = self._receive_stock(self.wip_item, self.wip_wh, 1, rate=10000.0)
+		se_unlinked = frappe.new_doc("Stock Entry")
+		se_unlinked.company = self.company
+		se_unlinked.stock_entry_type = "Glass Processing Repack"
+		se_unlinked.purpose = "Repack"
+		se_unlinked.gf_glass_stock_flow = "Cut WIP to Final"
+		se_unlinked.append(
+			"items",
+			{
+				"item_code": self.wip_item,
+				"s_warehouse": self.wip_wh,
+				"qty": 1,
+				"batch_no": wip_batch,
+				"use_serial_batch_fields": 1,
+			},
+		)
+		se_unlinked.append(
+			"items",
+			{
+				"item_code": self.final_item,
+				"t_warehouse": self.final_wh,
+				"qty": 1,
+				"basic_rate": 10000.0,
+				"batch_no": self._create_batch(self.final_item, "M2C-FIN-UNL"),
+				"use_serial_batch_fields": 1,
+			},
+		)
+		se_unlinked.insert(ignore_permissions=True)
+		with self.assertRaisesRegex(frappe.ValidationError, "no linked Sales Order"):
+			se_unlinked.submit()
+
+	def test_processing_job_blocked_after_advance_cancelled(self):
+		self._enable_controls(enabled=1, prod_pct=50.0, deliv_pct=100.0)
+		so = self._create_glass_so(qty=2, rate=50000.0)
+		pe = self._record_advance(so, 50000.0, ref_no="GPJ-CANCEL")
+		gpj = self._make_draft_processing_job(so, qty=1)
+		pe.cancel()
+		with self.assertRaisesRegex(frappe.ValidationError, "Production cannot begin"):
+			gpj.submit()
+
+	def test_workspace_and_sidebar_reference_valid_doctypes_and_reports(self):
+		import json
+		from pathlib import Path
+
+		app_root = Path(frappe.get_app_path("glass_factory"))
+		ws = json.loads((app_root / "fixtures" / "glass_factory_workspace.json").read_text())[0]
+		sb = json.loads((app_root / "workspace_sidebar" / "glass_factory.json").read_text())
+		required_reports = {
+			"Glass Product Specification Summary",
+			"Glass Costing and Margin Report",
+			"Glass Production Progress Report",
+			"Glass Cutting Yield and Waste Report",
+			"Glass Processing Cost Report",
+			"Glass Stock Traceability Report",
+			"Layout Visualizer",
+			"Remnant Inventory",
+		}
+		ws_reports = {l["link_to"] for l in ws["links"] if l.get("link_type") == "Report"}
+		sb_reports = {l["link_to"] for l in sb["items"] if l.get("link_type") == "Report"}
+		self.assertEqual(ws_reports, required_reports)
+		self.assertEqual(sb_reports, required_reports)
+		for link in ws["links"]:
+			if link.get("type") == "Link":
+				self.assertTrue(frappe.db.exists(link["link_type"], link["link_to"]), f"Missing {link}")
+		for item in sb["items"]:
+			if item.get("type") == "Link":
+				self.assertTrue(frappe.db.exists(item["link_type"], item["link_to"]), f"Missing {item}")

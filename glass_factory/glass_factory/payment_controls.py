@@ -23,7 +23,10 @@ from frappe.utils import cint, flt, fmt_money, now_datetime
 from erpnext.setup.utils import get_exchange_rate
 
 from glass_factory.glass_factory.authorization import require_doc_permission
-from glass_factory.glass_factory.glass_stock_entry_types import GLASS_CUTTING_REPACK_STOCK_ENTRY_TYPE
+from glass_factory.glass_factory.glass_stock_entry_types import (
+	GLASS_CUTTING_REPACK_STOCK_ENTRY_TYPE,
+	GLASS_PROCESSING_REPACK_STOCK_ENTRY_TYPE,
+)
 from glass_factory.glass_factory.item_resolver import item_role
 from glass_factory.glass_factory.spec_production import sales_order_has_glass_production_items
 
@@ -1449,6 +1452,15 @@ def collect_document_sales_orders(doc) -> list[str]:
 			_add(row.get("sales_order"))
 		for row in doc.get("pieces") or []:
 			_add(row.get("sales_order"))
+	elif doc.doctype == "Glass Processing Job":
+		for row in doc.get("inputs") or []:
+			_add(row.get("sales_order"))
+		for row in doc.get("outputs") or []:
+			_add(row.get("sales_order"))
+		if doc.get("cutting_job") and frappe.db.exists("Cutting Job", doc.cutting_job):
+			cj = frappe.get_doc("Cutting Job", doc.cutting_job)
+			for so_name in collect_document_sales_orders(cj):
+				_add(so_name)
 	elif doc.doctype == "Delivery Note":
 		for row in doc.get("items") or []:
 			_add(row.get("against_sales_order"))
@@ -1464,6 +1476,10 @@ def collect_document_sales_orders(doc) -> list[str]:
 		if doc.get("gf_cutting_job") and frappe.db.exists("Cutting Job", doc.gf_cutting_job):
 			cj = frappe.get_doc("Cutting Job", doc.gf_cutting_job)
 			for so_name in collect_document_sales_orders(cj):
+				_add(so_name)
+		if doc.get("gf_processing_job") and frappe.db.exists("Glass Processing Job", doc.gf_processing_job):
+			gpj = frappe.get_doc("Glass Processing Job", doc.gf_processing_job)
+			for so_name in collect_document_sales_orders(gpj):
 				_add(so_name)
 
 	return orders
@@ -1637,8 +1653,29 @@ def consume_cutting_job_payment_overrides(doc, method=None) -> None:
 	_consume_overrides_for_document(doc, STAGE_PRODUCTION)
 
 
+def validate_processing_job_payment_before_submit(doc, method=None) -> None:
+	"""Hook on Glass Processing Job.before_submit: enforce production advance gate."""
+	if doc.doctype != "Glass Processing Job":
+		return
+	settings = get_payment_control_settings()
+	if not cint(settings.get("enable_payment_controls")):
+		return
+	# When linked to a Cutting Job, honor that Cutting Job's already-consumed Production
+	# override provided financial exposure has not worsened since approval.
+	ref_dt = "Cutting Job" if doc.get("cutting_job") else None
+	ref_dn = doc.get("cutting_job") or None
+	_validate_stage_for_document(
+		doc,
+		STAGE_PRODUCTION,
+		reference_doctype=ref_dt,
+		reference_document=ref_dn,
+		allow_consumed_override=bool(ref_dn),
+		lock_override=False,
+	)
+
+
 def validate_cutting_stock_entry_payment_before_submit(doc, method=None) -> None:
-	"""Hook on Stock Entry.before_submit: block Cutting Repack #1 bypass when payment was lost."""
+	"""Hook on Stock Entry.before_submit: block Cutting/Processing Repack bypass when payment was lost."""
 	if doc.doctype != "Stock Entry":
 		return
 	is_cutting_repack = (
@@ -1648,7 +1685,14 @@ def validate_cutting_stock_entry_payment_before_submit(doc, method=None) -> None
 			and doc.get("stock_entry_type") == GLASS_CUTTING_REPACK_STOCK_ENTRY_TYPE
 		)
 	)
-	if not is_cutting_repack:
+	is_processing_repack = (
+		doc.get("gf_glass_stock_flow") == "Cut WIP to Final"
+		or (
+			bool(doc.get("gf_processing_job"))
+			and doc.get("stock_entry_type") == GLASS_PROCESSING_REPACK_STOCK_ENTRY_TYPE
+		)
+	)
+	if not (is_cutting_repack or is_processing_repack):
 		return
 
 	settings = get_payment_control_settings()
@@ -1657,18 +1701,22 @@ def validate_cutting_stock_entry_payment_before_submit(doc, method=None) -> None
 
 	orders = collect_document_sales_orders(doc)
 	if not orders:
-		# A cutting repack without any identifiable Sales Order cannot bypass payment controls.
+		# A cutting or processing repack without any identifiable Sales Order cannot bypass payment controls.
+		stage_label = "Cutting" if is_cutting_repack else "Processing"
 		frappe.throw(
 			_(
-				"Cutting stock movement {0} has no linked Sales Order. "
-				"Production cutting must be linked to an eligible Sales Order while Payment Controls are enabled."
-			).format(doc.name or "")
+				"{0} stock movement {1} has no linked Sales Order. "
+				"Production must be linked to an eligible Sales Order while Payment Controls are enabled."
+			).format(stage_label, doc.name or "")
 		)
 
-	# Re-evaluate against the linked Cutting Job (if any), allowing its already-consumed
-	# Production override as long as the financial exposure has not worsened since approval.
-	ref_dt = "Cutting Job" if doc.get("gf_cutting_job") else None
-	ref_dn = doc.get("gf_cutting_job") or None
+	# Re-evaluate against the linked Cutting Job (directly or via Processing Job), allowing its
+	# already-consumed Production override as long as the financial exposure has not worsened.
+	cutting_job_name = doc.get("gf_cutting_job") or None
+	if not cutting_job_name and doc.get("gf_processing_job") and frappe.db.exists("Glass Processing Job", doc.gf_processing_job):
+		cutting_job_name = frappe.db.get_value("Glass Processing Job", doc.gf_processing_job, "cutting_job") or None
+	ref_dt = "Cutting Job" if cutting_job_name else None
+	ref_dn = cutting_job_name or None
 	_validate_stage_for_document(
 		doc,
 		STAGE_PRODUCTION,
