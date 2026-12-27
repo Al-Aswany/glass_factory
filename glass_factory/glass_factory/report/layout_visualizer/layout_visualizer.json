@@ -12,8 +12,8 @@
    "options": "Cutting Job"
   }
  ],
- "is_standard": 1,
- "modified": "2026-12-27 18:00:00.000000",
+ "is_standard": "Yes",
+ "modified": "2026-12-27 23:30:00.000000",
  "modified_by": "Administrator",
  "module": "Glass Factory",
  "name": "Layout Visualizer",

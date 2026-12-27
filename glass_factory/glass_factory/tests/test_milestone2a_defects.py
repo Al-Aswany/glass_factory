@@ -356,6 +356,38 @@ class TestLayoutVisualizerMilestone2A(unittest.TestCase):
 		self.assertIn("GlassOptimizer Result", html)
 		self.assertTrue(any(card["label"] == "Sheets Used" for card in summary))
 
+	def test_all_glass_factory_script_reports_have_yes_is_standard(self):
+		from pathlib import Path
+
+		reports_dir = Path(frappe.get_app_path("glass_factory")) / "glass_factory" / "report"
+		report_jsons = sorted(reports_dir.glob("*/*.json"))
+		self.assertTrue(report_jsons, "Expected at least one Glass Factory report JSON")
+		for path in report_jsons:
+			data = json.loads(path.read_text())
+			if data.get("doctype") == "Report":
+				self.assertEqual(
+					data.get("is_standard"),
+					"Yes",
+					f"{path} must set is_standard to string 'Yes', got {data.get('is_standard')!r}",
+				)
+
+		self.assertEqual(
+			frappe.db.get_value("Report", "Layout Visualizer", "is_standard"),
+			"Yes",
+		)
+
+	def test_layout_visualizer_runs_via_query_report_api(self):
+		from frappe.desk import query_report
+
+		result = query_report.run(
+			report_name="Layout Visualizer",
+			filters={"cutting_job": "GF-CUT-2026-00003"},
+			ignore_prepared_report=False,
+			are_default_filters=False,
+		)
+		self.assertIsInstance(result, dict)
+		self.assertIn("lv-", result.get("message") or "")
+
 
 class TestCompanyResolutionMilestone2A(unittest.TestCase):
 	"""Section 6 regression suite using two companies."""
