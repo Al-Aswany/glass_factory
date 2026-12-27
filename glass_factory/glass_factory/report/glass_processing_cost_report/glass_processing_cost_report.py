@@ -6,11 +6,12 @@ from typing import Dict, List
 import frappe
 from frappe import _
 from frappe.query_builder import DocType
-from frappe.utils import flt
+from frappe.utils import cint, flt
 
 from glass_factory.glass_factory.report.report_utils import (
 	apply_company_permission_filter,
 	apply_creation_date_filter,
+	resolve_operation_row_internal_cost,
 	totals_summary,
 )
 from glass_factory.glass_factory.spec_pricing import get_operation_cost_rate
@@ -61,25 +62,30 @@ def _columns() -> List[Dict]:
 def _data(filters: Dict) -> List[Dict]:
 	Spec = DocType("Glass Product Specification")
 	Op = DocType("Glass Spec Operation Pricing")
+	has_cost_rate_set = frappe.get_meta("Glass Spec Operation Pricing").has_field("cost_rate_set")
+	fields = [
+		Spec.name.as_("specification"),
+		Spec.customer,
+		Spec.company,
+		Spec.currency,
+		Spec.docstatus,
+		Spec.creation,
+		Op.operation,
+		Op.pricing_basis,
+		Op.quantity,
+		Op.rate,
+		Op.amount,
+		Op.cost_rate,
+		Op.cost_amount,
+	]
+	if has_cost_rate_set:
+		fields.append(Op.cost_rate_set)
 
 	query = (
 		frappe.qb.from_(Op)
 		.inner_join(Spec)
 		.on(Op.parent == Spec.name)
-		.select(
-			Spec.name.as_("specification"),
-			Spec.customer,
-			Spec.company,
-			Spec.currency,
-			Spec.creation,
-			Op.operation,
-			Op.pricing_basis,
-			Op.quantity,
-			Op.rate,
-			Op.amount,
-			Op.cost_rate,
-			Op.cost_amount,
-		)
+		.select(*fields)
 		.where(Spec.docstatus < 2)
 	)
 	query = apply_company_permission_filter(query, Spec, filters.get("company"))
@@ -97,16 +103,15 @@ def _data(filters: Dict) -> List[Dict]:
 
 
 def build_operation_cost_row(row: Dict) -> Dict:
-	"""Map a joined spec/operation-pricing row to report output."""
+	"""Map a joined spec/operation-pricing row to report output using unified snapshot logic."""
 	currency = row.get("currency") or ""
 	qty = flt(row.get("quantity"))
-	# Prefer the internal cost stored on the specification row so the report, the form, and the
-	# margin agree. Rows priced before cost columns existed fall back to the current cost rate.
-	cost_rate = flt(row.get("cost_rate"))
-	cost_amount = flt(row.get("cost_amount"))
-	if not cost_rate and not cost_amount:
-		cost_rate = get_operation_cost_rate(row["operation"], currency, row["pricing_basis"])
-		cost_amount = flt(cost_rate * qty, 2)
+	cost_rate, cost_amount, _cost_source = resolve_operation_row_internal_cost(
+		row,
+		currency=currency,
+		docstatus=cint(row.get("docstatus")),
+		fallback_rate_fn=get_operation_cost_rate,
+	)
 	selling_rate = flt(row.get("rate"))
 	selling_amount = flt(row.get("amount")) or flt(selling_rate * qty, 2)
 	return {

@@ -8,6 +8,7 @@ from frappe.utils import cint, flt, nowdate, nowtime
 from erpnext.stock.utils import get_incoming_rate
 
 from glass_factory.glass_factory.batch_utils import batch_row_fields, ensure_output_batch, ensure_remnant_batch
+from glass_factory.glass_factory.cutting_area import compute_cutting_job_area_balance, round_stock_area_m2
 from glass_factory.glass_factory.glass_stock_entry_types import (
 	GLASS_CUTTING_REPACK_STOCK_ENTRY_TYPE,
 	GLASS_PROCESSING_REPACK_STOCK_ENTRY_TYPE,
@@ -141,21 +142,49 @@ def build_cutting_repack(cutting_job):
 				)
 			if flt(source.get("scrap_qty")) > 0:
 				scrap_item = get_scrap_item()
-				se.append("items", {
-					"item_code": scrap_item,
-					"gf_cutting_job": cutting_job.name,
-					"t_warehouse": settings.scrap_warehouse,
-					"qty": flt(source.scrap_qty),
-					"transfer_qty": flt(source.scrap_qty),
-					"uom": _stock_uom(scrap_item),
-					"stock_uom": _stock_uom(scrap_item),
-					"conversion_factor": 1,
-					"is_finished_item": 1,
-					"gf_source_item_role": "Scrap",
-				})
+				scrap_precision = cint(frappe.get_precision("Stock Entry Detail", "qty")) or 3
+				rounded_scrap_qty = round_stock_area_m2(flt(source.scrap_qty), scrap_precision)
+				if rounded_scrap_qty > 0:
+					se.append("items", {
+						"item_code": scrap_item,
+						"gf_cutting_job": cutting_job.name,
+						"t_warehouse": settings.scrap_warehouse,
+						"qty": rounded_scrap_qty,
+						"transfer_qty": rounded_scrap_qty,
+						"uom": _stock_uom(scrap_item),
+						"stock_uom": _stock_uom(scrap_item),
+						"conversion_factor": 1,
+						"is_finished_item": 1,
+						"gf_source_item_role": "Scrap",
+					})
 
 	if not se.items:
 		frappe.throw("Cutting stock movement has no rows to post.")
+
+	# Persist authoritative 6-decimal scrap reconciliation on the Cutting Job.
+	scrap_item_code = get_scrap_item()
+	posted_scrap_total = flt(
+		sum(
+			flt(r.qty)
+			for r in se.items
+			if r.t_warehouse and (r.get("gf_source_item_role") == "Scrap" or r.item_code == scrap_item_code)
+		),
+		6,
+	)
+	cj_meta = getattr(cutting_job, "meta", None)
+	if cutting_job.get("name") and cj_meta and cj_meta.has_field("posted_scrap_area_m2"):
+		bal = compute_cutting_job_area_balance(cutting_job, posted_scrap_area_m2=posted_scrap_total)
+		cutting_job.db_set(
+			{
+				"total_raw_area_m2": bal["total_raw_area_m2"],
+				"total_produced_area_m2": bal["total_produced_area_m2"],
+				"total_remnant_area_m2": bal["total_remnant_area_m2"],
+				"calculated_waste_area_m2": bal["calculated_waste_area_m2"],
+				"posted_scrap_area_m2": posted_scrap_total,
+				"area_reconciliation_diff_m2": bal["area_reconciliation_diff_m2"],
+			},
+			update_modified=False,
+		)
 
 	se.set("additional_costs", [])
 	_allocate_cutting_repack_rates(se, cutting_job)

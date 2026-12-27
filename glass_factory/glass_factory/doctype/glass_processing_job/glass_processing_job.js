@@ -1,5 +1,6 @@
 frappe.ui.form.on("Glass Processing Job", {
 	refresh(frm) {
+		const displayStatus = frm.doc.docstatus === 2 ? "Cancelled" : frm.doc.status;
 		const color_map = {
 			"Draft": "gray",
 			"Ready for Processing": "blue",
@@ -8,7 +9,7 @@ frappe.ui.form.on("Glass Processing Job", {
 			"Completed": "green",
 			"Cancelled": "red",
 		};
-		frm.page.set_indicator(frm.doc.status, color_map[frm.doc.status] || "gray");
+		frm.page.set_indicator(displayStatus, color_map[displayStatus] || "gray");
 		frm.trigger("add_spec_buttons");
 		frm.trigger("add_dynamic_actions");
 	},

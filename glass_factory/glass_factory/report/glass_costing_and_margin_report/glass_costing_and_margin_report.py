@@ -27,6 +27,7 @@ from glass_factory.glass_factory.report.report_utils import (
 	apply_company_permission_filter,
 	apply_creation_date_filter,
 	compute_spec_internal_processing_cost,
+	fetch_spec_operation_pricing_by_spec,
 	margin_summary_card,
 	pct,
 	totals_summary,
@@ -104,6 +105,7 @@ def _data(filters: Dict) -> List[Dict]:
 			Spec.raw_cost_per_finished_piece,
 			Spec.rate_per_piece,
 			Spec.amount,
+			Spec.docstatus,
 			Spec.creation,
 		)
 		.where(Spec.docstatus < 2)
@@ -119,7 +121,7 @@ def _data(filters: Dict) -> List[Dict]:
 		return []
 
 	spec_names = [r["name"] for r in spec_rows]
-	op_pricing = _operation_pricing_by_spec(spec_names)
+	op_pricing = fetch_spec_operation_pricing_by_spec(spec_names)
 	so_rows_by_spec = _so_rows_by_spec(spec_names)
 	q_rows_by_spec = _quotation_rows_by_spec(spec_names)
 
@@ -402,29 +404,7 @@ def _quotation_rows_by_spec(spec_names: List[str]) -> Dict[str, List[Dict]]:
 
 
 def _operation_pricing_by_spec(spec_names: List[str]) -> Dict[str, List[Dict]]:
-	if not spec_names:
-		return {}
-	child = DocType("Glass Spec Operation Pricing")
-	parent = DocType("Glass Product Specification")
-	rows = (
-		frappe.qb.from_(child)
-		.inner_join(parent)
-		.on(child.parent == parent.name)
-		.select(
-			parent.name.as_("spec_name"),
-			child.operation,
-			child.pricing_basis,
-			child.quantity,
-			child.cost_rate,
-			child.cost_amount,
-		)
-		.where(parent.name.isin(spec_names))
-		.run(as_dict=True)
-	)
-	out: Dict[str, List[Dict]] = {}
-	for r in rows:
-		out.setdefault(r["spec_name"], []).append(r)
-	return out
+	return fetch_spec_operation_pricing_by_spec(spec_names)
 
 
 def _company_currency(company: Optional[str]) -> str:

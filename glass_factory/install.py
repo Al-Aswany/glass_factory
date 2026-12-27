@@ -169,6 +169,20 @@ def sync_glass_report_permissions():
 		frappe.clear_cache(doctype=doctype)
 
 
+def sync_cancelled_job_statuses():
+	"""Idempotently normalize operational status='Cancelled' on already-cancelled jobs."""
+	for doctype in ("Cutting Job", "Glass Processing Job"):
+		if not frappe.db.exists("DocType", doctype):
+			continue
+		stale = frappe.get_all(
+			doctype,
+			filters={"docstatus": 2, "status": ["!=", "Cancelled"]},
+			pluck="name",
+		)
+		for name in stale:
+			frappe.db.set_value(doctype, name, "status", "Cancelled", update_modified=False)
+
+
 def create_glass_custom_fields():
 	hidden_glass_meta = {"hidden": 1, "read_only": 1, "allow_on_submit": 1}
 	quotation_item_glass_fields = [

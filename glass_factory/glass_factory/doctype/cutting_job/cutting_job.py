@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import json
+
 import frappe
 from frappe.model.document import Document
-from frappe.utils import flt
+from frappe.utils import cint, flt
 
+from glass_factory.glass_factory.cutting_area import (
+	AREA_BALANCE_TOLERANCE_M2,
+	compute_cutting_job_area_balance,
+)
 from glass_factory.glass_factory.item_resolver import get_item_glass_meta, item_role
 from glass_factory.glass_factory.spec_production import (
 	build_cutting_piece_from_so_item,
@@ -37,12 +43,21 @@ from glass_factory.glass_factory.stock_posting import build_cutting_repack
 
 
 class CuttingJob(Document):
+	def before_insert(self):
+		if self.get("amended_from"):
+			self.status = "Planned" if self.get("pieces") else "Draft"
+			self.linked_stock_entry = None
+			self.linked_processing_job = None
+			self.posted_scrap_area_m2 = 0
+			self.area_reconciliation_diff_m2 = 0
+
 	def validate(self):
 		self._validate_sales_orders()
 		self._validate_company_consistency()
 		self._validate_pieces()
 		self._validate_assignment_limits()
 		self._validate_source_sheets()
+		self._sync_area_reconciliation()
 
 	def before_cancel(self):
 		assert_job_cancel_allowed(self)
@@ -50,47 +65,112 @@ class CuttingJob(Document):
 		# checks pass, allow cancelling Cutting Job cleanly.
 		self.flags.ignore_links = True
 
+	def on_cancel(self):
+		self.db_set("status", "Cancelled")
+
+	def _sync_area_reconciliation(self):
+		if not self.get("source_sheets") and not self.get("pieces"):
+			return
+		bal = compute_cutting_job_area_balance(self)
+		if self.meta.has_field("total_raw_area_m2"):
+			self.total_raw_area_m2 = bal["total_raw_area_m2"]
+			self.total_produced_area_m2 = bal["total_produced_area_m2"]
+			self.total_remnant_area_m2 = bal["total_remnant_area_m2"]
+			self.calculated_waste_area_m2 = bal["calculated_waste_area_m2"]
+			if self.get("posted_scrap_area_m2") and cint(self.docstatus) == 1:
+				self.area_reconciliation_diff_m2 = flt(
+					bal["calculated_waste_area_m2"] - flt(self.posted_scrap_area_m2), 6
+				)
+			else:
+				self.area_reconciliation_diff_m2 = bal["area_reconciliation_diff_m2"]
+
+		sheets = self.get("source_sheets") or []
+		if len(sheets) == 1:
+			src = sheets[0]
+			prev_calc = flt(src.get("calculated_waste_area_m2"), 6)
+			new_calc = bal["calculated_waste_area_m2"]
+			if src.meta.has_field("calculated_waste_area_m2"):
+				src.calculated_waste_area_m2 = new_calc
+			cur_scrap = flt(src.get("scrap_qty"), 6)
+			scrap_was_auto = (
+				cur_scrap <= 0
+				or (prev_calc > 0 and abs(cur_scrap - prev_calc) <= 1e-6)
+			)
+			# Auto-fill or track calculated waste when user hasn't entered a manual override.
+			if (
+				new_calc > AREA_BALANCE_TOLERANCE_M2
+				and scrap_was_auto
+				and self.get("optimization_status") != "Imported"
+			):
+				src.scrap_qty = new_calc
+				if self.meta.has_field("area_reconciliation_diff_m2"):
+					self.area_reconciliation_diff_m2 = 0.0
+
+		if bal["calculated_waste_area_m2"] < -AREA_BALANCE_TOLERANCE_M2:
+			frappe.throw(
+				f"Area balance error: Produced ({bal['total_produced_area_m2']:.6f} m²) + "
+				f"Remnant ({bal['total_remnant_area_m2']:.6f} m²) exceeds Raw Input "
+				f"({bal['total_raw_area_m2']:.6f} m²)."
+			)
+
 	def _save_after_submit(self):
 		if self.docstatus == 1:
 			self.flags.ignore_validate_update_after_submit = True
 		self.save(ignore_permissions=True)
 
 	@frappe.whitelist()
-	def pull_from_sales_orders(self):
+	def pull_from_sales_orders(self, replace_existing=1):
 		"""Populate pieces and source sheets from linked submitted Sales Orders."""
 		require_doc_permission(self, "write")
-		self._populate_from_sales_orders()
+		added = self._populate_from_sales_orders(replace_existing=bool(cint(replace_existing)))
 		self.save(ignore_permissions=True)
 		return {
 			"message": (
-				f"Pulled {len(self.pieces)} glass piece row(s) "
-				f"and {len(self.source_sheets)} source sheet row(s)."
-			)
+				f"Loaded {added} glass piece row(s) "
+				f"({len(self.pieces)} total piece row(s), {len(self.source_sheets)} source sheet row(s))."
+			),
+			"added": added,
 		}
 
-	def _populate_from_sales_orders(self):
-		self.set("pieces", [])
+	def _populate_from_sales_orders(self, *, replace_existing: bool = True) -> int:
+		if replace_existing:
+			self.set("pieces", [])
+		existing_so_items = {row.sales_order_item for row in self.get("pieces") or [] if row.sales_order_item}
+		added = 0
 		for link in self.get("sales_orders") or []:
 			if not link.sales_order:
 				continue
 			so = frappe.get_doc("Sales Order", link.sales_order)
 			if so.docstatus != 1:
 				frappe.throw(f"Sales Order {so.name} must be submitted before cutting.")
+			if not self.company and so.company:
+				self.company = so.company
 			for item in so.items:
 				if not is_glass_production_row(item):
+					continue
+				if not replace_existing and item.name in existing_so_items:
 					continue
 				# Cutting assignments are piece counts; the row quantity can be m².
 				remaining = flt(row_pieces(item) - self._assigned_qty(item.name), 6)
 				if remaining <= 0:
 					continue
 				self.append("pieces", build_cutting_piece_from_so_item(so, item, remaining))
-		self._populate_source_sheets_from_pieces()
+				existing_so_items.add(item.name)
+				added += 1
+		if replace_existing or not self.get("source_sheets"):
+			self._populate_source_sheets_from_pieces()
+		else:
+			self._append_missing_source_sheets_from_pieces()
 		self.status = "Planned"
+		return added
 
 	def _populate_source_sheets_from_pieces(self):
 		self.set("source_sheets", [])
+		self._append_missing_source_sheets_from_pieces()
+
+	def _append_missing_source_sheets_from_pieces(self):
 		raw_warehouse = _raw_warehouse()
-		seen: set[str] = set()
+		seen: set[str] = {s.item_code for s in self.get("source_sheets") or [] if s.item_code}
 		for piece in self.get("pieces") or []:
 			raw_item = piece.get("raw_sheet_item")
 			if not raw_item or raw_item in seen:
@@ -484,3 +564,85 @@ def make_cutting_job(source_name, target_doc=None):
 
 def _raw_warehouse():
 	return get_raw_warehouse()
+
+
+@frappe.whitelist()
+def fetch_glass_pieces_for_sales_orders(
+	sales_orders: str | list[str],
+	cutting_job: str | None = None,
+	company: str | None = None,
+	existing_sales_order_items: str | list[str] | None = None,
+	replace_existing: int = 1,
+) -> dict:
+	"""Preview/fetch glass pieces and source sheets for an unsaved or draft Cutting Job.
+
+	Reuses the exact same ``CuttingJob._populate_from_sales_orders`` mapping logic as
+	``make_cutting_job`` so there is only one authoritative mapping engine.
+	"""
+	if isinstance(sales_orders, str):
+		so_list = json.loads(sales_orders or "[]")
+	else:
+		so_list = list(sales_orders or [])
+	so_list = list(dict.fromkeys([s for s in so_list if s]))
+	if not so_list:
+		frappe.throw("Select at least one submitted Sales Order before fetching glass pieces.")
+
+	existing_list = (
+		json.loads(existing_sales_order_items or "[]")
+		if isinstance(existing_sales_order_items, str)
+		else list(existing_sales_order_items or [])
+	)
+
+	job = frappe.new_doc("Cutting Job")
+	if cutting_job:
+		job.name = cutting_job
+	if company:
+		job.company = company
+
+	for so_name in so_list:
+		so = frappe.get_doc("Sales Order", so_name)
+		if not frappe.has_permission("Sales Order", "read", doc=so):
+			frappe.throw(f"You do not have permission to read Sales Order {so_name}.", frappe.PermissionError)
+		if so.docstatus != 1:
+			frappe.throw(f"Sales Order {so_name} must be submitted before fetching glass pieces.")
+		if not sales_order_has_glass_production_items(so):
+			frappe.throw(f"Sales Order {so_name} has no glass production items.")
+		assert_operating_company(so.company, context=f"Sales Order {so_name}")
+		if job.company and so.company and job.company != so.company:
+			frappe.throw(
+				f"Cannot combine Sales Order {so_name} ({so.company}) with company {job.company}."
+			)
+		job.company = job.company or so.company
+		job.append("sales_orders", {
+			"sales_order": so.name,
+			"customer": so.customer,
+			"delivery_date": so.delivery_date,
+		})
+
+	if not cint(replace_existing):
+		for so_item in existing_list:
+			if so_item:
+				job.append("pieces", {"sales_order_item": so_item})
+
+	added = job._populate_from_sales_orders(replace_existing=bool(cint(replace_existing)))
+	pieces = [
+		{k: v for k, v in row.as_dict().items() if k not in ("name", "parent", "parentfield", "parenttype", "doctype", "creation", "modified", "owner", "modified_by", "idx")}
+		for row in job.get("pieces") or []
+		if row.get("cut_wip_item")
+	]
+	source_sheets = [
+		{k: v for k, v in row.as_dict().items() if k not in ("name", "parent", "parentfield", "parenttype", "doctype", "creation", "modified", "owner", "modified_by", "idx")}
+		for row in job.get("source_sheets") or []
+		if row.get("item_code")
+	]
+	if added == 0:
+		message = "No unassigned glass pieces remain on the selected Sales Order(s)."
+	else:
+		message = f"Fetched {added} glass piece row(s) and {len(source_sheets)} source sheet row(s)."
+	return {
+		"company": job.company,
+		"pieces": pieces,
+		"source_sheets": source_sheets,
+		"added": added,
+		"message": message,
+	}

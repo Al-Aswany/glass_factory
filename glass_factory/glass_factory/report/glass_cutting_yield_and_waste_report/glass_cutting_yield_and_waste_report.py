@@ -15,7 +15,12 @@ from frappe import _
 from frappe.query_builder import DocType
 from frappe.utils import cint, flt
 
-from glass_factory.glass_factory.item_resolver import _parse_raw_item_code, calculate_sheet_area_m2
+from glass_factory.glass_factory.cutting_area import (
+	AREA_BALANCE_TOLERANCE_M2,
+	classify_area_reconciliation,
+	item_area_from_code_or_doc,
+)
+from glass_factory.glass_factory.item_resolver import calculate_sheet_area_m2
 from glass_factory.glass_factory.report.report_utils import (
 	apply_company_permission_filter,
 	apply_creation_date_filter,
@@ -23,32 +28,9 @@ from glass_factory.glass_factory.report.report_utils import (
 	totals_summary,
 )
 
-# Floating-point rounding tolerance for area balance checks (0.0001 m² = 1 cm²)
-AREA_BALANCE_TOLERANCE_M2 = 1e-4
-
 
 def _item_code_or_doc_area_m2(item_code: Optional[str], cache: Optional[Dict[str, float]] = None) -> float:
-	if not item_code:
-		return 0.0
-	if cache is not None and item_code in cache:
-		return cache[item_code]
-	parsed = _parse_raw_item_code(item_code)
-	if parsed:
-		area = calculate_sheet_area_m2(parsed.get("length_mm"), parsed.get("width_mm"))
-		if area > 0:
-			if cache is not None:
-				cache[item_code] = area
-			return area
-	meta = frappe.db.get_value(
-		"Item",
-		item_code,
-		["gf_length_mm", "gf_width_mm"],
-		as_dict=True,
-	) or {}
-	area = calculate_sheet_area_m2(meta.get("gf_length_mm"), meta.get("gf_width_mm"))
-	if cache is not None:
-		cache[item_code] = area
-	return area
+	return item_area_from_code_or_doc(item_code, cache)
 
 
 def execute(filters=None):
@@ -103,13 +85,17 @@ def _columns() -> List[Dict]:
 		 "options": "Item", "width": 180},
 		{"fieldname": "raw_dimensions", "label": _("Raw Dimensions (mm)"), "fieldtype": "Data", "width": 130},
 		{"fieldname": "raw_area_m2", "label": _("Raw Input Area (m²)"), "fieldtype": "Float",
-		 "precision": 5, "width": 130},
+		 "precision": 6, "width": 130},
 		{"fieldname": "finished_area_m2", "label": _("Produced Piece Area (m²)"), "fieldtype": "Float",
-		 "precision": 5, "width": 145},
+		 "precision": 6, "width": 145},
 		{"fieldname": "remnant_area_m2", "label": _("Reusable Remnant Area (m²)"), "fieldtype": "Float",
-		 "precision": 5, "width": 155},
+		 "precision": 6, "width": 155},
 		{"fieldname": "waste_area_m2", "label": _("Actual Waste Area (m²)"), "fieldtype": "Float",
-		 "precision": 5, "width": 140},
+		 "precision": 6, "width": 140},
+		{"fieldname": "posted_scrap_m2", "label": _("Posted Scrap (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 125},
+		{"fieldname": "reconciliation_diff_m2", "label": _("Scrap / Loss Variance (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 145},
 		{"fieldname": "qty_produced", "label": _("Qty Produced"), "fieldtype": "Float", "width": 95},
 		{"fieldname": "production_yield_percent", "label": _("Production Yield %"), "fieldtype": "Percent", "width": 120},
 		{"fieldname": "remnant_percent", "label": _("Reusable Remnant %"), "fieldtype": "Percent", "width": 125},
@@ -130,14 +116,11 @@ def compute_cutting_yield_metrics(
 	raw_area_m2: float,
 	finished_area_m2: float,
 	remnant_area_m2: float,
+	posted_scrap_m2: Optional[float] = None,
 	optimizer_active: bool = False,
 	optimization_waste_area_m2: Optional[float] = None,
 ) -> Dict[str, float | str]:
-	"""Compute authoritative material balance and yield percentages.
-
-	- Never double-subtracts remnants when optimizer_waste_area_m2 is authoritative.
-	- Never silently hides a material negative balance beyond floating-point tolerance.
-	"""
+	"""Compute authoritative 6-decimal material balance, variance, and yield percentages."""
 	raw = flt(raw_area_m2, 6)
 	finished = flt(finished_area_m2, 6)
 	remnant = flt(remnant_area_m2, 6)
@@ -146,9 +129,11 @@ def compute_cutting_yield_metrics(
 		status = "Invalid Area Balance" if (finished > AREA_BALANCE_TOLERANCE_M2 or remnant > AREA_BALANCE_TOLERANCE_M2) else "No Input"
 		return {
 			"raw_area_m2": 0.0,
-			"finished_area_m2": flt(finished, 5),
-			"remnant_area_m2": flt(remnant, 5),
+			"finished_area_m2": flt(finished, 6),
+			"remnant_area_m2": flt(remnant, 6),
 			"waste_area_m2": 0.0,
+			"posted_scrap_m2": flt(posted_scrap_m2, 6) if posted_scrap_m2 is not None else 0.0,
+			"reconciliation_diff_m2": 0.0,
 			"production_yield_percent": 0.0,
 			"remnant_percent": 0.0,
 			"waste_percent": 0.0,
@@ -156,33 +141,22 @@ def compute_cutting_yield_metrics(
 			"area_balance_status": status,
 		}
 
-	balance_waste = raw - finished - remnant
-
-	if optimizer_active and optimization_waste_area_m2 is not None:
-		# Optimizer waste already excludes reusable remnants; do not subtract remnants again.
-		waste = flt(optimization_waste_area_m2, 6)
-		if balance_waste < -AREA_BALANCE_TOLERANCE_M2 or waste < -AREA_BALANCE_TOLERANCE_M2:
-			status = "Invalid Area Balance"
-		elif abs((finished + remnant + waste) - raw) > max(AREA_BALANCE_TOLERANCE_M2, raw * 0.01):
-			status = "Balance Warning"
-		else:
-			status = "OK"
-	else:
-		waste = balance_waste
-		if -AREA_BALANCE_TOLERANCE_M2 <= waste < 0:
-			waste = 0.0
-			status = "OK"
-		elif waste < -AREA_BALANCE_TOLERANCE_M2:
-			# Surface negative waste explicitly — never silently clamp material inconsistencies to zero.
-			status = "Invalid Area Balance"
-		else:
-			status = "OK"
+	waste, diff, status = classify_area_reconciliation(
+		raw_area_m2=raw,
+		finished_area_m2=finished,
+		remnant_area_m2=remnant,
+		posted_scrap_m2=posted_scrap_m2,
+		optimizer_active=optimizer_active,
+		optimization_waste_area_m2=optimization_waste_area_m2,
+	)
 
 	return {
-		"raw_area_m2": flt(raw, 5),
-		"finished_area_m2": flt(finished, 5),
-		"remnant_area_m2": flt(remnant, 5),
-		"waste_area_m2": flt(waste, 5),
+		"raw_area_m2": flt(raw, 6),
+		"finished_area_m2": flt(finished, 6),
+		"remnant_area_m2": flt(remnant, 6),
+		"waste_area_m2": flt(waste, 6),
+		"posted_scrap_m2": flt(posted_scrap_m2, 6) if posted_scrap_m2 is not None else 0.0,
+		"reconciliation_diff_m2": flt(diff, 6),
 		"production_yield_percent": pct(finished, raw),
 		"remnant_percent": pct(remnant, raw),
 		"waste_percent": pct(waste, raw),
@@ -290,11 +264,20 @@ def _data(filters: Dict) -> List[Dict]:
 		# 2. Imported optimizer remnants (if optimizer active)
 		# 3. Manual source sheet remnant entries (draft / unposted cutting jobs)
 		se_details = posted_se_by_job.get(job_name)
+		posted_scrap: Optional[float] = None
 		if se_details is not None:
 			remnant_area = sum(
 				_item_code_or_doc_area_m2(row.get("item_code"), area_cache) * flt(row.get("qty"))
 				for row in se_details
 				if row.get("gf_source_item_role") == "Remnant" and row.get("t_warehouse")
+			)
+			posted_scrap = flt(
+				sum(
+					flt(row.get("qty"))
+					for row in se_details
+					if row.get("gf_source_item_role") == "Scrap" and row.get("t_warehouse")
+				),
+				6,
 			)
 		elif optimizer_active:
 			remnant_area = sum(
@@ -312,11 +295,13 @@ def _data(filters: Dict) -> List[Dict]:
 				if not rem_unit_area and src.get("remnant_item"):
 					rem_unit_area = _item_code_or_doc_area_m2(src.get("remnant_item"), area_cache)
 				remnant_area += rem_unit_area * rem_qty
+			posted_scrap = flt(sum(flt(src.get("scrap_qty")) for src in source_rows), 6)
 
 		metrics = compute_cutting_yield_metrics(
 			raw_area_m2=raw_area,
 			finished_area_m2=finished_area,
 			remnant_area_m2=remnant_area,
+			posted_scrap_m2=posted_scrap,
 			optimizer_active=optimizer_active,
 			optimization_waste_area_m2=flt(job.get("optimization_waste_area_m2")) if optimizer_active else None,
 		)

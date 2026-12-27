@@ -93,24 +93,140 @@ def operations_summary_from_spec(spec: Dict[str, Any]) -> str:
 	return ", ".join(parts) if parts else "—"
 
 
-def compute_spec_internal_processing_cost(spec: Dict[str, Any]) -> float:
-	"""Internal processing cost from operation cost rates (not selling rates)."""
+def fetch_spec_operation_pricing_by_spec(spec_names: List[str]) -> Dict[str, List[Dict]]:
+	"""Batch-fetch operation pricing snapshot rows for many specs in one query (no N+1)."""
+	if not spec_names:
+		return {}
+	child = DocType("Glass Spec Operation Pricing")
+	parent = DocType("Glass Product Specification")
+	has_cost_rate_set = frappe.get_meta("Glass Spec Operation Pricing").has_field("cost_rate_set")
+	fields = [
+		parent.name.as_("spec_name"),
+		child.operation,
+		child.pricing_basis,
+		child.quantity,
+		child.rate,
+		child.amount,
+		child.cost_rate,
+		child.cost_amount,
+	]
+	if has_cost_rate_set:
+		fields.append(child.cost_rate_set)
+	rows = (
+		frappe.qb.from_(child)
+		.inner_join(parent)
+		.on(child.parent == parent.name)
+		.select(*fields)
+		.where(parent.name.isin(spec_names))
+		.run(as_dict=True)
+	)
+	out: Dict[str, List[Dict]] = {}
+	for r in rows:
+		out.setdefault(r["spec_name"], []).append(r)
+	return out
+
+
+def resolve_operation_row_internal_cost(
+	row: Dict[str, Any],
+	*,
+	currency: str = "",
+	docstatus: int = 0,
+	settings=None,
+	fallback_rate_fn=None,
+) -> tuple[float, float, str]:
+	"""Resolve (cost_rate, cost_amount, source) for a spec operation pricing row.
+
+	Snapshot-first rules:
+	1. Stored positive cost_amount / cost_rate always wins (selling overrides never touch it).
+	2. Explicitly configured zero cost (cost_rate_set == 1) returns (0.0, 0.0, "Zero Configured")
+	   and NEVER falls back to live Glass Factory Settings.
+	3. Submitted historical specs (docstatus == 1) with zero/missing snapshot NEVER silently
+	   substitute current Glass Factory Settings — they return (0.0, 0.0, "Missing").
+	4. Synthetic in-memory dicts that omit both cost_rate and cost_amount keys (unit tests)
+	   fall back to fallback_rate_fn / get_operation_cost_rate.
+	5. Draft rows carrying explicit cost_rate=0 and cost_amount=0 with cost_rate_set=0 return
+	   (0.0, 0.0, "Missing").
+	"""
+	qty = flt(row.get("quantity"))
+	has_cost_amount = "cost_amount" in row and row.get("cost_amount") is not None
+	has_cost_rate = "cost_rate" in row and row.get("cost_rate") is not None
+
+	stored_amount = flt(row.get("cost_amount")) if has_cost_amount else 0.0
+	stored_rate = flt(row.get("cost_rate")) if has_cost_rate else 0.0
+
+	if has_cost_amount and stored_amount > 0:
+		rate = stored_rate if stored_rate > 0 else (flt(stored_amount / qty, 6) if qty else 0.0)
+		return rate, flt(stored_amount, 2), "Snapshot"
+
+	if has_cost_rate and stored_rate > 0:
+		return stored_rate, flt(stored_rate * qty, 2), "Snapshot"
+
+	if cint(row.get("cost_rate_set")) == 1:
+		return 0.0, 0.0, "Zero Configured"
+
+	if cint(docstatus) == 1:
+		return 0.0, 0.0, "Missing"
+
+	if not has_cost_rate and not has_cost_amount:
+		fn = fallback_rate_fn or get_operation_cost_rate
+		if fn is get_operation_cost_rate and settings is not None:
+			rate = flt(fn(row.get("operation"), currency, row.get("pricing_basis"), settings=settings))
+		else:
+			rate = flt(fn(row.get("operation"), currency, row.get("pricing_basis")))
+		return rate, flt(rate * qty, 2), "Settings Fallback"
+
+	return 0.0, 0.0, "Missing"
+
+
+def compute_spec_internal_processing_cost(spec: Dict[str, Any], *, settings=None) -> float:
+	"""Internal processing cost per piece from operation snapshot (never selling rates)."""
 	currency = spec.get("currency") or frappe.get_cached_value(
 		"Company", spec.get("company"), "default_currency"
 	) or "USD"
+	docstatus = cint(spec.get("docstatus"))
 	total = 0.0
 	for row in spec.get("operation_pricing") or []:
-		get = row.get if isinstance(row, dict) else row.get
-		stored = flt(get("cost_amount"))
-		if stored:
-			# Same internal figure the specification form and margin use.
-			total += stored
-			continue
-		operation = get("operation")
-		basis = get("pricing_basis")
-		qty = flt(get("quantity"))
-		total += flt(get_operation_cost_rate(operation, currency, basis) * qty, 2)
+		_cost_rate, cost_amount, _source = resolve_operation_row_internal_cost(
+			row,
+			currency=currency,
+			docstatus=docstatus,
+			settings=settings,
+		)
+		total += cost_amount
 	return flt(total, 2)
+
+
+def compute_spec_estimated_costing(
+	spec: Dict[str, Any],
+	*,
+	qty: float | None = None,
+	selling_amount: float | None = None,
+	settings=None,
+) -> Dict[str, float]:
+	"""Unified snapshot-first estimated costing calculation for specification reports."""
+	pieces = flt(qty) if qty is not None else (flt(spec.get("qty")) or 1.0)
+	unit_material = flt(spec.get("raw_cost_per_finished_piece"))
+	unit_processing = compute_spec_internal_processing_cost(spec, settings=settings)
+	material_cost = flt(unit_material * pieces, 2)
+	processing_cost = flt(unit_processing * pieces, 2)
+	total_cost = flt(material_cost + processing_cost, 2)
+	if selling_amount is None:
+		selling_per_piece = flt(spec.get("rate_per_piece"))
+		selling_total = flt(spec.get("amount")) or flt(selling_per_piece * pieces, 2)
+	else:
+		selling_total = flt(selling_amount, 2)
+	gross_profit = flt(selling_total - total_cost, 2)
+	margin_percent = pct(gross_profit, selling_total) if selling_total else 0.0
+	return {
+		"unit_material": unit_material,
+		"unit_processing": unit_processing,
+		"material_cost": material_cost,
+		"processing_cost": processing_cost,
+		"total_cost": total_cost,
+		"selling_amount": flt(selling_total, 2),
+		"gross_profit": gross_profit,
+		"margin_percent": margin_percent,
+	}
 
 
 def derive_production_stage(

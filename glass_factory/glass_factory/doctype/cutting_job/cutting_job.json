@@ -16,6 +16,14 @@
   "pieces",
   "section_source_sheets",
   "source_sheets",
+  "section_area_reconciliation",
+  "total_raw_area_m2",
+  "total_produced_area_m2",
+  "total_remnant_area_m2",
+  "column_break_area_rec",
+  "calculated_waste_area_m2",
+  "posted_scrap_area_m2",
+  "area_reconciliation_diff_m2",
   "section_optimization",
   "optimization_status",
   "optimization_message",
@@ -57,6 +65,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Status",
+   "no_copy": 1,
    "options": "Draft\nPlanned\nReady for Cutting\nCutting In Progress\nCut Stock Posted\nProcessing Started\nCompleted\nCancelled",
    "reqd": 1
   },
@@ -100,6 +109,65 @@
    "fieldtype": "Table",
    "label": "Source Sheets",
    "options": "Cutting Job Source Sheet"
+  },
+  {
+   "fieldname": "section_area_reconciliation",
+   "fieldtype": "Section Break",
+   "label": "Area Reconciliation (m²)"
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "total_raw_area_m2",
+   "fieldtype": "Float",
+   "label": "Raw Input Area (m²)",
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "total_produced_area_m2",
+   "fieldtype": "Float",
+   "label": "Produced Piece Area (m²)",
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "total_remnant_area_m2",
+   "fieldtype": "Float",
+   "label": "Reusable Remnant Area (m²)",
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_area_rec",
+   "fieldtype": "Column Break"
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "calculated_waste_area_m2",
+   "fieldtype": "Float",
+   "label": "Calculated Waste Area (m²)",
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "posted_scrap_area_m2",
+   "fieldtype": "Float",
+   "label": "Posted Scrap Area (m²)",
+   "no_copy": 1,
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "area_reconciliation_diff_m2",
+   "fieldtype": "Float",
+   "label": "Scrap / Loss Variance (m²)",
+   "no_copy": 1,
+   "precision": "6",
+   "read_only": 1
   },
   {
    "collapsed": 1,
@@ -218,6 +286,7 @@
    "fieldname": "linked_stock_entry",
    "fieldtype": "Link",
    "label": "Cutting Stock Movement",
+   "no_copy": 1,
    "options": "Stock Entry",
    "read_only": 1
   },
@@ -226,6 +295,7 @@
    "fieldname": "linked_processing_job",
    "fieldtype": "Link",
    "label": "Glass Processing Job",
+   "no_copy": 1,
    "options": "Glass Processing Job",
    "read_only": 1
   },

@@ -98,6 +98,7 @@ after_install = "glass_factory.install.after_install"
 after_migrate = [
 	"glass_factory.legacy_reference.ensure_legacy_references",
 	"glass_factory.install.sync_glass_report_permissions",
+	"glass_factory.install.sync_cancelled_job_statuses",
 ]
 
 # Uninstallation
@@ -206,8 +207,12 @@ doc_events = {
 		"validate": [
 			"glass_factory.glass_factory.selling_uom.snap_stock_quantities",
 			"glass_factory.glass_factory.selling_validations.validate_delivery_note",
+			"glass_factory.glass_factory.delivery_batch.resolve_delivery_note_glass_batches",
 		],
-		"before_submit": "glass_factory.glass_factory.payment_controls.validate_delivery_payment_before_submit",
+		"before_submit": [
+			"glass_factory.glass_factory.delivery_batch.resolve_delivery_note_glass_batches",
+			"glass_factory.glass_factory.payment_controls.validate_delivery_payment_before_submit",
+		],
 		"on_submit": [
 			"glass_factory.glass_factory.selling_validations.on_delivery_note_submit",
 			"glass_factory.glass_factory.payment_controls.consume_delivery_payment_overrides",
@@ -231,6 +236,7 @@ doc_events = {
 		"before_validate": "glass_factory.glass_factory.stock_entry_hooks.prepare_glass_stock_entry",
 		"validate": "glass_factory.glass_factory.selling_validations.validate_stock_entry",
 		"before_submit": "glass_factory.glass_factory.payment_controls.validate_cutting_stock_entry_payment_before_submit",
+		"on_submit": "glass_factory.glass_factory.stock_entry_hooks.on_submit_glass_stock_entry",
 		"before_cancel": "glass_factory.glass_factory.stock_entry_hooks.before_cancel_glass_stock_entry",
 		"on_cancel": "glass_factory.glass_factory.stock_entry_hooks.on_cancel_glass_stock_entry",
 	},

@@ -1,0 +1,171 @@
+"""Authoritative 6-decimal area balance and explicit stock-rounding helpers for Cutting Jobs.
+
+Avoids changing ERPNext's global ``float_precision`` (3 decimals) while preserving
+exact 6-decimal glass area reconciliation on Cutting Job and the Yield & Waste Report.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any
+
+import frappe
+from frappe.utils import flt
+
+from glass_factory.glass_factory.item_resolver import _parse_raw_item_code, calculate_sheet_area_m2
+
+# Physical area balance tolerance (0.0001 m² = 1 cm²)
+AREA_BALANCE_TOLERANCE_M2 = 1e-4
+
+# Half-ULP tolerance at 3-decimal ERPNext stock precision (0.0005 m² = 5 cm²)
+STOCK_QTY_ROUNDING_TOLERANCE_M2 = 0.0005
+
+
+def round_stock_area_m2(value: float, precision: int = 3) -> float:
+	"""Explicit ROUND_HALF_UP rounding for stock-posted scrap areas (e.g., 0.640800 -> 0.641)."""
+	val = flt(value)
+	if val <= 0:
+		return 0.0
+	quant = Decimal("1").scaleb(-max(0, int(precision)))
+	return float(Decimal(str(val)).quantize(quant, rounding=ROUND_HALF_UP))
+
+
+def item_area_from_code_or_doc(item_code: str | None, cache: dict[str, float] | None = None) -> float:
+	if not item_code:
+		return 0.0
+	if cache is not None and item_code in cache:
+		return cache[item_code]
+	parsed = _parse_raw_item_code(item_code)
+	if parsed:
+		area = calculate_sheet_area_m2(parsed.get("length_mm"), parsed.get("width_mm"))
+		if area > 0:
+			if cache is not None:
+				cache[item_code] = area
+			return area
+	meta = frappe.db.get_value(
+		"Item",
+		item_code,
+		["gf_length_mm", "gf_width_mm"],
+		as_dict=True,
+	) or {}
+	area = calculate_sheet_area_m2(meta.get("gf_length_mm"), meta.get("gf_width_mm"))
+	if cache is not None:
+		cache[item_code] = area
+	return area
+
+
+def compute_cutting_job_area_balance(
+	cutting_job,
+	*,
+	posted_scrap_area_m2: float | None = None,
+	area_cache: dict[str, float] | None = None,
+) -> dict[str, Any]:
+	"""Compute 6-decimal raw/produced/remnant/waste/diff totals for a Cutting Job."""
+	raw_area = 0.0
+	remnant_area = 0.0
+	entered_scrap = 0.0
+
+	for src in cutting_job.get("source_sheets") or []:
+		length_mm = flt(src.get("length_mm"))
+		width_mm = flt(src.get("width_mm"))
+		unit_area = calculate_sheet_area_m2(length_mm, width_mm)
+		if unit_area <= 0 and src.get("item_code"):
+			unit_area = item_area_from_code_or_doc(src.get("item_code"), area_cache)
+		qty = flt(src.get("qty_consumed")) if src.get("qty_consumed") is not None else 1.0
+		raw_area += unit_area * qty
+
+		rem_qty = flt(src.get("remnant_qty"))
+		if rem_qty > 0:
+			rem_unit = calculate_sheet_area_m2(src.get("remnant_length_mm"), src.get("remnant_width_mm"))
+			if rem_unit <= 0 and src.get("remnant_item"):
+				rem_unit = item_area_from_code_or_doc(src.get("remnant_item"), area_cache)
+			remnant_area += rem_unit * rem_qty
+
+		entered_scrap += flt(src.get("scrap_qty"))
+
+	produced_area = 0.0
+	for p in cutting_job.get("pieces") or []:
+		p_qty = (
+			flt(p.get("qty_cut"))
+			if p.get("qty_cut") not in (None, 0, "")
+			else flt(p.get("qty_assigned") if p.get("qty_assigned") not in (None, 0, "") else p.get("qty_required"))
+		)
+		unit_p = calculate_sheet_area_m2(p.get("length_mm"), p.get("width_mm")) or flt(p.get("area_m2"))
+		if unit_p > 0:
+			produced_area += unit_p * p_qty
+		else:
+			produced_area += flt(p.get("total_area_m2"))
+
+	raw_area = flt(raw_area, 6)
+	produced_area = flt(produced_area, 6)
+	remnant_area = flt(remnant_area, 6)
+	calc_waste = flt(raw_area - produced_area - remnant_area, 6)
+	effective_scrap = flt(posted_scrap_area_m2, 6) if posted_scrap_area_m2 is not None else flt(entered_scrap, 6)
+	diff = flt(calc_waste - effective_scrap, 6)
+
+	if calc_waste < -AREA_BALANCE_TOLERANCE_M2:
+		status = "Invalid Area Balance"
+	elif abs(diff) <= AREA_BALANCE_TOLERANCE_M2:
+		status = "OK"
+	elif abs(diff) <= STOCK_QTY_ROUNDING_TOLERANCE_M2:
+		status = "OK (Stock Rounding)"
+	else:
+		status = "Scrap Variance"
+
+	return {
+		"total_raw_area_m2": raw_area,
+		"total_produced_area_m2": produced_area,
+		"total_remnant_area_m2": remnant_area,
+		"calculated_waste_area_m2": max(calc_waste, 0.0) if -AREA_BALANCE_TOLERANCE_M2 <= calc_waste < 0 else calc_waste,
+		"entered_scrap_area_m2": flt(entered_scrap, 6),
+		"effective_scrap_area_m2": effective_scrap,
+		"area_reconciliation_diff_m2": diff,
+		"area_balance_status": status,
+	}
+
+
+def classify_area_reconciliation(
+	*,
+	raw_area_m2: float,
+	finished_area_m2: float,
+	remnant_area_m2: float,
+	posted_scrap_m2: float | None = None,
+	optimizer_active: bool = False,
+	optimization_waste_area_m2: float | None = None,
+) -> tuple[float, float, str]:
+	"""Return (calculated_waste_m2, diff_m2, status) using documented tolerances."""
+	raw = flt(raw_area_m2, 6)
+	finished = flt(finished_area_m2, 6)
+	remnant = flt(remnant_area_m2, 6)
+	balance_waste = flt(raw - finished - remnant, 6)
+
+	if optimizer_active and optimization_waste_area_m2 is not None:
+		waste = flt(optimization_waste_area_m2, 6)
+		diff = flt(waste - flt(posted_scrap_m2, 6), 6) if posted_scrap_m2 is not None else 0.0
+		if balance_waste < -AREA_BALANCE_TOLERANCE_M2 or waste < -AREA_BALANCE_TOLERANCE_M2:
+			return waste, diff, "Invalid Area Balance"
+		if abs((finished + remnant + waste) - raw) > max(AREA_BALANCE_TOLERANCE_M2, raw * 0.01):
+			return waste, diff, "Balance Warning"
+		if posted_scrap_m2 is not None and abs(diff) > STOCK_QTY_ROUNDING_TOLERANCE_M2:
+			return waste, diff, "Scrap Variance"
+		if posted_scrap_m2 is not None and abs(diff) > AREA_BALANCE_TOLERANCE_M2:
+			return waste, diff, "OK (Stock Rounding)"
+		return waste, diff, "OK"
+
+	if -AREA_BALANCE_TOLERANCE_M2 <= balance_waste < 0:
+		calc_waste = 0.0
+	elif balance_waste < -AREA_BALANCE_TOLERANCE_M2:
+		diff = flt(balance_waste - flt(posted_scrap_m2, 6), 6) if posted_scrap_m2 is not None else 0.0
+		return balance_waste, diff, "Invalid Area Balance"
+	else:
+		calc_waste = balance_waste
+
+	if posted_scrap_m2 is None:
+		return calc_waste, 0.0, "OK"
+
+	diff = flt(calc_waste - flt(posted_scrap_m2, 6), 6)
+	if abs(diff) <= AREA_BALANCE_TOLERANCE_M2:
+		return calc_waste, diff, "OK"
+	if abs(diff) <= STOCK_QTY_ROUNDING_TOLERANCE_M2:
+		return calc_waste, diff, "OK (Stock Rounding)"
+	return calc_waste, diff, "Scrap Variance"

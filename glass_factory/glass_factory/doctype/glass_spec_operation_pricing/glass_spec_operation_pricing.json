@@ -16,6 +16,7 @@
   "column_break_op_p2",
   "cost_rate",
   "cost_amount",
+  "cost_rate_set",
   "is_overridden",
   "source",
   "remarks"
@@ -107,6 +108,16 @@
    "in_list_view": 1,
    "label": "Internal Cost Amount",
    "options": "currency",
+   "permlevel": 1,
+   "print_hide": 1,
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "description": "True when the internal cost rate was explicitly confirmed (including intentional zero).",
+   "fieldname": "cost_rate_set",
+   "fieldtype": "Check",
+   "label": "Internal Cost Rate Set",
    "permlevel": 1,
    "print_hide": 1,
    "read_only": 1

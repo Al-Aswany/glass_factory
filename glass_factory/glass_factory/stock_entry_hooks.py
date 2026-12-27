@@ -5,7 +5,11 @@ from __future__ import annotations
 import frappe
 
 from glass_factory.glass_factory.authorization import require_doc_permission
-from glass_factory.glass_factory.stock_movements import before_cancel_stock_entry, on_cancel_stock_entry
+from glass_factory.glass_factory.stock_movements import (
+	before_cancel_stock_entry,
+	on_cancel_stock_entry,
+	sync_parent_job_on_stock_entry_submit,
+)
 from glass_factory.glass_factory.stock_valuation import existing_scrap_item, finished_rows, glass_flow, is_scrap_row
 
 
@@ -23,6 +27,10 @@ def prepare_glass_stock_entry(doc, method=None):
 		row.set_basic_rate_manually = 1
 		if is_scrap_row(row, scrap_item):
 			row.allow_zero_valuation_rate = 1
+
+
+def on_submit_glass_stock_entry(doc, method=None):
+	sync_parent_job_on_stock_entry_submit(doc)
 
 
 def before_cancel_glass_stock_entry(doc, method=None):

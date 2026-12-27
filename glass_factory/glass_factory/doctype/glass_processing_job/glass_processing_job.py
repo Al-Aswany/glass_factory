@@ -91,11 +91,22 @@ class GlassProcessingJob(Document):
 								f"not Glass Processing Job company {self.company}."
 							)
 
+	@frappe.whitelist()
+	def before_insert(self):
+		if self.get("amended_from"):
+			self.status = "Ready for Processing"
+			self.linked_stock_entry = None
+			for op in self.get("operations") or []:
+				op.status = "Pending"
+
 	def before_cancel(self):
 		assert_job_cancel_allowed(self)
 		# Cutting Job retains linked_processing_job for audit; after downstream checks pass,
 		# allow cancellation without triggering a mutual LinkExistsError deadlock.
 		self.flags.ignore_links = True
+
+	def on_cancel(self):
+		self.db_set("status", "Cancelled")
 
 	@frappe.whitelist()
 	def create_repack_stock_entry(self):

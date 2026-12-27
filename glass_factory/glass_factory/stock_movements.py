@@ -246,6 +246,78 @@ def sync_sales_order_quantities(job, *, flow: str, exclude_stock_entry: str | No
 		)
 
 
+def sync_parent_job_on_stock_entry_submit(stock_entry) -> None:
+	"""Idempotently synchronize parent Cutting/Processing Job and SO quantities on SE submit.
+
+	Called both by Stock Entry ``on_submit`` (direct submission) and by the custom job
+	workflow (``mark_posted_after_submit``), so both paths produce identical final state.
+	"""
+	if not stock_entry or not cint(stock_entry.get("gf_created_by_glass_factory")):
+		return
+	if cint(stock_entry.docstatus) != 1:
+		return
+
+	syncing = getattr(frappe.flags, "_gf_syncing_se", None)
+	if syncing is None:
+		syncing = set()
+		frappe.flags._gf_syncing_se = syncing
+	if stock_entry.name in syncing:
+		return
+	syncing.add(stock_entry.name)
+
+	try:
+		flow = stock_entry.get("gf_glass_stock_flow")
+		if flow == CUTTING_FLOW and stock_entry.get("gf_cutting_job"):
+			if not frappe.db.exists("Cutting Job", stock_entry.gf_cutting_job):
+				return
+			job = frappe.get_doc("Cutting Job", stock_entry.gf_cutting_job)
+			assert_movement_belongs(stock_entry, flow=CUTTING_FLOW, cutting_job=job.name)
+			if not job.linked_stock_entry:
+				job.db_set("linked_stock_entry", stock_entry.name)
+			for piece in job.get("pieces") or []:
+				if piece.sales_order_item:
+					frappe.db.set_value(
+						"Sales Order Item",
+						piece.sales_order_item,
+						"gf_cutting_job",
+						job.name,
+						update_modified=False,
+					)
+			sync_sales_order_quantities(job, flow=CUTTING_FLOW)
+			if cint(job.docstatus) == 1 and job.status not in (
+				"Cut Stock Posted",
+				"Processing Started",
+				"Completed",
+			):
+				job.db_set("status", "Cut Stock Posted")
+		elif flow == PROCESSING_FLOW and stock_entry.get("gf_processing_job"):
+			if not frappe.db.exists("Glass Processing Job", stock_entry.gf_processing_job):
+				return
+			job = frappe.get_doc("Glass Processing Job", stock_entry.gf_processing_job)
+			assert_movement_belongs(
+				stock_entry,
+				flow=PROCESSING_FLOW,
+				cutting_job=job.cutting_job,
+				processing_job=job.name,
+			)
+			if not job.linked_stock_entry:
+				job.db_set("linked_stock_entry", stock_entry.name)
+			for row in job.get("outputs") or []:
+				if row.sales_order_item:
+					frappe.db.set_value(
+						"Sales Order Item",
+						row.sales_order_item,
+						"gf_processing_job",
+						job.name,
+						update_modified=False,
+					)
+			sync_sales_order_quantities(job, flow=PROCESSING_FLOW)
+			if cint(job.docstatus) == 1 and job.status not in ("Final Stock Posted", "Completed"):
+				job.db_set("status", "Final Stock Posted")
+	finally:
+		syncing.discard(stock_entry.name)
+
+
 def mark_posted_after_submit(job, stock_entry_name: str) -> None:
 	stock_entry = frappe.get_doc("Stock Entry", stock_entry_name)
 	if cint(stock_entry.docstatus) != 1:
@@ -260,12 +332,7 @@ def mark_posted_after_submit(job, stock_entry_name: str) -> None:
 		cutting_job=job.cutting_job if job.doctype == "Glass Processing Job" else job.name,
 		processing_job=job.name if job.doctype == "Glass Processing Job" else None,
 	)
-	flow = stock_entry.gf_glass_stock_flow
-	sync_sales_order_quantities(job, flow=flow)
-	if flow == CUTTING_FLOW:
-		job.db_set("status", "Cut Stock Posted")
-	elif flow == PROCESSING_FLOW:
-		job.db_set("status", "Final Stock Posted")
+	sync_parent_job_on_stock_entry_submit(stock_entry)
 
 
 def non_cancelled_processing_jobs(cutting_job: str) -> list[str]:
@@ -322,19 +389,39 @@ def before_cancel_stock_entry(stock_entry) -> None:
 def on_cancel_stock_entry(stock_entry) -> None:
 	if not cint(stock_entry.get("gf_created_by_glass_factory")):
 		return
-	flow = stock_entry.get("gf_glass_stock_flow")
-	if flow == CUTTING_FLOW and stock_entry.get("gf_cutting_job"):
-		job = frappe.get_doc("Cutting Job", stock_entry.gf_cutting_job)
-		sync_sales_order_quantities(job, flow=CUTTING_FLOW, exclude_stock_entry=stock_entry.name)
-		if job.status == "Cut Stock Posted" and not submitted_movements(flow=CUTTING_FLOW, cutting_job=job.name):
-			job.db_set("status", "Ready for Cutting")
-	elif flow == PROCESSING_FLOW and stock_entry.get("gf_processing_job"):
-		job = frappe.get_doc("Glass Processing Job", stock_entry.gf_processing_job)
-		sync_sales_order_quantities(job, flow=PROCESSING_FLOW, exclude_stock_entry=stock_entry.name)
-		if job.status == "Final Stock Posted" and not submitted_movements(
-			flow=PROCESSING_FLOW, processing_job=job.name
-		):
-			job.db_set("status", "Processing In Progress")
+	syncing = getattr(frappe.flags, "_gf_cancelling_se", None)
+	if syncing is None:
+		syncing = set()
+		frappe.flags._gf_cancelling_se = syncing
+	if stock_entry.name in syncing:
+		return
+	syncing.add(stock_entry.name)
+	try:
+		flow = stock_entry.get("gf_glass_stock_flow")
+		if flow == CUTTING_FLOW and stock_entry.get("gf_cutting_job"):
+			if not frappe.db.exists("Cutting Job", stock_entry.gf_cutting_job):
+				return
+			job = frappe.get_doc("Cutting Job", stock_entry.gf_cutting_job)
+			sync_sales_order_quantities(job, flow=CUTTING_FLOW, exclude_stock_entry=stock_entry.name)
+			if (
+				cint(job.docstatus) == 1
+				and job.status in ("Cut Stock Posted", "Processing Started")
+				and not submitted_movements(flow=CUTTING_FLOW, cutting_job=job.name)
+			):
+				job.db_set("status", "Ready for Cutting")
+		elif flow == PROCESSING_FLOW and stock_entry.get("gf_processing_job"):
+			if not frappe.db.exists("Glass Processing Job", stock_entry.gf_processing_job):
+				return
+			job = frappe.get_doc("Glass Processing Job", stock_entry.gf_processing_job)
+			sync_sales_order_quantities(job, flow=PROCESSING_FLOW, exclude_stock_entry=stock_entry.name)
+			if (
+				cint(job.docstatus) == 1
+				and job.status == "Final Stock Posted"
+				and not submitted_movements(flow=PROCESSING_FLOW, processing_job=job.name)
+			):
+				job.db_set("status", "Processing In Progress")
+	finally:
+		syncing.discard(stock_entry.name)
 
 
 def assert_job_cancel_allowed(job) -> None:
@@ -344,6 +431,13 @@ def assert_job_cancel_allowed(job) -> None:
 			frappe.throw(
 				_("Cancel submitted cutting movement {0} before cancelling Cutting Job {1}.").format(
 					", ".join(movements), job.name
+				)
+			)
+		processing_stock = submitted_movements(flow=PROCESSING_FLOW, cutting_job=job.name)
+		if processing_stock:
+			frappe.throw(
+				_("Cancel submitted processing movement {0} before cancelling Cutting Job {1}.").format(
+					", ".join(processing_stock), job.name
 				)
 			)
 		processing_jobs = non_cancelled_processing_jobs(job.name)
@@ -361,6 +455,7 @@ def assert_job_cancel_allowed(job) -> None:
 					", ".join(movements), job.name
 				)
 			)
+		assert_processing_movement_can_cancel(job)
 
 
 def clear_cancelled_link(job, *, flow: str) -> str:

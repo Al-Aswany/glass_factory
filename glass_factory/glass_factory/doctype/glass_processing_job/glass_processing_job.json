@@ -46,6 +46,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Status",
+   "no_copy": 1,
    "options": "Draft\nReady for Processing\nProcessing In Progress\nFinal Stock Posted\nCompleted\nCancelled",
    "reqd": 1
   },
@@ -133,6 +134,7 @@
    "fieldname": "linked_stock_entry",
    "fieldtype": "Link",
    "label": "Final Stock Movement",
+   "no_copy": 1,
    "options": "Stock Entry",
    "read_only": 1
   },

@@ -15,6 +15,7 @@
   "remnant_length_mm",
   "remnant_width_mm",
   "remnant_qty",
+  "calculated_waste_area_m2",
   "scrap_qty"
  ],
  "fields": [
@@ -29,7 +30,8 @@
   {"fieldname": "remnant_length_mm", "fieldtype": "Float", "label": "Remnant Length (mm)"},
   {"fieldname": "remnant_width_mm", "fieldtype": "Float", "label": "Remnant Width (mm)"},
   {"fieldname": "remnant_qty", "fieldtype": "Float", "label": "Remnant Qty"},
-  {"fieldname": "scrap_qty", "fieldtype": "Float", "label": "Scrap Qty"}
+  {"fieldname": "calculated_waste_area_m2", "fieldtype": "Float", "label": "Calculated Waste (m²)", "precision": "6", "read_only": 1},
+  {"fieldname": "scrap_qty", "fieldtype": "Float", "label": "Scrap Qty", "precision": "6"}
  ],
  "istable": 1,
  "modified": "2026-06-07 00:00:00.000000",

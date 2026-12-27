@@ -391,7 +391,9 @@ def calculate_processing_amounts(spec, *, settings=None) -> None:
 
             # Internal cost on the same chargeable quantity. It comes only from the cost rate in
             # Glass Factory Settings, so selling-rate overrides never touch it.
-            cost_rate = get_operation_cost_rate(operation, currency, pricing_basis, settings=cfg)
+            cost_rate, cost_rate_set, _found = get_operation_cost_info(
+                operation, currency, pricing_basis, settings=cfg
+            )
             cost_amount = flt(quantity * cost_rate, 2)
             cost_total += cost_amount
 
@@ -399,6 +401,7 @@ def calculate_processing_amounts(spec, *, settings=None) -> None:
             row.amount = amount
             row.cost_rate = cost_rate
             row.cost_amount = cost_amount
+            row.cost_rate_set = 1 if cost_rate_set else 0
 
             if pricing_basis == "Per Square Meter":
                 area_total += amount

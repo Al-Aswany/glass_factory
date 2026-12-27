@@ -13,6 +13,14 @@ frappe.ui.form.on("Cutting Job", {
 	},
 
 	set_source_sheet_queries(frm) {
+		frm.set_query("sales_order", "sales_orders", (doc) => {
+			const filters = { docstatus: 1 };
+			if (doc.company) {
+				filters.company = doc.company;
+			}
+			return { filters };
+		});
+
 		frm.set_query("item_code", "source_sheets", () => ({
 			filters: {
 				gf_glass_item_role: ["in", ["Raw Sheet", "Remnant"]],
@@ -39,6 +47,7 @@ frappe.ui.form.on("Cutting Job", {
 	},
 
 	set_status_indicator(frm) {
+		const displayStatus = frm.doc.docstatus === 2 ? "Cancelled" : frm.doc.status;
 		const color_map = {
 			"Draft": "gray",
 			"Planned": "blue",
@@ -49,15 +58,22 @@ frappe.ui.form.on("Cutting Job", {
 			"Completed": "green",
 			"Cancelled": "red",
 		};
-		frm.page.set_indicator(frm.doc.status, color_map[frm.doc.status] || "gray");
+		frm.page.set_indicator(displayStatus, color_map[displayStatus] || "gray");
 	},
 
 	add_custom_buttons(frm) {
-		if (frm.doc.name) {
+		if (frm.doc.name && !frm.is_new()) {
 			frm.add_custom_button(__("View Layout"), () => {
 				frappe.route_options = { cutting_job: frm.doc.name };
 				frappe.set_route("query-report", "Layout Visualizer");
 			}, __("Layout"));
+		}
+
+		if (frm.doc.docstatus === 0) {
+			frm.add_custom_button(__("Fetch Glass Pieces"), () => {
+				gf_fetch_cutting_job_pieces(frm);
+			}, __("Actions"));
+			return;
 		}
 
 		if (frm.doc.docstatus !== 1) return;
@@ -228,3 +244,74 @@ frappe.ui.form.on("Cutting Job Source Sheet", {
 		frappe.model.set_value(cdt, cdn, "batch_no", "");
 	},
 });
+
+function gf_fetch_cutting_job_pieces(frm) {
+	const salesOrders = (frm.doc.sales_orders || [])
+		.map((r) => r.sales_order)
+		.filter(Boolean);
+	if (!salesOrders.length) {
+		frappe.msgprint({
+			title: __("Sales Order Required"),
+			indicator: "orange",
+			message: __("Select at least one submitted Sales Order in the Sales Orders table first."),
+		});
+		return;
+	}
+
+	const executeFetch = (replaceExisting) => {
+		if (!frm.is_new() && !frm.is_dirty()) {
+			frm.call("pull_from_sales_orders", { replace_existing: replaceExisting ? 1 : 0 }).then(({ message }) => {
+				if (message && message.message) {
+					frappe.show_alert({ message: message.message, indicator: "green" });
+				}
+				frm.reload_doc();
+			});
+			return;
+		}
+		frappe.call({
+			method: "glass_factory.glass_factory.doctype.cutting_job.cutting_job.fetch_glass_pieces_for_sales_orders",
+			args: {
+				sales_orders: salesOrders,
+				cutting_job: frm.is_new() ? null : frm.doc.name,
+				company: frm.doc.company || null,
+				existing_sales_order_items: (frm.doc.pieces || []).map((r) => r.sales_order_item).filter(Boolean),
+				replace_existing: replaceExisting ? 1 : 0,
+			},
+			callback({ message }) {
+				if (!message) return;
+				if (message.company && !frm.doc.company) {
+					frm.set_value("company", message.company);
+				}
+				if (replaceExisting) {
+					frm.clear_table("pieces");
+					frm.clear_table("source_sheets");
+				}
+				(message.pieces || []).forEach((p) => {
+					const row = frm.add_child("pieces");
+					Object.assign(row, p);
+				});
+				if (replaceExisting || !(frm.doc.source_sheets || []).length) {
+					(message.source_sheets || []).forEach((s) => {
+						const row = frm.add_child("source_sheets");
+						Object.assign(row, s);
+					});
+				}
+				frm.set_value("status", "Planned");
+				frm.refresh_field("pieces");
+				frm.refresh_field("source_sheets");
+				frappe.show_alert({ message: message.message, indicator: message.added ? "green" : "blue" });
+			},
+		});
+	};
+
+	if ((frm.doc.pieces || []).length > 0) {
+		frappe.confirm(
+			__(
+				"Existing piece allocations exist. Click Yes to replace them from the linked Sales Orders, or No to cancel and keep your manual edits."
+			),
+			() => executeFetch(true)
+		);
+	} else {
+		executeFetch(true);
+	}
+}

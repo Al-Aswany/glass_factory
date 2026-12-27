@@ -105,8 +105,20 @@ def build_traceability_row(
 	so_item = (so_row or {}).get("name") or ""
 	delivery_note = fetch_delivery_note_for_so_item(so_item) if so_item else ""
 
-	cj_status = frappe.db.get_value("Cutting Job", cutting_job, "status") if cutting_job else ""
-	pj_status = frappe.db.get_value("Glass Processing Job", processing_job, "status") if processing_job else ""
+	cj_meta = frappe.db.get_value("Cutting Job", cutting_job, ["status", "docstatus"], as_dict=True) if cutting_job else None
+	pj_meta = frappe.db.get_value("Glass Processing Job", processing_job, ["status", "docstatus"], as_dict=True) if processing_job else None
+	if isinstance(cj_meta, dict) and cj_meta.get("docstatus") == 2:
+		cutting_job = ""
+		cutting_se = ""
+		cj_status = ""
+	else:
+		cj_status = cj_meta.get("status") if isinstance(cj_meta, dict) else (cj_meta or "")
+	if isinstance(pj_meta, dict) and pj_meta.get("docstatus") == 2:
+		processing_job = ""
+		processing_se = ""
+		pj_status = ""
+	else:
+		pj_status = pj_meta.get("status") if isinstance(pj_meta, dict) else (pj_meta or "")
 
 	status = derive_production_stage(
 		sales_order=(so_row or {}).get("sales_order") or "",
@@ -141,7 +153,10 @@ def build_traceability_row(
 def _linked_stock_entry(doctype: str, name: str) -> str:
 	if not name:
 		return ""
-	return frappe.db.get_value(doctype, name, "linked_stock_entry") or ""
+	se = frappe.db.get_value(doctype, name, "linked_stock_entry") or ""
+	if se and frappe.db.get_value("Stock Entry", se, "docstatus") == 2:
+		return ""
+	return se
 
 
 def _glass_settings() -> Dict:

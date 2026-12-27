@@ -11,7 +11,8 @@ from frappe.utils import flt
 from glass_factory.glass_factory.report.report_utils import (
 	apply_company_permission_filter,
 	apply_creation_date_filter,
-	compute_spec_internal_processing_cost,
+	compute_spec_estimated_costing,
+	fetch_spec_operation_pricing_by_spec,
 	margin_summary_card,
 	operations_summary_from_spec,
 	totals_summary,
@@ -104,6 +105,7 @@ def _data(filters: Dict) -> List[Dict]:
 			Spec.amount,
 			Spec.gross_profit_percent,
 			Spec.status,
+			Spec.docstatus,
 			Spec.creation,
 		)
 		.where(Spec.docstatus < 2)
@@ -123,21 +125,13 @@ def _data(filters: Dict) -> List[Dict]:
 	rows = query.orderby(Spec.creation, order=frappe.qb.desc).run(as_dict=True)
 
 	spec_names = [r["name"] for r in rows]
-	op_pricing = _operation_pricing_by_spec(spec_names)
+	op_pricing = fetch_spec_operation_pricing_by_spec(spec_names)
 
 	out: List[Dict] = []
 	for row in rows:
 		qty = flt(row.get("qty")) or 1
-		material_per_piece = flt(row.get("raw_cost_per_finished_piece"))
 		spec_dict = {**row, "operation_pricing": op_pricing.get(row["name"], [])}
-		processing_per_piece = compute_spec_internal_processing_cost(spec_dict)
-		total_cost_per_piece = material_per_piece + processing_per_piece
-		selling_per_piece = flt(row.get("rate_per_piece"))
-		selling_amount = flt(row.get("amount")) or selling_per_piece * qty
-		gross_profit = selling_amount - total_cost_per_piece * qty
-		margin = (
-			flt(gross_profit / selling_amount * 100, 2) if selling_amount else flt(row.get("gross_profit_percent"))
-		)
+		costing = compute_spec_estimated_costing(spec_dict, qty=qty)
 		length = int(flt(row.get("length_mm")))
 		width = int(flt(row.get("width_mm")))
 		out.append({
@@ -151,38 +145,14 @@ def _data(filters: Dict) -> List[Dict]:
 			"qty": qty,
 			"area_m2": flt(row.get("area_m2")),
 			"operations": operations_summary_from_spec(row),
-			"material_cost": flt(material_per_piece * qty, 2),
-			"processing_cost": flt(processing_per_piece * qty, 2),
-			"total_cost": flt(total_cost_per_piece * qty, 2),
-			"selling_amount": flt(selling_amount, 2),
-			"gross_profit": flt(gross_profit, 2),
-			"margin_percent": margin,
+			"material_cost": costing["material_cost"],
+			"processing_cost": costing["processing_cost"],
+			"total_cost": costing["total_cost"],
+			"selling_amount": costing["selling_amount"],
+			"gross_profit": costing["gross_profit"],
+			"margin_percent": costing["margin_percent"],
 			"status": row.get("status") or "",
 			"creation": row.get("creation"),
 			"currency": row.get("currency") or "",
 		})
-	return out
-
-
-def _operation_pricing_by_spec(spec_names: List[str]) -> Dict[str, List[Dict]]:
-	if not spec_names:
-		return {}
-	child = DocType("Glass Spec Operation Pricing")
-	parent = DocType("Glass Product Specification")
-	rows = (
-		frappe.qb.from_(child)
-		.inner_join(parent)
-		.on(child.parent == parent.name)
-		.select(
-			parent.name.as_("spec_name"),
-			child.operation,
-			child.pricing_basis,
-			child.quantity,
-		)
-		.where(parent.name.isin(spec_names))
-		.run(as_dict=True)
-	)
-	out: Dict[str, List[Dict]] = {}
-	for r in rows:
-		out.setdefault(r["spec_name"], []).append(r)
 	return out
