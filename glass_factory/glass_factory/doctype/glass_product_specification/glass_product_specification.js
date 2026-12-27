@@ -1,3 +1,19 @@
+const GF_SPEC_PREVIEW_DEBOUNCE_MS = 180;
+
+const GF_SPEC_INPUT_STRING_FIELDS = ["company", "currency", "price_list", "raw_sheet_item"];
+const GF_SPEC_INPUT_FLOAT_FIELDS = ["length_mm", "width_mm", "qty", "manual_selling_rate_per_m2"];
+const GF_SPEC_INPUT_INT_FIELDS = [
+	"polish",
+	"bevel",
+	"temper",
+	"sandblast",
+	"laminate",
+	"hole_count",
+	"special_hole_count",
+	"slot_count",
+	"special_slot_count",
+];
+
 const GF_SPEC_PREVIEW_FIELDS = [
 	"length_mm",
 	"width_mm",
@@ -31,13 +47,29 @@ const GF_SPEC_PRICING_FIELDS = [
 	"width_mm",
 ];
 
-const GF_SPEC_PRICING_RESULT_FIELDS = [
+const GF_SPEC_RAW_SHEET_FIELDS = [
+	"glass_type",
+	"thickness_mm",
+	"raw_sheet_length_mm",
+	"raw_sheet_width_mm",
+	"raw_sheet_area_m2",
 	"raw_sheet_rate_per_piece",
 	"raw_sheet_selling_rate_per_piece",
+];
+
+// Strictly derived/calculated fields allowed to be applied from stateless preview responses.
+// Mutable user input fields (dimensions, flags, counts, waste_percent, manual_selling_rate_per_m2,
+// price_list, currency, status) MUST NEVER appear in this list.
+const GF_SPEC_CALCULATED_PREVIEW_FIELDS = [
+	...GF_SPEC_RAW_SHEET_FIELDS,
+	"area_m2",
+	"total_area_m2",
+	"item_code_preview",
+	"operation_code_preview",
+	"technical_summary",
 	"raw_cost_per_m2",
 	"raw_selling_rate_per_m2",
 	"raw_cost_per_finished_piece",
-	"waste_percent",
 	"adjusted_material_cost_per_piece",
 	"raw_selling_amount_per_finished_piece",
 	"edge_meter",
@@ -47,6 +79,7 @@ const GF_SPEC_PRICING_RESULT_FIELDS = [
 	"edge_processing_amount_per_piece",
 	"unit_processing_amount_per_piece",
 	"processing_amount_per_piece",
+	"processing_cost_per_piece",
 	"calculated_amount_per_piece",
 	"calculated_rate_per_m2",
 	"selling_rate_per_m2",
@@ -59,17 +92,6 @@ const GF_SPEC_PRICING_RESULT_FIELDS = [
 	"gross_profit_per_m2",
 	"gross_profit_percent",
 	"total_gross_profit",
-	"status",
-];
-
-const GF_SPEC_RAW_SHEET_FIELDS = [
-	"glass_type",
-	"thickness_mm",
-	"raw_sheet_length_mm",
-	"raw_sheet_width_mm",
-	"raw_sheet_area_m2",
-	"raw_sheet_rate_per_piece",
-	"raw_sheet_selling_rate_per_piece",
 ];
 
 const GF_SPEC_STATUS_COLORS = {
@@ -84,13 +106,211 @@ const GF_SPEC_STATUS_COLORS = {
 
 const GF_SPEC_PRICING_REFRESHED_STATUSES = new Set(["Priced", "Ready", "Items Generated", "Used", "Submitted"]);
 
+const GF_SPEC_PREVIEW_METHOD =
+	"glass_factory.glass_factory.doctype.glass_product_specification.glass_product_specification.preview_spec_pricing";
+
+function gf_get_spec_doc_token(frm) {
+	const doc = frm && frm.doc;
+	const name = doc && doc.name ? String(doc.name) : "";
+	const scope = doc && doc.__islocal ? "local" : "saved";
+	return `${(frm && frm.doctype) || "Glass Product Specification"}:${name}:${scope}`;
+}
+
+function gf_get_spec_preview_state(frm) {
+	if (!frm.__gf_preview_state) {
+		frm.__gf_preview_state = {
+			seq: 0,
+			timer: null,
+			doc_token: gf_get_spec_doc_token(frm),
+		};
+	}
+	return frm.__gf_preview_state;
+}
+
+function gf_invalidate_spec_preview(frm) {
+	if (!frm) {
+		return;
+	}
+	const state = gf_get_spec_preview_state(frm);
+	if (state.timer !== null && state.timer !== undefined) {
+		clearTimeout(state.timer);
+		state.timer = null;
+	}
+	state.seq += 1;
+	state.doc_token = gf_get_spec_doc_token(frm);
+}
+
+function gf_is_blank_value(value) {
+	return value === undefined || value === null || (typeof value === "string" && value.trim() === "");
+}
+
+function gf_capture_spec_input_snapshot(doc) {
+	const snapshot = {};
+	if (!doc) {
+		return snapshot;
+	}
+	GF_SPEC_INPUT_STRING_FIELDS.forEach((fieldname) => {
+		snapshot[fieldname] = doc[fieldname] ? String(doc[fieldname]) : "";
+	});
+	GF_SPEC_INPUT_FLOAT_FIELDS.forEach((fieldname) => {
+		snapshot[fieldname] = flt(doc[fieldname]);
+	});
+	GF_SPEC_INPUT_INT_FIELDS.forEach((fieldname) => {
+		snapshot[fieldname] = cint(doc[fieldname]);
+	});
+	snapshot.waste_percent = gf_is_blank_value(doc.waste_percent) ? "" : flt(doc.waste_percent);
+
+	const rows = Array.isArray(doc.operation_pricing) ? doc.operation_pricing : [];
+	snapshot.operation_pricing = rows
+		.filter((row) => row && row.operation)
+		.map((row) => ({
+			operation: String(row.operation),
+			currency: row.currency ? String(row.currency) : "",
+			is_overridden: cint(row.is_overridden),
+			rate: flt(row.rate),
+			default_rate: flt(row.default_rate),
+			source: row.source ? String(row.source) : "",
+			remarks: row.remarks ? String(row.remarks) : "",
+		}))
+		.sort((a, b) => a.operation.localeCompare(b.operation));
+
+	return snapshot;
+}
+
+function gf_spec_snapshots_equal(a, b) {
+	return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function gf_is_active_spec_form(frm, expected_token) {
+	if (!frm || !frm.doc || gf_spec_is_locked(frm) || frm.is_saving) {
+		return false;
+	}
+	if (gf_get_spec_doc_token(frm) !== expected_token) {
+		return false;
+	}
+	if (typeof cur_frm !== "undefined" && cur_frm && cur_frm !== frm) {
+		return false;
+	}
+	return true;
+}
+
+function gf_apply_spec_preview_message(frm, message) {
+	const applied_fields = [];
+	GF_SPEC_CALCULATED_PREVIEW_FIELDS.forEach((fieldname) => {
+		if (!Object.prototype.hasOwnProperty.call(message, fieldname)) {
+			return;
+		}
+		if (message[fieldname] === undefined) {
+			return;
+		}
+		frm.doc[fieldname] = message[fieldname];
+		applied_fields.push(fieldname);
+	});
+	if (applied_fields.length) {
+		frm.refresh_fields(applied_fields);
+	}
+	return applied_fields;
+}
+
+function gf_bind_spec_route_invalidation(frm) {
+	if (frm.__gf_route_hook_bound) {
+		return;
+	}
+	if (typeof frappe === "undefined" || !frappe.router || typeof frappe.router.on !== "function") {
+		return;
+	}
+	frm.__gf_route_hook_bound = true;
+	frappe.router.on("change", () => {
+		const route = typeof frappe.get_route === "function" ? frappe.get_route() : [];
+		const on_this_doc =
+			Array.isArray(route) &&
+			route[0] === "Form" &&
+			route[1] === frm.doctype &&
+			route[2] === (frm.doc && frm.doc.name);
+		if (!on_this_doc) {
+			gf_invalidate_spec_preview(frm);
+		}
+	});
+}
+
+function gf_dispatch_spec_preview(frm, req_seq, req_token) {
+	const state = gf_get_spec_preview_state(frm);
+	if (req_seq !== state.seq || !gf_is_active_spec_form(frm, req_token)) {
+		return;
+	}
+	if (!frm.doc.raw_sheet_item) {
+		return;
+	}
+
+	const sent_snapshot = gf_capture_spec_input_snapshot(frm.doc);
+	frappe.call({
+		method: GF_SPEC_PREVIEW_METHOD,
+		args: {
+			spec_data: JSON.stringify(sent_snapshot),
+		},
+		freeze: false,
+		callback: (response) => {
+			const message = response && response.message;
+			if (!message || message.skipped) {
+				return;
+			}
+			if (req_seq !== state.seq) {
+				return;
+			}
+			if (!gf_is_active_spec_form(frm, req_token)) {
+				return;
+			}
+			const current_snapshot = gf_capture_spec_input_snapshot(frm.doc);
+			if (!gf_spec_snapshots_equal(current_snapshot, sent_snapshot)) {
+				return;
+			}
+			gf_apply_spec_preview_message(frm, message);
+		},
+	});
+}
+
+function gf_schedule_spec_preview(frm, options = {}) {
+	if (!frm || !frm.doc) {
+		return;
+	}
+	gf_invalidate_spec_preview(frm);
+	if (gf_spec_is_locked(frm) || frm.is_saving || !frm.doc.raw_sheet_item) {
+		return;
+	}
+
+	const state = gf_get_spec_preview_state(frm);
+	const req_seq = state.seq;
+	const req_token = state.doc_token;
+	const debounce_ms =
+		options.debounce_ms !== undefined ? options.debounce_ms : GF_SPEC_PREVIEW_DEBOUNCE_MS;
+
+	if (options.immediate) {
+		gf_dispatch_spec_preview(frm, req_seq, req_token);
+		return;
+	}
+
+	state.timer = setTimeout(() => {
+		state.timer = null;
+		gf_dispatch_spec_preview(frm, req_seq, req_token);
+	}, debounce_ms);
+}
+
 frappe.ui.form.on("Glass Product Specification", {
 	onload(frm) {
-		if (frm.is_new() && (frm.doc.waste_percent === undefined || frm.doc.waste_percent === null || frm.doc.waste_percent === "")) {
+		gf_invalidate_spec_preview(frm);
+		gf_bind_spec_route_invalidation(frm);
+		if (frm.is_new() && gf_is_blank_value(frm.doc.waste_percent)) {
+			const doc_token = gf_get_spec_doc_token(frm);
 			frappe.call({
 				method: "glass_factory.glass_factory.doctype.glass_product_specification.glass_product_specification.get_default_waste_percent",
 				callback: ({ message }) => {
-					if (frm.is_new() && message !== undefined && (frm.doc.waste_percent === undefined || frm.doc.waste_percent === null || frm.doc.waste_percent === "")) {
+					if (
+						frm.is_new() &&
+						!gf_spec_is_locked(frm) &&
+						gf_get_spec_doc_token(frm) === doc_token &&
+						message !== undefined &&
+						gf_is_blank_value(frm.doc.waste_percent)
+					) {
 						frm.set_value("waste_percent", flt(message));
 					}
 				},
@@ -99,6 +319,11 @@ frappe.ui.form.on("Glass Product Specification", {
 	},
 
 	refresh(frm) {
+		const state = gf_get_spec_preview_state(frm);
+		if (state.doc_token !== gf_get_spec_doc_token(frm)) {
+			gf_invalidate_spec_preview(frm);
+		}
+		gf_bind_spec_route_invalidation(frm);
 		// Mandatory field filters MUST register before optional UI buttons so a missing
 		// shared bundle can never break raw_sheet_item or price_list restrictions.
 		gf_setup_spec_field_queries(frm);
@@ -106,6 +331,16 @@ frappe.ui.form.on("Glass Product Specification", {
 		gf_apply_spec_form_locks(frm);
 		gf_setup_spec_operation_pricing_grid(frm);
 		gf_setup_spec_custom_buttons(frm);
+	},
+
+	before_save(frm) {
+		// Cancel any pending preview timer and invalidate in-flight preview responses so
+		// Save always persists the exact latest user-entered values.
+		gf_invalidate_spec_preview(frm);
+	},
+
+	after_save(frm) {
+		gf_invalidate_spec_preview(frm);
 	},
 
 	company(frm) {
@@ -116,11 +351,15 @@ frappe.ui.form.on("Glass Product Specification", {
 		if (gf_spec_is_locked(frm)) {
 			return;
 		}
+		gf_invalidate_spec_preview(frm);
 		gf_setup_spec_field_queries(frm);
 		gf_handle_spec_currency_change(frm);
 	},
 
 	raw_sheet_item(frm) {
+		if (gf_spec_is_locked(frm)) {
+			return;
+		}
 		gf_pull_from_raw_sheet_item(frm);
 	},
 });
@@ -144,21 +383,34 @@ function gf_setup_spec_field_queries(frm) {
 
 function gf_handle_spec_currency_change(frm) {
 	if (!frm.doc.currency) {
+		gf_invalidate_spec_preview(frm);
 		frm.set_value("price_list", "");
 		frm.set_value("manual_selling_rate_per_m2", 0);
 		frm.set_value("price_override", 0);
 		return;
 	}
 
+	const state = gf_get_spec_preview_state(frm);
+	const req_seq = state.seq;
+	const req_token = state.doc_token;
+	const sent_currency = String(frm.doc.currency);
+
 	frappe.call({
 		method: "glass_factory.glass_factory.doctype.glass_product_specification.glass_product_specification.resolve_currency_pricing_context",
 		args: {
-			currency: frm.doc.currency,
+			currency: sent_currency,
 			company: frm.doc.company || "",
 			current_price_list: frm.doc.price_list || "",
 		},
 		callback: ({ message }) => {
 			if (!message) {
+				return;
+			}
+			if (
+				req_seq !== state.seq ||
+				!gf_is_active_spec_form(frm, req_token) ||
+				String(frm.doc.currency || "") !== sent_currency
+			) {
 				return;
 			}
 			const next_price_list = message.price_list || "";
@@ -176,59 +428,49 @@ function gf_handle_spec_currency_change(frm) {
 					message: next_price_list
 						? __("Incompatible price list cleared. Selected {0} for {1}.", [
 								next_price_list,
-								frm.doc.currency,
+								sent_currency,
 						  ])
 						: __("Incompatible price list cleared. Select a selling price list in {0}.", [
-								frm.doc.currency,
+								sent_currency,
 						  ]),
 					indicator: "orange",
 				});
 			}
-			gf_refresh_spec_preview(frm);
+			gf_schedule_spec_preview(frm, { immediate: true });
 		},
 	});
 }
 
-GF_SPEC_PREVIEW_FIELDS.forEach((fieldname) => {
-	frappe.ui.form.on("Glass Product Specification", fieldname, (frm) => {
-		if (gf_spec_is_locked(frm)) {
-			return;
-		}
-		gf_refresh_spec_preview(frm);
-		if (!frm.is_new() && GF_SPEC_PRICING_FIELDS.includes(fieldname)) {
-			gf_refresh_spec_pricing(frm, { silent: true });
-		}
-	});
-});
-
 GF_SPEC_PRICING_FIELDS.forEach((fieldname) => {
-	if (GF_SPEC_PREVIEW_FIELDS.includes(fieldname)) {
-		return;
-	}
 	frappe.ui.form.on("Glass Product Specification", fieldname, (frm) => {
 		if (gf_spec_is_locked(frm)) {
 			return;
 		}
-		if (frm.is_new()) {
-			gf_refresh_spec_preview(frm);
-			return;
-		}
-		gf_refresh_spec_pricing(frm, { silent: true });
+		gf_schedule_spec_preview(frm);
 	});
 });
 
 frappe.ui.form.on("Glass Spec Operation Pricing", {
 	is_overridden(frm, cdt, cdn) {
 		gf_sync_operation_pricing_row_rate_state(frm, cdt, cdn);
+		if (!gf_spec_is_locked(frm)) {
+			gf_schedule_spec_preview(frm);
+		}
 	},
 	rate(frm, cdt, cdn) {
 		const row = locals[cdt][cdn];
+		if (!row) {
+			return;
+		}
 		const qty = flt(row.quantity);
 		const rate = flt(row.rate);
 		const default_rate = flt(row.default_rate);
 		frappe.model.set_value(cdt, cdn, "amount", flt(qty * rate, 2));
 		if (cint(row.is_overridden)) {
 			frappe.model.set_value(cdt, cdn, "source", rate !== default_rate ? "Manual" : "Settings");
+		}
+		if (!gf_spec_is_locked(frm)) {
+			gf_schedule_spec_preview(frm);
 		}
 	},
 });
@@ -351,7 +593,7 @@ function gf_setup_spec_custom_buttons(frm) {
 	}
 
 	frm.add_custom_button(__("Refresh Preview"), () => {
-		gf_refresh_spec_preview(frm);
+		gf_refresh_spec_preview(frm, { immediate: true });
 	});
 
 	if (!frm.is_new() && gf_spec_can_refresh_pricing(frm)) {
@@ -418,6 +660,7 @@ function gf_setup_spec_custom_buttons(frm) {
 
 function gf_pull_from_raw_sheet_item(frm) {
 	if (!frm.doc.raw_sheet_item) {
+		gf_invalidate_spec_preview(frm);
 		frm.set_value("glass_type", "");
 		frm.set_value("thickness_mm", 0);
 		frm.set_value("raw_sheet_length_mm", 0);
@@ -428,50 +671,16 @@ function gf_pull_from_raw_sheet_item(frm) {
 		return;
 	}
 
-	frm.call({
-		doc: frm.doc,
-		method: "refresh_preview",
-		freeze: false,
-	}).then(({ message }) => {
-		if (!message) {
-			return;
-		}
-		Object.assign(frm.doc, message);
-		frm.refresh_fields([
-			...GF_SPEC_RAW_SHEET_FIELDS,
-			"area_m2",
-			"total_area_m2",
-			"item_code_preview",
-			"operation_code_preview",
-			"technical_summary",
-			...GF_SPEC_PRICING_RESULT_FIELDS,
-		]);
-	});
+	gf_schedule_spec_preview(frm, { immediate: true });
 }
 
-function gf_refresh_spec_preview(frm) {
-	if (!frm.doc.raw_sheet_item || !frm.doc.length_mm || !frm.doc.width_mm) {
+function gf_refresh_spec_preview(frm, options = {}) {
+	if (!frm || !frm.doc || !frm.doc.raw_sheet_item) {
 		return;
 	}
-
-	frm.call({
-		doc: frm.doc,
-		method: "refresh_preview",
-		freeze: false,
-	}).then(({ message }) => {
-		if (!message) {
-			return;
-		}
-		Object.assign(frm.doc, message);
-		frm.refresh_fields([
-			...GF_SPEC_RAW_SHEET_FIELDS,
-			"area_m2",
-			"total_area_m2",
-			"item_code_preview",
-			"operation_code_preview",
-			"technical_summary",
-			...GF_SPEC_PRICING_RESULT_FIELDS,
-		]);
+	gf_schedule_spec_preview(frm, {
+		immediate: Boolean(options.immediate),
+		debounce_ms: options.debounce_ms,
 	});
 }
 
@@ -479,6 +688,8 @@ function gf_refresh_spec_pricing(frm, options = {}) {
 	if (frm.is_new()) {
 		return;
 	}
+
+	gf_invalidate_spec_preview(frm);
 
 	frm.call({
 		doc: frm.doc,
@@ -531,8 +742,11 @@ function gf_refresh_spec_pricing(frm, options = {}) {
 			return;
 		}
 
-		Object.assign(frm.doc, message);
-		frm.refresh_fields([...GF_SPEC_PRICING_RESULT_FIELDS]);
+		gf_apply_spec_preview_message(frm, message);
+		if (Object.prototype.hasOwnProperty.call(message, "status") && message.status !== undefined) {
+			frm.doc.status = message.status;
+			frm.refresh_fields(["status"]);
+		}
 	});
 }
 
@@ -541,6 +755,8 @@ function gf_refresh_operation_rates(frm) {
 		frappe.msgprint(__("Save the document first before refreshing operation rates."));
 		return;
 	}
+
+	gf_invalidate_spec_preview(frm);
 
 	frm.call({
 		doc: frm.doc,
@@ -564,6 +780,8 @@ function gf_reset_operation_rates(frm) {
 		return;
 	}
 
+	gf_invalidate_spec_preview(frm);
+
 	frm.call({
 		doc: frm.doc,
 		method: "reset_operation_rates_to_settings",
@@ -579,6 +797,8 @@ function gf_reset_operation_rates(frm) {
 }
 
 function gf_generate_spec_items(frm) {
+	gf_invalidate_spec_preview(frm);
+
 	frm.call({
 		doc: frm.doc,
 		method: "generate_items",
@@ -604,6 +824,7 @@ function gf_reset_spec_generated_items(frm) {
 	frappe.confirm(
 		__("Clear generated item links on this specification? Item records will not be deleted."),
 		() => {
+			gf_invalidate_spec_preview(frm);
 			frm.call({
 				doc: frm.doc,
 				method: "reset_generated_items",

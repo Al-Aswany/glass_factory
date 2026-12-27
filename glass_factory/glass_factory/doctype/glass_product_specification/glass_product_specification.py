@@ -278,6 +278,141 @@ def get_default_waste_percent() -> float:
     return 0.0
 
 
+PREVIEW_ALLOWED_INPUT_FIELDS = (
+    "company",
+    "currency",
+    "price_list",
+    "raw_sheet_item",
+    "length_mm",
+    "width_mm",
+    "qty",
+    "manual_selling_rate_per_m2",
+    "polish",
+    "bevel",
+    "temper",
+    "sandblast",
+    "laminate",
+    "hole_count",
+    "special_hole_count",
+    "slot_count",
+    "special_slot_count",
+)
+
+PREVIEW_EXCLUDED_RESULT_KEYS = (
+    "waste_percent",
+    "manual_selling_rate_per_m2",
+    "price_list",
+    "currency",
+    "company",
+    "raw_sheet_item",
+    "length_mm",
+    "width_mm",
+    "qty",
+    "polish",
+    "bevel",
+    "temper",
+    "sandblast",
+    "laminate",
+    "hole_count",
+    "special_hole_count",
+    "slot_count",
+    "special_slot_count",
+    "status",
+)
+
+
+@frappe.whitelist()
+def preview_spec_pricing(spec_data=None) -> dict:
+    """Stateless pricing preview for Glass Product Specification.
+
+    Never saves to the database and never returns `frappe.response.docs`, so calling
+    this endpoint via `frappe.call` cannot trigger `frappe.model.sync` and cannot
+    overwrite newer user inputs on the form.
+    """
+    from glass_factory.glass_factory.authorization import require_logged_in_glass_user
+
+    require_logged_in_glass_user()
+    data = frappe.parse_json(spec_data) if isinstance(spec_data, str) else spec_data
+    if not isinstance(data, dict):
+        return {}
+
+    raw_sheet_item = (data.get("raw_sheet_item") or "").strip()
+    if not raw_sheet_item or not frappe.db.exists("Item", raw_sheet_item):
+        return {}
+
+    raw_waste = data.get("waste_percent")
+    if raw_waste is None or (isinstance(raw_waste, str) and not raw_waste.strip()):
+        waste_percent = get_default_waste_percent()
+    else:
+        try:
+            waste_percent = validate_waste_percent(raw_waste, label="Waste %")
+        except frappe.ValidationError as exc:
+            return {"skipped": True, "reason": str(exc)}
+
+    doc = frappe.new_doc("Glass Product Specification")
+    for fieldname in PREVIEW_ALLOWED_INPUT_FIELDS:
+        if fieldname in data:
+            doc.set(fieldname, data.get(fieldname))
+    doc.waste_percent = waste_percent
+
+    # Copy only safe manual-override metadata; server always recomputes default rates and costs.
+    op_rows = data.get("operation_pricing")
+    if isinstance(op_rows, list):
+        for row in op_rows:
+            if not isinstance(row, dict):
+                continue
+            op = (row.get("operation") or "").strip()
+            if not op:
+                continue
+            doc.append(
+                "operation_pricing",
+                {
+                    "operation": op,
+                    "currency": (row.get("currency") or "").strip(),
+                    "is_overridden": cint(row.get("is_overridden")),
+                    "rate": flt(row.get("rate")),
+                    "default_rate": flt(row.get("default_rate")),
+                    "source": (row.get("source") or "").strip(),
+                    "remarks": row.get("remarks") or "",
+                },
+            )
+
+    try:
+        doc._handle_pricing_context_changes()
+        doc._validate_raw_sheet_item()
+        doc._validate_price_list()
+        doc.pull_from_raw_sheet_item(force_price_lookup=True)
+    except frappe.ValidationError as exc:
+        return {"skipped": True, "reason": str(exc)}
+
+    doc.calculate_area()
+    doc.update_item_code_preview()
+    doc.build_technical_summary()
+
+    if flt(doc.length_mm) > 0 and flt(doc.width_mm) > 0:
+        doc.calculate_processing_quantities()
+        build_operation_pricing_rows(doc, reset_overrides=False)
+        doc.calculate_pricing()
+
+    result = {
+        "glass_type": doc.get("glass_type"),
+        "thickness_mm": doc.get("thickness_mm"),
+        "raw_sheet_length_mm": doc.get("raw_sheet_length_mm"),
+        "raw_sheet_width_mm": doc.get("raw_sheet_width_mm"),
+        "raw_sheet_area_m2": doc.get("raw_sheet_area_m2"),
+        "area_m2": doc.get("area_m2"),
+        "total_area_m2": doc.get("total_area_m2"),
+        "item_code_preview": doc.get("item_code_preview"),
+        "operation_code_preview": doc.get("operation_code_preview"),
+        "technical_summary": doc.get("technical_summary"),
+    }
+    # pricing_result() is the single authority that strips internal cost keys for non-cost-viewers.
+    result.update(pricing_result(doc))
+    for key in PREVIEW_EXCLUDED_RESULT_KEYS:
+        result.pop(key, None)
+    return result
+
+
 class GlassProductSpecification(Document):
     def validate(self):
         if self.docstatus != 1:
