@@ -115,8 +115,9 @@ class TestManualMVPContract(unittest.TestCase):
 			filters={"dt": "Item", "fieldname": ["like", "gf_%"]},
 			pluck="fieldname",
 		)
+		glass_fields = [f for f in item_fields if f != "gf_legacy_reference"]
 		self.assertEqual(
-			sorted(item_fields),
+			sorted(glass_fields),
 			[
 				"gf_base_glass_type",
 				"gf_glass_item_role",
@@ -127,6 +128,10 @@ class TestManualMVPContract(unittest.TestCase):
 				"gf_width_mm",
 			],
 		)
+		if "gf_legacy_reference" in item_fields:
+			meta = frappe.get_meta("Item").get_field("gf_legacy_reference")
+			self.assertFalse(meta.reqd)
+			self.assertTrue(meta.unique)
 
 	def test_sales_order_and_stock_entry_trace_custom_fields(self):
 		self.assertTrue(frappe.db.exists("Custom Field", {"dt": "Sales Order", "fieldname": "glass_pieces"}))

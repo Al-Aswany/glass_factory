@@ -148,8 +148,14 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 		if not frappe.db.exists("Item", RAW_SHEET_ITEM):
 			raise unittest.SkipTest("Sample raw sheet Item is not installed on this site.")
 
+	def setUp(self):
+		super().setUp()
+		self._sp = f"sp_gptx_{self._testMethodName[:40]}"
+		frappe.db.savepoint(self._sp)
+
 	def tearDown(self):
-		frappe.db.rollback()
+		frappe.db.rollback(save_point=self._sp)
+		super().tearDown()
 
 	def _assert_row_matches_spec(self, row, spec):
 		final_item = spec.final_item_code or spec.generated_item
@@ -185,7 +191,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 		self._assert_row_matches_spec(quotation.items[0], spec)
 		quotation.delete()
 		spec.delete()
-		frappe.db.commit()
 
 	def test_add_generated_spec_to_existing_quotation(self):
 		spec = _ready_spec()
@@ -201,7 +206,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 
 		quotation.delete()
 		spec.delete()
-		frappe.db.commit()
 
 	def test_add_generated_spec_to_new_sales_order(self):
 		spec = _ready_spec()
@@ -211,7 +215,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 		self._assert_row_matches_spec(so.items[0], spec)
 		so.delete()
 		spec.delete()
-		frappe.db.commit()
 
 	def test_add_generated_spec_to_existing_sales_order(self):
 		spec = _ready_spec()
@@ -227,7 +230,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 
 		so.delete()
 		spec.delete()
-		frappe.db.commit()
 
 	def test_spec_without_generated_items_cannot_be_added(self):
 		doc = _new_spec(**_full_spec_kwargs())
@@ -236,7 +238,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 			add_spec_to_transaction(doc.name, "Quotation")
 		self.assertIn("Generate items", str(ctx.exception))
 		doc.delete()
-		frappe.db.commit()
 
 	def test_regeneration_required_spec_cannot_be_added(self):
 		spec = _ready_spec()
@@ -246,7 +247,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 			add_spec_to_transaction(spec.name, "Quotation")
 		self.assertIn("regeneration", str(ctx.exception).lower())
 		spec.delete()
-		frappe.db.commit()
 
 	def test_zero_price_spec_cannot_be_added(self):
 		spec = _ready_spec()
@@ -261,7 +261,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 			add_spec_to_transaction(spec.name, "Quotation")
 		self.assertIn("Refresh pricing", str(ctx.exception))
 		spec.delete()
-		frappe.db.commit()
 
 	def test_duplicate_spec_fails_without_update_existing(self):
 		spec = _ready_spec()
@@ -272,7 +271,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 		self.assertIn("already exists", str(ctx.exception))
 		quotation.delete()
 		spec.delete()
-		frappe.db.commit()
 
 	def test_update_existing_preserves_manually_edited_rate(self):
 		spec = _ready_spec()
@@ -301,7 +299,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 
 		quotation.delete()
 		spec.delete()
-		frappe.db.commit()
 
 	def test_manual_rate_sets_override_flag_on_validate(self):
 		spec = _ready_spec()
@@ -317,7 +314,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 
 		quotation.delete()
 		spec.delete()
-		frappe.db.commit()
 
 	def test_glass_pieces_sync_preserves_spec_generated_rows(self):
 		spec = _ready_spec()
@@ -342,7 +338,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 
 		quotation.delete()
 		spec.delete()
-		frappe.db.commit()
 
 	def test_usd_spec_adds_usd_quotation_row(self):
 		price_list = _price_list_for_currency("USD")
@@ -362,7 +357,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 			exchange.exchange_rate = 2500
 			exchange.insert(ignore_permissions=True)
 			exchange_name = exchange.name
-			frappe.db.commit()
 
 		spec = _ready_spec(currency="USD", selling_rate_per_m2=25)
 		try:
@@ -375,7 +369,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 			spec.delete()
 			if exchange_name:
 				frappe.delete_doc("Currency Exchange", exchange_name, force=1)
-			frappe.db.commit()
 
 	def test_tzs_spec_adds_tzs_quotation_row(self):
 		price_list = _price_list_for_currency("TZS")
@@ -388,7 +381,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 		self._assert_row_matches_spec(quotation.items[0], spec)
 		quotation.delete()
 		spec.delete()
-		frappe.db.commit()
 
 	def test_map_spec_row_includes_design_attachment_summary(self):
 		spec = _ready_spec()
@@ -402,7 +394,6 @@ class TestGlassProductSpecificationTransactions(IntegrationTestCase):
 		self.assertIn("Primary: drawing-v1.pdf", row["gf_design_attachment_summary"])
 		self.assertIn("Other files: 1", row["gf_design_attachment_summary"])
 		spec.delete()
-		frappe.db.commit()
 
 	def test_existing_quotation_glass_tests_still_compatible(self):
 		from glass_factory.glass_factory.quotation_glass import build_quotation_items_from_glass

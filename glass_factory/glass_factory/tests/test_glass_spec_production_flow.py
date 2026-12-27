@@ -383,6 +383,15 @@ class TestSpecProductionIntegration(IntegrationTestCase):
 		if not frappe.db.exists("Item", RAW_SHEET_ITEM):
 			raise unittest.SkipTest("Sample raw sheet Item is not installed on this site.")
 
+	def setUp(self):
+		super().setUp()
+		self._sp = f"sp_pf_{self._testMethodName[:40]}"
+		frappe.db.savepoint(self._sp)
+
+	def tearDown(self):
+		frappe.db.rollback(save_point=self._sp)
+		super().tearDown()
+
 	def test_map_spec_to_transaction_row_includes_production_fields(self):
 		spec = _insert_full_spec()
 		spec.generate_items()
@@ -392,7 +401,6 @@ class TestSpecProductionIntegration(IntegrationTestCase):
 		self.assertEqual(flt(row["gf_length_mm"]), 1200)
 		self.assertTrue(row["gf_processing_flags"])
 		spec.delete()
-		frappe.db.commit()
 
 	def _create_priced_spec_and_sales_order(self):
 		from glass_factory.glass_factory.item_resolver import ensure_item_uom_conversion
@@ -511,7 +519,6 @@ class TestSpecProductionIntegration(IntegrationTestCase):
 		_cancel_and_delete("Cutting Job", job.name)
 		so.cancel()
 		spec.delete()
-		frappe.db.commit()
 
 	def test_cutting_job_pulls_spec_row_without_gf_is_glass_item(self):
 		spec, result = self._create_priced_spec_and_sales_order()
@@ -529,7 +536,6 @@ class TestSpecProductionIntegration(IntegrationTestCase):
 		_cancel_and_delete("Cutting Job", job.name)
 		so.cancel()
 		spec.delete()
-		frappe.db.commit()
 
 	def test_make_processing_job_from_spec_pieces(self):
 		spec, result = self._create_priced_spec_and_sales_order()
@@ -588,7 +594,6 @@ class TestSpecProductionIntegration(IntegrationTestCase):
 				frappe.delete_doc(dt, nm, force=True, ignore_permissions=True)
 		so.cancel()
 		spec.delete()
-		frappe.db.commit()
 
 	def test_old_glass_pieces_cutting_job_still_works(self):
 		customer = frappe.db.get_value("Customer", {}, "name")
@@ -642,4 +647,3 @@ class TestSpecProductionIntegration(IntegrationTestCase):
 		_cancel_and_delete("Cutting Job", job.name)
 		so.cancel()
 		_cancel_and_delete("Quotation", quotation.name)
-		frappe.db.commit()
