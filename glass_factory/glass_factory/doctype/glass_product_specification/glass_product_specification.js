@@ -144,7 +144,107 @@ function gf_is_blank_value(value) {
 	return value === undefined || value === null || (typeof value === "string" && value.trim() === "");
 }
 
-function gf_capture_spec_input_snapshot(doc) {
+const GF_SPEC_LIVE_INT_FIELDS = [
+	"hole_count",
+	"special_hole_count",
+	"slot_count",
+	"special_slot_count",
+];
+const GF_SPEC_LIVE_FLOAT_FIELDS = [
+	"length_mm",
+	"width_mm",
+	"qty",
+	"waste_percent",
+	"manual_selling_rate_per_m2",
+];
+const GF_SPEC_LIVE_NUMERIC_FIELDS = [...GF_SPEC_LIVE_INT_FIELDS, ...GF_SPEC_LIVE_FLOAT_FIELDS];
+
+function gf_get_control_input_el(field) {
+	if (!field) {
+		return null;
+	}
+	if (field.input) {
+		return field.input;
+	}
+	if (field.$input && field.$input[0]) {
+		return field.$input[0];
+	}
+	return null;
+}
+
+function gf_is_control_focused(field) {
+	if (typeof document === "undefined" || !document.activeElement || !field) {
+		return false;
+	}
+	const el = gf_get_control_input_el(field);
+	return Boolean(el && document.activeElement === el);
+}
+
+function gf_get_control_raw_input(field) {
+	if (!field || field.disp_status === "Read" || field.disp_status === "None") {
+		return null;
+	}
+	const el = gf_get_control_input_el(field);
+	if (!el || el.disabled || el.readOnly) {
+		return null;
+	}
+	if (typeof field.get_input_value === "function") {
+		const v = field.get_input_value();
+		return v === undefined ? null : v;
+	}
+	if (field.$input && typeof field.$input.val === "function") {
+		const v = field.$input.val();
+		return v === undefined ? null : v;
+	}
+	return el.value === undefined ? null : el.value;
+}
+
+function gf_strip_numeric_separators(raw) {
+	return String(raw).replace(/,/g, "");
+}
+
+function gf_parse_live_numeric_input(field, fieldname, raw, options = {}) {
+	const is_int = GF_SPEC_LIVE_INT_FIELDS.includes(fieldname);
+	const str = raw === undefined || raw === null ? "" : String(raw).trim();
+	if (str === "") {
+		if (options.for_save && field && typeof field.parse === "function") {
+			return { ok: true, value: field.parse(str), incomplete: false, blank: true };
+		}
+		return {
+			ok: true,
+			value: fieldname === "waste_percent" ? "" : 0,
+			incomplete: false,
+			blank: true,
+		};
+	}
+
+	const is_incomplete = str === "-" || str === "." || str === "-." || /[.,]$/.test(str);
+	if (is_incomplete && !options.for_save) {
+		return { ok: false, value: str, incomplete: true, blank: false };
+	}
+
+	let parsed;
+	if (field && typeof field.parse === "function") {
+		parsed = field.parse(str);
+	} else {
+		const cleaned = gf_strip_numeric_separators(str);
+		const num = parseFloat(cleaned);
+		parsed = Number.isNaN(num) ? null : is_int ? cint(cleaned, null) : flt(num);
+	}
+
+	if (parsed === null || parsed === undefined || (typeof parsed === "number" && Number.isNaN(parsed))) {
+		return { ok: false, value: str, incomplete: true, blank: false };
+	}
+
+	return {
+		ok: true,
+		value: is_int ? cint(parsed) : flt(parsed),
+		incomplete: false,
+		blank: false,
+	};
+}
+
+function gf_capture_spec_input_snapshot(doc, frm) {
 	const snapshot = {};
 	if (!doc) {
 		return snapshot;
@@ -159,6 +259,31 @@ function gf_capture_spec_input_snapshot(doc) {
 		snapshot[fieldname] = cint(doc[fieldname]);
 	});
 	snapshot.waste_percent = gf_is_blank_value(doc.waste_percent) ? "" : flt(doc.waste_percent);
+
+	const fields_dict = frm && frm.fields_dict;
+	if (fields_dict) {
+		GF_SPEC_LIVE_NUMERIC_FIELDS.forEach((fieldname) => {
+			const field = fields_dict[fieldname];
+			const raw = gf_get_control_raw_input(field);
+			if (raw === null) {
+				return;
+			}
+			const parsed = gf_parse_live_numeric_input(field, fieldname, raw);
+			if (parsed.incomplete) {
+				snapshot[fieldname] = { __incomplete: parsed.value };
+			} else if (parsed.blank) {
+				// Preserve explicit blank distinction for waste_percent; only override
+				// untouched non-waste fields if model value differs from blank.
+				if (fieldname === "waste_percent") {
+					snapshot[fieldname] = "";
+				} else if (gf_is_control_focused(field) || cint(doc[fieldname]) !== 0 || flt(doc[fieldname]) !== 0) {
+					snapshot[fieldname] = 0;
+				}
+			} else {
+				snapshot[fieldname] = parsed.value;
+			}
+		});
+	}
 
 	const rows = Array.isArray(doc.operation_pricing) ? doc.operation_pricing : [];
 	snapshot.operation_pricing = rows
@@ -175,6 +300,16 @@ function gf_capture_spec_input_snapshot(doc) {
 		.sort((a, b) => a.operation.localeCompare(b.operation));
 
 	return snapshot;
+}
+
+function gf_snapshot_has_incomplete_inputs(snapshot) {
+	if (!snapshot) {
+		return false;
+	}
+	return GF_SPEC_LIVE_NUMERIC_FIELDS.some((fieldname) => {
+		const val = snapshot[fieldname];
+		return Boolean(val && typeof val === "object" && Object.prototype.hasOwnProperty.call(val, "__incomplete"));
+	});
 }
 
 function gf_spec_snapshots_equal(a, b) {
@@ -194,6 +329,34 @@ function gf_is_active_spec_form(frm, expected_token) {
 	return true;
 }
 
+function gf_refresh_calculated_fields_only(frm, fieldnames) {
+	// NEVER call frm.refresh_fields() here: in Frappe v16 it ignores its arguments and runs
+	// layout.refresh(doc), wiping unfocused/uncommitted editable inputs and calling select().
+	if (!frm || !Array.isArray(fieldnames) || !fieldnames.length) {
+		return [];
+	}
+	const refreshed = [];
+	const fields_dict = frm.fields_dict || {};
+	fieldnames.forEach((fieldname) => {
+		const field = fields_dict[fieldname];
+		if (field) {
+			if (gf_is_control_focused(field)) {
+				return;
+			}
+			if (typeof field.refresh === "function") {
+				field.refresh();
+				refreshed.push(fieldname);
+			}
+			return;
+		}
+		if (typeof frm.refresh_field === "function") {
+			frm.refresh_field(fieldname);
+			refreshed.push(fieldname);
+		}
+	});
+	return refreshed;
+}
+
 function gf_apply_spec_preview_message(frm, message) {
 	const applied_fields = [];
 	GF_SPEC_CALCULATED_PREVIEW_FIELDS.forEach((fieldname) => {
@@ -207,9 +370,173 @@ function gf_apply_spec_preview_message(frm, message) {
 		applied_fields.push(fieldname);
 	});
 	if (applied_fields.length) {
-		frm.refresh_fields(applied_fields);
+		gf_refresh_calculated_fields_only(frm, applied_fields);
 	}
 	return applied_fields;
+}
+
+function gf_flush_active_editable_inputs(frm, options = {}) {
+	if (!frm || !frm.doc || gf_spec_is_locked(frm)) {
+		return false;
+	}
+	const for_save = options.for_save !== false;
+	let changed = false;
+	const fields_dict = frm.fields_dict || {};
+
+	GF_SPEC_LIVE_NUMERIC_FIELDS.forEach((fieldname) => {
+		const field = fields_dict[fieldname];
+		const raw = gf_get_control_raw_input(field);
+		if (raw === null) {
+			return;
+		}
+		const parsed = gf_parse_live_numeric_input(field, fieldname, raw, { for_save });
+		if (!parsed.ok) {
+			return;
+		}
+		const next_val = parsed.value;
+		const current_val = frm.doc[fieldname];
+		if (parsed.blank) {
+			const is_focused = gf_is_control_focused(field);
+			const model_is_zero_or_blank =
+				current_val === undefined || current_val === null || current_val === "" || current_val === 0;
+			if (!is_focused && model_is_zero_or_blank) {
+				return;
+			}
+			if (current_val === next_val) {
+				return;
+			}
+			frm.doc[fieldname] = next_val;
+			field.value = next_val;
+			field.last_value = next_val;
+			changed = true;
+			return;
+		}
+
+		if (current_val === next_val) {
+			return;
+		}
+		frm.doc[fieldname] = next_val;
+		field.value = next_val;
+		field.last_value = next_val;
+		changed = true;
+	});
+
+	// Also flush an actively focused child operation_pricing rate cell before blur/change runs.
+	if (typeof document !== "undefined" && document.activeElement) {
+		const active = document.activeElement;
+		const fname = active.getAttribute && active.getAttribute("data-fieldname");
+		if (fname === "rate" && !active.disabled && !active.readOnly) {
+			const row_el = active.closest ? active.closest("[data-name]") : null;
+			const cdn = row_el && row_el.getAttribute ? row_el.getAttribute("data-name") : null;
+			const grid = fields_dict.operation_pricing && fields_dict.operation_pricing.grid;
+			const rows = Array.isArray(frm.doc.operation_pricing) ? frm.doc.operation_pricing : [];
+			const row = cdn ? rows.find((r) => r && r.name === cdn) : null;
+			if (row && cint(row.is_overridden)) {
+				const cell_field =
+					grid &&
+					grid.grid_rows_by_docname &&
+					grid.grid_rows_by_docname[cdn] &&
+					grid.grid_rows_by_docname[cdn].columns &&
+					grid.grid_rows_by_docname[cdn].columns.rate &&
+					grid.grid_rows_by_docname[cdn].columns.rate.field;
+				const parsed_rate = gf_parse_live_numeric_input(cell_field, "rate", active.value, {
+					for_save,
+				});
+				if (parsed_rate.ok && flt(row.rate) !== flt(parsed_rate.value)) {
+					const next_rate = flt(parsed_rate.value);
+					row.rate = next_rate;
+					row.amount = flt(flt(row.quantity) * next_rate, 2);
+					row.source = next_rate !== flt(row.default_rate) ? "Manual" : "Settings";
+					if (cell_field) {
+						cell_field.value = next_rate;
+						cell_field.last_value = next_rate;
+					}
+					changed = true;
+				}
+			}
+		}
+	}
+
+	if (changed) {
+		// Deliberately set __unsaved directly instead of calling frm.dirty(), which triggers
+		// toolbar.set_primary_action(true) -> button.dress() -> $btn.html(...) and destroys
+		// the inner <span> receiving mousedown before mouseup can fire click.
+		frm.doc.__unsaved = 1;
+	}
+	return changed;
+}
+
+function gf_bind_spec_live_input_listeners(frm) {
+	if (!frm || !frm.fields_dict) {
+		return;
+	}
+	GF_SPEC_LIVE_NUMERIC_FIELDS.forEach((fieldname) => {
+		const field = frm.fields_dict[fieldname];
+		const el = gf_get_control_input_el(field);
+		if (!el) {
+			return;
+		}
+		if (el.__gf_live_preview_bound && el.__gf_live_preview_frm === frm) {
+			return;
+		}
+		const handler = () => {
+			if (gf_spec_is_locked(frm) || frm.is_saving) {
+				return;
+			}
+			gf_schedule_spec_preview(frm);
+		};
+		if (field.$input && typeof field.$input.off === "function" && typeof field.$input.on === "function") {
+			field.$input.off("input.gf_live_preview").on("input.gf_live_preview", handler);
+		} else if (typeof el.addEventListener === "function") {
+			if (el.__gf_live_preview_handler && typeof el.removeEventListener === "function") {
+				el.removeEventListener("input", el.__gf_live_preview_handler);
+			}
+			el.addEventListener("input", handler);
+			el.__gf_live_preview_handler = handler;
+		}
+		el.__gf_live_preview_bound = true;
+		el.__gf_live_preview_frm = frm;
+	});
+}
+
+function gf_bind_spec_save_flush(frm) {
+	if (!frm || !frm.page) {
+		return;
+	}
+	const on_primary_down = () => {
+		if (gf_spec_is_locked(frm) || frm.is_saving) {
+			return;
+		}
+		gf_invalidate_spec_preview(frm);
+		gf_flush_active_editable_inputs(frm, { for_save: true });
+	};
+
+	const page_wrapper = frm.page.wrapper;
+	if (page_wrapper && typeof page_wrapper.off === "function" && typeof page_wrapper.on === "function") {
+		page_wrapper
+			.off("mousedown.gf_save_flush touchstart.gf_save_flush")
+			.on("mousedown.gf_save_flush touchstart.gf_save_flush", ".primary-action", on_primary_down);
+		return;
+	}
+
+	const btn = frm.page.btn_primary;
+	if (btn && typeof btn.off === "function" && typeof btn.on === "function") {
+		btn
+			.off("mousedown.gf_save_flush touchstart.gf_save_flush")
+			.on("mousedown.gf_save_flush touchstart.gf_save_flush", on_primary_down);
+		return;
+	}
+
+	const raw_btn = btn && (btn[0] || btn);
+	if (raw_btn && typeof raw_btn.addEventListener === "function") {
+		if (raw_btn.__gf_save_flush_handler && typeof raw_btn.removeEventListener === "function") {
+			raw_btn.removeEventListener("mousedown", raw_btn.__gf_save_flush_handler);
+			raw_btn.removeEventListener("touchstart", raw_btn.__gf_save_flush_handler);
+		}
+		raw_btn.addEventListener("mousedown", on_primary_down);
+		raw_btn.addEventListener("touchstart", on_primary_down);
+		raw_btn.__gf_save_flush_handler = on_primary_down;
+	}
 }
 
 function gf_bind_spec_route_invalidation(frm) {
@@ -242,7 +569,10 @@ function gf_dispatch_spec_preview(frm, req_seq, req_token) {
 		return;
 	}
 
-	const sent_snapshot = gf_capture_spec_input_snapshot(frm.doc);
+	const sent_snapshot = gf_capture_spec_input_snapshot(frm.doc, frm);
+	if (gf_snapshot_has_incomplete_inputs(sent_snapshot)) {
+		return;
+	}
 	frappe.call({
 		method: GF_SPEC_PREVIEW_METHOD,
 		args: {
@@ -260,7 +590,7 @@ function gf_dispatch_spec_preview(frm, req_seq, req_token) {
 			if (!gf_is_active_spec_form(frm, req_token)) {
 				return;
 			}
-			const current_snapshot = gf_capture_spec_input_snapshot(frm.doc);
+			const current_snapshot = gf_capture_spec_input_snapshot(frm.doc, frm);
 			if (!gf_spec_snapshots_equal(current_snapshot, sent_snapshot)) {
 				return;
 			}
@@ -299,6 +629,7 @@ frappe.ui.form.on("Glass Product Specification", {
 	onload(frm) {
 		gf_invalidate_spec_preview(frm);
 		gf_bind_spec_route_invalidation(frm);
+		gf_bind_spec_save_flush(frm);
 		if (frm.is_new() && gf_is_blank_value(frm.doc.waste_percent)) {
 			const doc_token = gf_get_spec_doc_token(frm);
 			frappe.call({
@@ -324,6 +655,8 @@ frappe.ui.form.on("Glass Product Specification", {
 			gf_invalidate_spec_preview(frm);
 		}
 		gf_bind_spec_route_invalidation(frm);
+		gf_bind_spec_save_flush(frm);
+		gf_bind_spec_live_input_listeners(frm);
 		// Mandatory field filters MUST register before optional UI buttons so a missing
 		// shared bundle can never break raw_sheet_item or price_list restrictions.
 		gf_setup_spec_field_queries(frm);
@@ -333,10 +666,17 @@ frappe.ui.form.on("Glass Product Specification", {
 		gf_setup_spec_custom_buttons(frm);
 	},
 
+	validate(frm) {
+		// Synchronous flush for Ctrl+S and programmatic frm.save() before validate/before_save.
+		gf_invalidate_spec_preview(frm);
+		gf_flush_active_editable_inputs(frm, { for_save: true });
+	},
+
 	before_save(frm) {
 		// Cancel any pending preview timer and invalidate in-flight preview responses so
 		// Save always persists the exact latest user-entered values.
 		gf_invalidate_spec_preview(frm);
+		gf_flush_active_editable_inputs(frm, { for_save: true });
 	},
 
 	after_save(frm) {
@@ -745,7 +1085,7 @@ function gf_refresh_spec_pricing(frm, options = {}) {
 		gf_apply_spec_preview_message(frm, message);
 		if (Object.prototype.hasOwnProperty.call(message, "status") && message.status !== undefined) {
 			frm.doc.status = message.status;
-			frm.refresh_fields(["status"]);
+			gf_refresh_calculated_fields_only(frm, ["status"]);
 		}
 	});
 }

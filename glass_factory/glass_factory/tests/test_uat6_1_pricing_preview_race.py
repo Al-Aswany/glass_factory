@@ -22,6 +22,7 @@ from glass_factory.glass_factory.report.glass_costing_and_margin_report.glass_co
 COMPANY = "EAGLE MANUFACTURING LIMITED"
 RAW_SHEET_ITEM = "GLS-CLEAR-8MM-3201X2601"
 JS_TEST_PATH = Path(__file__).parent / "js" / "test_spec_pricing_preview_race.mjs"
+JS_DOM_TEST_PATH = Path(__file__).parent / "js" / "test_spec_input_dom_behavior.mjs"
 
 
 def _spec_payload(**overrides):
@@ -55,18 +56,19 @@ class TestUAT61PricingPreviewRace(IntegrationTestCase):
         node_bin = shutil.which("node")
         if not node_bin:
             self.skipTest("Node.js not available.")
-        self.assertTrue(JS_TEST_PATH.exists(), f"Missing JS test file: {JS_TEST_PATH}")
-        proc = subprocess.run(
-            [node_bin, "--test", str(JS_TEST_PATH)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        self.assertEqual(
-            proc.returncode,
-            0,
-            f"JS preview race tests failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
-        )
+        for js_path in (JS_TEST_PATH, JS_DOM_TEST_PATH):
+            self.assertTrue(js_path.exists(), f"Missing JS test file: {js_path}")
+            proc = subprocess.run(
+                [node_bin, "--test", str(js_path)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"JS test suite failed ({js_path.name}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
 
     def test_preview_endpoint_reference_values_and_stateless_contract(self):
         before_count = frappe.db.count("Glass Product Specification")
@@ -211,20 +213,33 @@ class TestUAT61PricingPreviewRace(IntegrationTestCase):
         finally:
             frappe.db.rollback(save_point=sp)
 
-    def test_retained_uat6_spec_00007_and_updated_report_totals(self):
-        self.assertTrue(frappe.db.exists("Glass Product Specification", "GF-SPEC-2026-00007"))
-        spec7 = frappe.db.get_value(
-            "Glass Product Specification",
-            "GF-SPEC-2026-00007",
-            ["docstatus", "hole_count", "slot_count", "waste_percent", "estimated_cost_per_piece", "amount"],
-            as_dict=True,
-        )
-        self.assertEqual(spec7.docstatus, 0)
-        self.assertEqual(spec7.hole_count, 3)
-        self.assertEqual(spec7.slot_count, 2)
-        self.assertAlmostEqual(flt(spec7.waste_percent), 4.94, places=2)
-        self.assertAlmostEqual(flt(spec7.estimated_cost_per_piece), 79518.03, places=2)
-        self.assertAlmostEqual(flt(spec7.amount), 136500.00, places=2)
+    def test_retained_uat_drafts_00007_00008_and_updated_report_totals(self):
+        for expected_name, expected_tag in (
+            ("GF-SPEC-2026-00007", "UAT6-Osama-Review"),
+            ("GF-SPEC-2026-00008", "UAT6-1-Pricing-Review"),
+        ):
+            self.assertTrue(frappe.db.exists("Glass Product Specification", expected_name))
+            spec = frappe.db.get_value(
+                "Glass Product Specification",
+                expected_name,
+                [
+                    "docstatus",
+                    "hole_count",
+                    "slot_count",
+                    "waste_percent",
+                    "estimated_cost_per_piece",
+                    "amount",
+                    "_user_tags",
+                ],
+                as_dict=True,
+            )
+            self.assertEqual(spec.docstatus, 0)
+            self.assertEqual(spec.hole_count, 3)
+            self.assertEqual(spec.slot_count, 2)
+            self.assertAlmostEqual(flt(spec.waste_percent), 4.94, places=2)
+            self.assertAlmostEqual(flt(spec.estimated_cost_per_piece), 79518.03, places=2)
+            self.assertAlmostEqual(flt(spec.amount), 136500.00, places=2)
+            self.assertIn(expected_tag, spec._user_tags or "")
 
         _c, sub_rows, *_ = run_costing_margin({"company": COMPANY, "document_status": "Submitted"})
         _c, draft_rows, *_ = run_costing_margin({"company": COMPANY, "document_status": "Draft"})
@@ -234,11 +249,14 @@ class TestUAT61PricingPreviewRace(IntegrationTestCase):
         self.assertAlmostEqual(sum(flt(r["selling_amount"]) for r in sub_rows), 254001.98, places=2)
         self.assertAlmostEqual(sum(flt(r["finished_cost"]) for r in sub_rows), 152551.00, places=2)
 
-        self.assertEqual(len(draft_rows), 2)
-        self.assertEqual({r["specification"] for r in draft_rows}, {"GF-SPEC-2026-00004", "GF-SPEC-2026-00007"})
-        self.assertAlmostEqual(sum(flt(r["selling_amount"]) for r in draft_rows), 181500.00, places=2)
-        self.assertAlmostEqual(sum(flt(r["finished_cost"]) for r in draft_rows), 109518.03, places=2)
+        self.assertEqual(len(draft_rows), 3)
+        self.assertEqual(
+            {r["specification"] for r in draft_rows},
+            {"GF-SPEC-2026-00004", "GF-SPEC-2026-00007", "GF-SPEC-2026-00008"},
+        )
+        self.assertAlmostEqual(sum(flt(r["selling_amount"]) for r in draft_rows), 318000.00, places=2)
+        self.assertAlmostEqual(sum(flt(r["finished_cost"]) for r in draft_rows), 189036.06, places=2)
 
-        self.assertEqual(len(all_rows), 5)
-        self.assertAlmostEqual(sum(flt(r["selling_amount"]) for r in all_rows), 435501.98, places=2)
-        self.assertAlmostEqual(sum(flt(r["finished_cost"]) for r in all_rows), 262069.03, places=2)
+        self.assertEqual(len(all_rows), 6)
+        self.assertAlmostEqual(sum(flt(r["selling_amount"]) for r in all_rows), 572001.98, places=2)
+        self.assertAlmostEqual(sum(flt(r["finished_cost"]) for r in all_rows), 341587.06, places=2)

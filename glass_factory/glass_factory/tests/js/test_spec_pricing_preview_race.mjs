@@ -171,6 +171,7 @@ function createHarness() {
 
 		const frmCalls = [];
 		const refreshedFields = [];
+		const refreshFieldsCalls = [];
 		const frm = {
 			doctype: doc.doctype,
 			doc,
@@ -181,8 +182,12 @@ function createHarness() {
 			add_custom_button() {},
 			page: { set_indicator() {} },
 			fields_dict: {},
+			refresh_field(field) {
+				refreshedFields.push([field]);
+			},
 			refresh_fields(fields) {
-				refreshedFields.push([...fields]);
+				refreshFieldsCalls.push(fields);
+				refreshedFields.push([...(fields || [])]);
 			},
 			reload_doc() {},
 			set_value(field, val) {
@@ -201,6 +206,7 @@ function createHarness() {
 			},
 			__frmCalls: frmCalls,
 			__refreshedFields: refreshedFields,
+			__refreshFieldsCalls: refreshFieldsCalls,
 		};
 		return frm;
 	}
@@ -289,6 +295,7 @@ test("rapid hole and slot edits (0/0 -> 3/0 -> 3/2) never revert slot_count or t
 	assert.equal(frm.doc.processing_cost_per_piece, 16400);
 	assert.equal(frm.doc.estimated_cost_per_piece, 79518.03);
 	assert.equal(frm.__frmCalls.length, 0, "Preview must never call frm.call/runserverobj");
+	assert.equal(frm.__refreshFieldsCalls.length, 0, "Preview must never call frm.refresh_fields()");
 });
 
 test("out-of-order overlapping responses (3/2 -> 4/2 -> 4/3) always keep latest input and totals", () => {
@@ -324,7 +331,11 @@ test("out-of-order overlapping responses (3/2 -> 4/2 -> 4/3) always keep latest 
 	assert.equal(frm.doc.slot_count, 3);
 	assert.equal(frm.doc.amount, 141499.98);
 	assert.equal(frm.doc.processing_cost_per_piece, 18100);
-	assert.equal(frm.__refreshedFields.length, 1);
+	assert.equal(frm.__refreshFieldsCalls.length, 0, "Preview must never call frm.refresh_fields()");
+	assert.deepEqual(
+		frm.__refreshedFields.map((f) => f[0]).sort(),
+		["amount", "estimated_cost_per_piece", "processing_cost_per_piece"]
+	);
 });
 
 test("saved draft edits use stateless preview only (no silent refresh_pricing auto-save)", () => {
