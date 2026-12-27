@@ -1,0 +1,17 @@
+---
+description: Permanent Eagle Glass pre-production workflow, branching, permissions, and safety rules
+alwaysApply: true
+---
+
+# EAGLE GLASS — Pre-Production Workflow Rules
+
+- Use the existing `/home/frappe/frappe-preprod-bench` bench.
+- Use the existing `preprod-eagel-glass.stratos-solutions.tech` site.
+- Work directly on the `preprod` branch.
+- Do **not** create isolated benches, additional test sites, cloned databases, or temporary Git worktrees without explicit user instructions.
+- Pre-production (`preprod-eagel-glass.stratos-solutions.tech`) is authorized for development, testing, debugging, migrations, and UAT.
+- Production (`/home/frappe/frappe-bench`, `eagel-glass.stratos-solutions.tech`, `main`) requires separate explicit authorization. Never touch production services, databases, or `main`.
+- Keep least-privilege permissions for nginx static assets: `701` on `apps/glass_factory` and `apps/glass_factory/glass_factory`, and `a+rX` on `glass_factory/public` only.
+- After JS changes, run `bench build --app glass_factory --force` (with `FRAPPE_DOCKER_BUILD=1` if non-TTY), verify `glass_factory.bundle.js` in `sites/assets/assets.json`, and verify the served HTTPS URL returns `HTTP 200 OK`.
+- Inspect tests for `frappe.db.commit()` or destructive resets before executing against pre-production; preserve historical UAT records (never submit `SAL-QTN-2026-00003`).
+- Never modify Frappe or ERPNext core.
