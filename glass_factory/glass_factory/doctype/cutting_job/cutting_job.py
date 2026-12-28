@@ -8,11 +8,18 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import cint, flt
 
+from glass_factory.glass_factory.authorization import (
+	require_doc_permission,
+	require_doctype_permission,
+	require_stock_movement_authority,
+)
 from glass_factory.glass_factory.cutting_area import (
 	AREA_BALANCE_TOLERANCE_M2,
 	compute_cutting_job_area_balance,
 )
 from glass_factory.glass_factory.item_resolver import get_item_glass_meta, item_role
+from glass_factory.glass_factory.selling_uom import row_pieces, sales_order_item_pieces
+from glass_factory.glass_factory.settings_validation import assert_operating_company, get_raw_warehouse
 from glass_factory.glass_factory.spec_production import (
 	build_cutting_piece_from_so_item,
 	build_processing_input_row,
@@ -23,13 +30,6 @@ from glass_factory.glass_factory.spec_production import (
 	resolve_processing_job_customer,
 	sales_order_has_glass_production_items,
 )
-from glass_factory.glass_factory.authorization import (
-	require_doc_permission,
-	require_doctype_permission,
-	require_stock_movement_authority,
-)
-from glass_factory.glass_factory.selling_uom import row_pieces, sales_order_item_pieces
-from glass_factory.glass_factory.settings_validation import assert_operating_company, get_raw_warehouse
 from glass_factory.glass_factory.stock_movements import (
 	CUTTING_FLOW,
 	assert_job_cancel_allowed,
@@ -50,6 +50,20 @@ class CuttingJob(Document):
 			self.linked_processing_job = None
 			self.posted_scrap_area_m2 = 0
 			self.area_reconciliation_diff_m2 = 0
+			# Clear transient OPT-2 references on amend so the new job starts clean.
+			for fieldname in (
+				"current_optimization_run",
+				"active_cutting_plan",
+				"applied_cutting_plan",
+				"applied_plan_revision",
+				"cutting_plan_status",
+				"cutting_plan_fingerprint",
+				"applied_rows_digest",
+				"cutting_plan_yield_pct",
+				"cutting_plan_utilization_pct",
+			):
+				if self.meta.has_field(fieldname):
+					self.set(fieldname, "None" if fieldname == "cutting_plan_status" else (0 if fieldname in ("applied_plan_revision", "cutting_plan_yield_pct", "cutting_plan_utilization_pct") else None))
 
 	def validate(self):
 		self._validate_sales_orders()
@@ -57,7 +71,18 @@ class CuttingJob(Document):
 		self._validate_pieces()
 		self._validate_assignment_limits()
 		self._validate_source_sheets()
+		self._validate_opt2_integrity()
 		self._sync_area_reconciliation()
+
+	def before_submit(self):
+		from glass_factory.glass_factory.optimization.lifecycle import assert_cutting_job_handoff_valid
+
+		assert_cutting_job_handoff_valid(self)
+
+	def _validate_opt2_integrity(self):
+		from glass_factory.glass_factory.optimization.lifecycle import validate_cutting_job_opt2_integrity
+
+		validate_cutting_job_opt2_integrity(self, for_handoff=False)
 
 	def before_cancel(self):
 		assert_job_cancel_allowed(self)
@@ -194,6 +219,9 @@ class CuttingJob(Document):
 	def create_repack_stock_entry(self):
 		if self.docstatus != 1:
 			frappe.throw("Submit the Cutting Job before creating a stock movement.")
+		from glass_factory.glass_factory.optimization.lifecycle import assert_cutting_job_handoff_valid
+
+		assert_cutting_job_handoff_valid(self)
 		self._validate_source_sheet_batches()
 		require_stock_movement_authority(self, CUTTING_FLOW)
 		locked = lock_job(self.doctype, self.name)
@@ -214,6 +242,9 @@ class CuttingJob(Document):
 	def submit_repack_stock_entry(self):
 		if self.docstatus != 1:
 			frappe.throw("Submit the Cutting Job before posting a stock movement.")
+		from glass_factory.glass_factory.optimization.lifecycle import assert_cutting_job_handoff_valid
+
+		assert_cutting_job_handoff_valid(self)
 		require_stock_movement_authority(self, CUTTING_FLOW)
 		locked = lock_job(self.doctype, self.name)
 		if not locked.linked_stock_entry:

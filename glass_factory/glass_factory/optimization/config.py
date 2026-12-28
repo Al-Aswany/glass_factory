@@ -130,6 +130,11 @@ class ServerOptimizationConfig:
 	max_time_limit_sec: float = 300.0
 	memory_limit_mb: int | None = None
 	allowed_cli_executable: str | None = None
+	max_concurrent_runs: int = 2
+	max_pieces_per_job: int = 1000
+	max_sheets_per_job: int = 200
+	worker_timeout_headroom_sec: float = 60.0
+	stale_run_timeout_sec: float = 600.0
 
 	@classmethod
 	def from_mapping(cls, data: Mapping[str, Any] | None) -> ServerOptimizationConfig:
@@ -157,10 +162,39 @@ class ServerOptimizationConfig:
 		raw_cli = data.get("optimization_allowed_cli_executable", data.get("allowed_cli_executable"))
 		cli_path = str(raw_cli).strip() if isinstance(raw_cli, str) and raw_cli.strip() else None
 
+		def _pos_int(key: str, default: int) -> int:
+			raw = data.get(key)
+			if _is_blank(raw):
+				return default
+			if isinstance(raw, bool):
+				raise OptimizationConfigurationError(f"{key} must be a positive integer.")
+			try:
+				val = int(raw)
+			except (TypeError, ValueError) as exc:
+				raise OptimizationConfigurationError(f"{key} ({raw!r}) must be a positive integer.") from exc
+			if val <= 0:
+				raise OptimizationConfigurationError(f"{key} must be > 0.")
+			return val
+
+		raw_headroom = data.get("optimization_worker_timeout_headroom_sec", 60.0)
+		headroom, h_err = _parse_non_negative_float(raw_headroom, "optimization_worker_timeout_headroom_sec", default=60.0)
+		if h_err or headroom is None or headroom < 10.0:
+			headroom = max(10.0, float(headroom or 60.0))
+
+		raw_stale = data.get("optimization_stale_run_timeout_sec", 600.0)
+		stale, s_err = _parse_non_negative_float(raw_stale, "optimization_stale_run_timeout_sec", default=600.0)
+		if s_err or stale is None or stale <= 0:
+			stale = 600.0
+
 		return cls(
 			max_time_limit_sec=min(float(max_time), MAX_ALLOWED_TIME_LIMIT_SEC),
 			memory_limit_mb=mem_limit,
 			allowed_cli_executable=cli_path,
+			max_concurrent_runs=_pos_int("optimization_max_concurrent_runs", 2),
+			max_pieces_per_job=_pos_int("optimization_max_pieces_per_job", 1000),
+			max_sheets_per_job=_pos_int("optimization_max_sheets_per_job", 200),
+			worker_timeout_headroom_sec=float(headroom),
+			stale_run_timeout_sec=float(stale),
 		)
 
 	@classmethod

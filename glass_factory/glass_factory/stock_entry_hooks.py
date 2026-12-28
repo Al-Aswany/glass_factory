@@ -10,7 +10,12 @@ from glass_factory.glass_factory.stock_movements import (
 	on_cancel_stock_entry,
 	sync_parent_job_on_stock_entry_submit,
 )
-from glass_factory.glass_factory.stock_valuation import existing_scrap_item, finished_rows, glass_flow, is_scrap_row
+from glass_factory.glass_factory.stock_valuation import (
+	existing_scrap_item,
+	finished_rows,
+	glass_flow,
+	is_scrap_row,
+)
 
 
 def prepare_glass_stock_entry(doc, method=None):
@@ -22,6 +27,9 @@ def prepare_glass_stock_entry(doc, method=None):
 	"""
 	if not glass_flow(doc):
 		return
+	from glass_factory.glass_factory.optimization.lifecycle import assert_stock_entry_opt2_handoff_valid
+
+	assert_stock_entry_opt2_handoff_valid(doc)
 	scrap_item = existing_scrap_item()
 	for row in finished_rows(doc):
 		row.set_basic_rate_manually = 1

@@ -27,6 +27,7 @@ PROCESSING_STOCK_ROLES = (
 
 
 COST_VIEW_ROLES = ("System Manager", "Glass Manager", "Glass Production Planner")
+OPTIMIZATION_PLANNER_ROLES = ("System Manager", "Glass Manager", "Glass Production Planner")
 
 
 def can_view_costs() -> bool:
@@ -34,6 +35,24 @@ def can_view_costs() -> bool:
 	if frappe.session.user == "Administrator":
 		return True
 	return bool(set(frappe.get_roles()).intersection(COST_VIEW_ROLES))
+
+
+def can_manage_optimization() -> bool:
+	"""Generating, approving, applying, and clearing cutting plans requires planner/manager role."""
+	if frappe.session.user == "Administrator":
+		return True
+	return bool(set(frappe.get_roles()).intersection(OPTIMIZATION_PLANNER_ROLES))
+
+
+def require_optimization_planner_access(doc=None, *, ptype: str = "write") -> None:
+	"""Require planner/manager role and optional document write permission."""
+	if not can_manage_optimization():
+		frappe.throw(
+			_("You do not have permission to manage cutting optimization plans."),
+			frappe.PermissionError,
+		)
+	if doc is not None:
+		require_doc_permission(doc, ptype)
 
 
 def require_cost_access() -> None:

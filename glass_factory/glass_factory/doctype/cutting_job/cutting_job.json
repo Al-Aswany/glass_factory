@@ -33,6 +33,18 @@
   "optimization_result_file",
   "optimization_exported_at",
   "optimization_imported_at",
+  "section_cutting_plan",
+  "optimization_provider",
+  "current_optimization_run",
+  "active_cutting_plan",
+  "applied_cutting_plan",
+  "applied_plan_revision",
+  "column_break_cutting_plan",
+  "cutting_plan_status",
+  "cutting_plan_yield_pct",
+  "cutting_plan_utilization_pct",
+  "cutting_plan_fingerprint",
+  "applied_rows_digest",
   "section_optimization_results",
   "optimization_used_sheets",
   "optimization_placed_pieces",
@@ -230,6 +242,112 @@
    "fieldname": "optimization_imported_at",
    "fieldtype": "Datetime",
    "label": "Optimization Imported At",
+   "read_only": 1
+  },
+  {
+   "collapsed": 1,
+   "collapsible": 1,
+   "fieldname": "section_cutting_plan",
+   "fieldtype": "Section Break",
+   "label": "Cutting Optimization Plan"
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "optimization_provider",
+   "fieldtype": "Select",
+   "label": "Optimization Provider",
+   "no_copy": 1,
+   "options": "\nManual\nPackingSolver\nCOP",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "current_optimization_run",
+   "fieldtype": "Link",
+   "label": "Current Optimization Run",
+   "no_copy": 1,
+   "options": "Glass Cutting Optimization Run",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "active_cutting_plan",
+   "fieldtype": "Link",
+   "label": "Active Cutting Plan",
+   "no_copy": 1,
+   "options": "Glass Cutting Plan",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "applied_cutting_plan",
+   "fieldtype": "Link",
+   "label": "Applied Cutting Plan",
+   "no_copy": 1,
+   "options": "Glass Cutting Plan",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "applied_plan_revision",
+   "fieldtype": "Int",
+   "label": "Applied Plan Revision",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_cutting_plan",
+   "fieldtype": "Column Break"
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "None",
+   "fieldname": "cutting_plan_status",
+   "fieldtype": "Select",
+   "label": "Cutting Plan Status",
+   "no_copy": 1,
+   "options": "None\nQueued\nRunning\nCandidate\nApproved\nApplied\nStale\nFailed\nInfeasible\nCancelled",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "cutting_plan_yield_pct",
+   "fieldtype": "Percent",
+   "label": "Plan Piece Yield (%)",
+   "no_copy": 1,
+   "precision": "2",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "cutting_plan_utilization_pct",
+   "fieldtype": "Percent",
+   "label": "Plan Utilization (%)",
+   "no_copy": 1,
+   "precision": "2",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "cutting_plan_fingerprint",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Cutting Plan Fingerprint",
+   "no_copy": 1,
+   "print_hide": 1,
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "applied_rows_digest",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Applied Rows Digest",
+   "no_copy": 1,
+   "print_hide": 1,
    "read_only": 1
   },
   {

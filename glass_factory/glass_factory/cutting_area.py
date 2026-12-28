@@ -6,7 +6,7 @@ exact 6-decimal glass area reconciliation on Cutting Job and the Yield & Waste R
 
 from __future__ import annotations
 
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 import frappe
@@ -95,6 +95,21 @@ def compute_cutting_job_area_balance(
 			produced_area += unit_p * p_qty
 		else:
 			produced_area += flt(p.get("total_area_m2"))
+
+	opt_active = (
+		cutting_job.get("optimization_status") == "Imported"
+		and bool(cutting_job.get("optimization_used_sheets"))
+	)
+	if opt_active:
+		# When an OPT-2 or optimizer plan is active, count reusable remnants from optimization_remnants
+		# and waste from optimization_waste_area_m2 without modifying protected stock_posting.py.
+		opt_rem_area = 0.0
+		for rem in cutting_job.get("optimization_remnants") or []:
+			r_qty = flt(rem.get("qty"))
+			if r_qty > 0:
+				opt_rem_area += calculate_sheet_area_m2(rem.get("length_mm"), rem.get("width_mm")) * r_qty
+		remnant_area = opt_rem_area
+		entered_scrap = flt(cutting_job.get("optimization_waste_area_m2"))
 
 	raw_area = flt(raw_area, 6)
 	produced_area = flt(produced_area, 6)
