@@ -30,6 +30,33 @@ class OptimizationStatus(StrEnum):
 	EXECUTION_ERROR = "execution_error"
 	AWAITING_EXTERNAL_RESULT = "awaiting_external_result"
 	MANUAL_REQUIRED = "manual_required"
+	CANCELLED = "cancelled"
+
+
+class RunStatus(StrEnum):
+	QUEUED = "Queued"
+	RUNNING = "Running"
+	COMPLETED = "Completed"
+	TIMEOUT_WITH_INCUMBENT = "Timeout With Incumbent"
+	TIMEOUT_NO_SOLUTION = "Timeout No Solution"
+	INFEASIBLE = "Infeasible"
+	PARTIAL = "Partial"
+	FAILED = "Failed"
+	CANCELLED = "Cancelled"
+	PROVIDER_UNAVAILABLE = "Provider Unavailable"
+	STALE = "Stale"
+
+
+class PlanStatus(StrEnum):
+	CANDIDATE = "Candidate"
+	APPROVED = "Approved"
+	APPLIED = "Applied"
+	SUPERSEDED = "Superseded"
+	STALE = "Stale"
+	REJECTED = "Rejected"
+	CLEARED = "Cleared"
+	INVALID = "Invalid"
+	INFEASIBLE = "Infeasible"
 
 
 class OptimalityStatus(StrEnum):
@@ -79,6 +106,8 @@ class MaterialSpec:
 	glass_type: str
 	thickness_mm: float
 	color_or_tint: str = ""
+	coating: str = ""
+	attributes: tuple[tuple[str, str], ...] = ()
 
 	@property
 	def normalized_glass_type(self) -> str:
@@ -89,19 +118,41 @@ class MaterialSpec:
 		return (self.color_or_tint or "").strip().upper()
 
 	@property
+	def normalized_coating(self) -> str:
+		return (self.coating or "").strip().upper()
+
+	@property
+	def normalized_attributes(self) -> tuple[tuple[str, str], ...]:
+		items = [
+			(str(k).strip().upper(), str(v).strip().upper())
+			for k, v in (self.attributes or ())
+			if str(k).strip() and str(v).strip()
+		]
+		return tuple(sorted(items))
+
+	@property
 	def material_key(self) -> str:
 		base = f"{self.normalized_glass_type}-{_fmt_thick(self.thickness_mm)}MM"
 		if self.normalized_color:
-			return f"{base}-{self.normalized_color}"
+			base = f"{base}-{self.normalized_color}"
+		if self.normalized_coating:
+			base = f"{base}-COAT_{self.normalized_coating}"
+		for k, v in self.normalized_attributes:
+			base = f"{base}-{k}_{v}"
 		return base
 
 	def to_dict(self) -> dict[str, Any]:
-		return {
+		data: dict[str, Any] = {
 			"glass_type": self.normalized_glass_type,
 			"thickness_mm": float(self.thickness_mm),
 			"color_or_tint": self.normalized_color,
 			"material_key": self.material_key,
 		}
+		if self.normalized_coating:
+			data["coating"] = self.normalized_coating
+		if self.normalized_attributes:
+			data["attributes"] = [list(pair) for pair in self.normalized_attributes]
+		return data
 
 
 @dataclass(frozen=True)
@@ -116,6 +167,8 @@ class CuttingConstraints:
 	time_limit_sec: float = 10.0
 	prefer_existing_remnants: bool = True
 	first_cut_orientation: str = "any"
+	cut_type: str = "Exact"
+	include_remnants: bool = True
 
 	def to_dict(self) -> dict[str, Any]:
 		return _serialize_value(asdict(self))
@@ -138,6 +191,17 @@ class SheetInput:
 	trim_right_mm: float | None = None
 	trim_bottom_mm: float | None = None
 	trim_top_mm: float | None = None
+	sheet_instance_uid: str = ""
+	expiry_date: str = ""
+	fifo_rank: int = 0
+	uom: str = "Nos"
+	stock_uom: str = "Nos"
+	conversion_factor: float = 1.0
+	valuation_rate: float | None = None
+	valuation_currency: str = ""
+	valuation_source: str = ""
+	valuation_is_estimate: bool = False
+	cost_basis: str = "area"
 
 	def effective_trims(self, default_edge_trim_mm: float) -> tuple[float, float, float, float]:
 		"""Return (left, right, bottom, top) trim in mm."""
@@ -151,8 +215,8 @@ class SheetInput:
 	def area_m2(self) -> float:
 		return round((float(self.width_mm) * float(self.height_mm)) / 1_000_000.0, 6)
 
-	def to_dict(self) -> dict[str, Any]:
-		return {
+	def to_dict(self, *, include_costs: bool = True) -> dict[str, Any]:
+		data: dict[str, Any] = {
 			"sheet_id": self.sheet_id,
 			"item_code": self.item_code,
 			"material": self.material.to_dict(),
@@ -163,12 +227,25 @@ class SheetInput:
 			"warehouse": self.warehouse,
 			"batch_no": self.batch_no,
 			"source_row_ref": self.source_row_ref,
-			"material_cost": self.material_cost,
 			"trim_left_mm": self.trim_left_mm,
 			"trim_right_mm": self.trim_right_mm,
 			"trim_bottom_mm": self.trim_bottom_mm,
 			"trim_top_mm": self.trim_top_mm,
+			"sheet_instance_uid": self.sheet_instance_uid,
+			"expiry_date": self.expiry_date,
+			"fifo_rank": int(self.fifo_rank),
+			"uom": self.uom,
+			"stock_uom": self.stock_uom,
+			"conversion_factor": float(self.conversion_factor),
+			"cost_basis": self.cost_basis,
 		}
+		if include_costs:
+			data["material_cost"] = self.material_cost
+			data["valuation_rate"] = self.valuation_rate
+			data["valuation_currency"] = self.valuation_currency
+			data["valuation_source"] = self.valuation_source
+			data["valuation_is_estimate"] = bool(self.valuation_is_estimate)
+		return data
 
 
 @dataclass(frozen=True)
@@ -187,6 +264,12 @@ class PieceInput:
 	cut_wip_item: str = ""
 	label: str = ""
 	processing_flags: str = ""
+	customer: str = ""
+	customer_name: str = ""
+	grain_or_coating_direction: str = ""
+	technical_summary: str = ""
+	operations_summary: str = ""
+	deterministic_unit_ids: tuple[str, ...] = ()
 
 	def effective_allow_rotation(self, global_allow_rotation: bool) -> bool:
 		if self.allow_rotation is None:
@@ -213,6 +296,12 @@ class PieceInput:
 			"cut_wip_item": self.cut_wip_item,
 			"label": self.label,
 			"processing_flags": self.processing_flags,
+			"customer": self.customer,
+			"customer_name": self.customer_name,
+			"grain_or_coating_direction": self.grain_or_coating_direction,
+			"technical_summary": self.technical_summary,
+			"operations_summary": self.operations_summary,
+			"deterministic_unit_ids": list(self.deterministic_unit_ids),
 		}
 
 
@@ -229,25 +318,34 @@ class OptimizationInput:
 	input_fingerprint: str
 	group_index: int = 0
 	metadata: dict[str, Any] = field(default_factory=dict)
+	cost_basis: str = "area"
+	cost_basis_notes: str = ""
+	remnant_preference_mode: str = "none"
+	remnant_preference_weight: float | None = None
 
 	@property
 	def total_required_pieces(self) -> int:
 		return sum(int(p.qty) for p in self.pieces)
 
-	def to_dict(self) -> dict[str, Any]:
-		return {
+	def to_dict(self, *, include_costs: bool = True) -> dict[str, Any]:
+		data: dict[str, Any] = {
 			"request_id": self.request_id,
 			"job_reference": self.job_reference,
 			"company": self.company,
 			"provider": self.provider,
 			"material": self.material.to_dict(),
-			"sheets": [s.to_dict() for s in self.sheets],
+			"sheets": [s.to_dict(include_costs=include_costs) for s in self.sheets],
 			"pieces": [p.to_dict() for p in self.pieces],
 			"constraints": self.constraints.to_dict(),
 			"input_fingerprint": self.input_fingerprint,
 			"group_index": self.group_index,
 			"metadata": _serialize_value(self.metadata),
+			"cost_basis": self.cost_basis,
+			"cost_basis_notes": self.cost_basis_notes,
+			"remnant_preference_mode": self.remnant_preference_mode,
+			"remnant_preference_weight": self.remnant_preference_weight if include_costs else None,
 		}
+		return data
 
 
 @dataclass(frozen=True)
@@ -331,9 +429,20 @@ class UsedSheet:
 	first_cut_orientation: str = ""
 	guillotine_stages_used: int = 0
 	material_cost: float | None = None
+	sheet_instance_uid: str = ""
+	valuation_source: str = ""
+	valuation_currency: str = ""
+	valuation_is_estimate: bool = False
+	cost_basis: str = "area"
 
-	def to_dict(self) -> dict[str, Any]:
-		return _serialize_value(asdict(self))
+	def to_dict(self, *, include_costs: bool = True) -> dict[str, Any]:
+		data = _serialize_value(asdict(self))
+		if not include_costs:
+			data.pop("material_cost", None)
+			data.pop("valuation_source", None)
+			data.pop("valuation_currency", None)
+			data.pop("valuation_is_estimate", None)
+		return data
 
 
 @dataclass
@@ -358,6 +467,10 @@ class PiecePlacement:
 	item_code: str = ""
 	cut_wip_item: str = ""
 	label: str = ""
+	customer: str = ""
+	customer_name: str = ""
+	operations_summary: str = ""
+	deterministic_piece_uid: str = ""
 
 	def to_dict(self) -> dict[str, Any]:
 		return _serialize_value(asdict(self))
@@ -392,6 +505,7 @@ class GuillotineCut:
 	parent_rect: Rect
 	child_rects: list[Rect] = field(default_factory=list)
 	child_node_ids: list[int] = field(default_factory=list)
+	is_trailing_trim: bool = False
 
 	def to_dict(self) -> dict[str, Any]:
 		return _serialize_value(asdict(self))
@@ -513,5 +627,258 @@ class OptimizationResult:
 	raw_solver_metadata: dict[str, Any] = field(default_factory=dict)
 	approved: bool = False
 
+	def to_dict(self, *, include_costs: bool = True) -> dict[str, Any]:
+		data = _serialize_value(asdict(self))
+		if not include_costs:
+			for sheet in data.get("used_sheets") or []:
+				for key in ("material_cost", "valuation_source", "valuation_currency", "valuation_is_estimate"):
+					sheet.pop(key, None)
+			meta = data.get("raw_solver_metadata")
+			if isinstance(meta, dict):
+				for key in ("cost_basis_details", "valuation_rates", "sheet_costs"):
+					meta.pop(key, None)
+		return data
+
+
+# ---------------------------------------------------------------------------
+# OPT-2 Typed Models: Stock Selection, Multi-Group Results, Lifecycle Previews
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ValuationEvidence:
+	rate_per_sheet: float | None
+	currency: str
+	source: str  # "batch_incoming_rate" | "warehouse_bin_estimate" | "missing"
+	uom: str
+	conversion_factor: float = 1.0
+	is_estimate: bool = False
+	notes: str = ""
+
+	def to_dict(self, *, include_costs: bool = True) -> dict[str, Any]:
+		if not include_costs:
+			return {"source": "redacted", "is_estimate": bool(self.is_estimate), "available": self.rate_per_sheet is not None}
+		return _serialize_value(asdict(self))
+
+
+@dataclass(frozen=True)
+class AllocationConflict:
+	item_code: str
+	warehouse: str
+	batch_no: str
+	conflict_level: str  # "firm" | "advisory"
+	conflict_source: str  # "approved_plan" | "applied_plan" | "submitted_cutting_job" | "draft_cutting_job"
+	qty_committed: float
+	reference_label: str  # Redacted ("Restricted job") when caller lacks read permission
+	is_restricted: bool = False
+
 	def to_dict(self) -> dict[str, Any]:
 		return _serialize_value(asdict(self))
+
+
+@dataclass
+class StockCandidate:
+	candidate_id: str
+	item_code: str
+	warehouse: str
+	batch_no: str
+	source_type: str  # "Raw Sheet" | "Remnant"
+	material: MaterialSpec
+	length_mm: float
+	width_mm: float
+	physical_qty: float
+	available_qty: float
+	committed_firm_qty: float = 0.0
+	committed_advisory_qty: float = 0.0
+	expiry_date: str = ""
+	fifo_rank: int = 0
+	uom: str = "Nos"
+	stock_uom: str = "Nos"
+	conversion_factor: float = 1.0
+	dimension_source: str = ""  # "batch" | "item" | "item_code"
+	conflicts: list[AllocationConflict] = field(default_factory=list)
+	valuation: ValuationEvidence | None = None
+	selected: bool = False
+	eligible: bool = True
+	ineligible_reason: str = ""
+	warnings: list[str] = field(default_factory=list)
+
+	def to_dict(self, *, include_costs: bool = False) -> dict[str, Any]:
+		return {
+			"candidate_id": self.candidate_id,
+			"item_code": self.item_code,
+			"warehouse": self.warehouse,
+			"batch_no": self.batch_no,
+			"source_type": self.source_type,
+			"material": self.material.to_dict(),
+			"length_mm": float(self.length_mm),
+			"width_mm": float(self.width_mm),
+			"physical_qty": float(self.physical_qty),
+			"available_qty": float(self.available_qty),
+			"committed_firm_qty": float(self.committed_firm_qty),
+			"committed_advisory_qty": float(self.committed_advisory_qty),
+			"expiry_date": self.expiry_date,
+			"fifo_rank": int(self.fifo_rank),
+			"uom": self.uom,
+			"stock_uom": self.stock_uom,
+			"conversion_factor": float(self.conversion_factor),
+			"dimension_source": self.dimension_source,
+			"conflicts": [c.to_dict() for c in self.conflicts],
+			"valuation": self.valuation.to_dict(include_costs=include_costs) if self.valuation else None,
+			"selected": bool(self.selected),
+			"eligible": bool(self.eligible),
+			"ineligible_reason": self.ineligible_reason,
+			"warnings": list(self.warnings),
+		}
+
+	def to_public_dict(self, *, include_costs: bool = False) -> dict[str, Any]:
+		return self.to_dict(include_costs=include_costs)
+
+
+@dataclass
+class StockSelectionResult:
+	cutting_job: str
+	company: str
+	candidates: list[StockCandidate] = field(default_factory=list)
+	warnings: list[str] = field(default_factory=list)
+	errors: list[str] = field(default_factory=list)
+	cost_basis_by_material: dict[str, str] = field(default_factory=dict)
+	include_remnants: bool = True
+
+	def to_dict(self, *, include_costs: bool = False) -> dict[str, Any]:
+		return {
+			"cutting_job": self.cutting_job,
+			"company": self.company,
+			"candidates": [c.to_dict(include_costs=include_costs) for c in self.candidates],
+			"warnings": list(self.warnings),
+			"errors": list(self.errors),
+			"cost_basis_by_material": dict(self.cost_basis_by_material),
+			"include_remnants": bool(self.include_remnants),
+		}
+
+	def to_public_dict(self, *, include_costs: bool = False) -> dict[str, Any]:
+		return self.to_dict(include_costs=include_costs)
+
+
+@dataclass
+class GroupExecutionResult:
+	group_index: int
+	material_key: str
+	opt_input: OptimizationInput
+	result: OptimizationResult
+
+	def to_dict(self, *, include_costs: bool = True) -> dict[str, Any]:
+		return {
+			"group_index": self.group_index,
+			"material_key": self.material_key,
+			"input": self.opt_input.to_dict(include_costs=include_costs),
+			"result": self.result.to_dict(include_costs=include_costs),
+		}
+
+
+@dataclass
+class MultiGroupOptimizationResult:
+	request_id: str
+	cutting_job: str
+	company: str
+	provider: str
+	provider_version: str
+	cut_type: str
+	input_fingerprint: str
+	groups: list[GroupExecutionResult] = field(default_factory=list)
+	summary: OptimizationSummary = field(default_factory=OptimizationSummary)
+	status: OptimizationStatus = OptimizationStatus.MANUAL_REQUIRED
+	optimality_status: OptimalityStatus = OptimalityStatus.NOT_APPLICABLE
+	is_valid: bool = False
+	is_complete: bool = False
+	shop_floor_ready: bool = False
+	duration_sec: float = 0.0
+	warnings: list[str] = field(default_factory=list)
+	errors: list[str] = field(default_factory=list)
+
+	def to_dict(self, *, include_costs: bool = True) -> dict[str, Any]:
+		return {
+			"request_id": self.request_id,
+			"cutting_job": self.cutting_job,
+			"company": self.company,
+			"provider": self.provider,
+			"provider_version": self.provider_version,
+			"cut_type": self.cut_type,
+			"input_fingerprint": self.input_fingerprint,
+			"groups": [g.to_dict(include_costs=include_costs) for g in self.groups],
+			"summary": self.summary.to_dict(),
+			"status": self.status.value,
+			"optimality_status": self.optimality_status.value,
+			"is_valid": bool(self.is_valid),
+			"is_complete": bool(self.is_complete),
+			"shop_floor_ready": bool(self.shop_floor_ready),
+			"duration_sec": float(self.duration_sec),
+			"warnings": list(self.warnings),
+			"errors": list(self.errors),
+		}
+
+	def to_public_dict(self, *, include_costs: bool = False) -> dict[str, Any]:
+		return self.to_dict(include_costs=include_costs)
+
+
+@dataclass
+class PlanComparison:
+	plan_a: dict[str, Any]
+	plan_b: dict[str, Any]
+	demand_changed: bool
+	cost_basis_changed: bool
+	deltas: dict[str, float | int] = field(default_factory=dict)
+	warnings: list[str] = field(default_factory=list)
+
+	def to_dict(self) -> dict[str, Any]:
+		return _serialize_value(asdict(self))
+
+
+@dataclass
+class ApplyRowChange:
+	action: str  # "add" | "replace" | "remove" | "keep" | "conflict"
+	table_name: str
+	row_key: str
+	before: dict[str, Any] | None = None
+	after: dict[str, Any] | None = None
+	reason: str = ""
+
+	def to_dict(self) -> dict[str, Any]:
+		return _serialize_value(asdict(self))
+
+
+@dataclass
+class ApplyPreview:
+	cutting_job: str
+	plan_name: str
+	revision_number: int
+	can_apply: bool
+	changes: list[ApplyRowChange] = field(default_factory=list)
+	blockers: list[str] = field(default_factory=list)
+	warnings: list[str] = field(default_factory=list)
+	repack_compatible: bool = False
+	repack_gaps: list[str] = field(default_factory=list)
+
+	def to_dict(self) -> dict[str, Any]:
+		return _serialize_value(asdict(self))
+
+	def to_public_dict(self, *, include_costs: bool = False) -> dict[str, Any]:
+		return self.to_dict()
+
+
+@dataclass
+class ClearPreview:
+	cutting_job: str
+	plan_name: str | None
+	can_clear: bool
+	pending_runs_to_cancel: list[str] = field(default_factory=list)
+	allocations_to_release: int = 0
+	rows_to_remove: list[ApplyRowChange] = field(default_factory=list)
+	rows_preserved: list[ApplyRowChange] = field(default_factory=list)
+	conflicts: list[str] = field(default_factory=list)
+
+	def to_dict(self) -> dict[str, Any]:
+		return _serialize_value(asdict(self))
+
+	def to_public_dict(self, *, include_costs: bool = False) -> dict[str, Any]:
+		return self.to_dict()

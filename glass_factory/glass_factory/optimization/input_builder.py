@@ -21,6 +21,8 @@ from glass_factory.glass_factory.optimization.models import (
 	CuttingConstraints,
 	MaterialSpec,
 	OptimizationInput,
+	OptimizationResult,
+	OptimizationSummary,
 	PieceInput,
 	SheetInput,
 )
@@ -168,7 +170,102 @@ def validate_constraints(constraints: CuttingConstraints) -> None:
 		raise OptimizationInputError(
 			"first_cut_orientation must be 'any', 'vertical', or 'horizontal'."
 		)
+	if constraints.cut_type not in ("Exact", "NonExact", "Homogenous", "Roadef2018"):
+		raise OptimizationInputError(
+			f"Unsupported cut_type {constraints.cut_type!r}. Expected Exact, NonExact, Homogenous, or Roadef2018."
+		)
 	determine_geometry_scale([constraints.kerf_mm, constraints.edge_trim_mm])
+
+
+def expand_piece_unit_ids(
+	*,
+	piece_id: str,
+	piece_row_ref: str = "",
+	sales_order: str = "",
+	sales_order_item: str = "",
+	glass_specification: str = "",
+	qty: int,
+) -> tuple[str, ...]:
+	"""Generate deterministic unique per-unit IDs tied to the job row, order line, and spec."""
+	count = _validate_positive_int_qty(qty, f"Piece {piece_id} qty")
+	parts = [
+		re.sub(r"[^A-Za-z0-9_.-]+", "-", str(tok).strip()).strip("-")
+		for tok in (sales_order, sales_order_item, piece_row_ref or piece_id, glass_specification)
+		if str(tok or "").strip()
+	]
+	base = ":".join(parts[:3]) if parts else re.sub(r"[^A-Za-z0-9_.-]+", "-", str(piece_id).strip())
+	digest = hashlib.sha256("|".join(parts or [piece_id]).encode("utf-8")).hexdigest()[:6].upper()
+	return tuple(f"{base}-{digest}-U{idx:03d}" for idx in range(1, count + 1))
+
+
+def allocate_group_time_budgets(
+	groups: list[OptimizationInput],
+	total_time_budget_sec: float,
+	*,
+	min_per_group_sec: float = 0.5,
+) -> list[float]:
+	"""Split one total request time budget across material groups proportionally to piece count."""
+	total = _validate_positive_dim(total_time_budget_sec, "total_time_budget_sec")
+	if not groups:
+		return []
+	if len(groups) == 1:
+		return [round(total, 3)]
+	weights = [max(1, g.total_required_pieces) for g in groups]
+	total_weight = sum(weights)
+	raw_budgets = [total * (w / total_weight) for w in weights]
+	floor = min(min_per_group_sec, total / len(groups))
+	budgets = [max(floor, b) for b in raw_budgets]
+	# Rescale so total sum never exceeds total_time_budget_sec
+	s = sum(budgets)
+	if s > total:
+		factor = total / s
+		budgets = [round(b * factor, 3) for b in budgets]
+	else:
+		budgets = [round(b, 3) for b in budgets]
+	return budgets
+
+
+def aggregate_group_summaries(results: list[OptimizationResult]) -> OptimizationSummary:
+	"""Aggregate area totals across material groups BEFORE computing percentages."""
+	total_req = sum(r.summary.total_required_pieces for r in results)
+	total_placed = sum(r.summary.total_placed_pieces for r in results)
+	total_unplaced = sum(r.summary.total_unplaced_pieces for r in results)
+	sheets = sum(r.summary.sheets_consumed for r in results)
+	src_area = round(sum(r.summary.total_source_area_m2 for r in results), 6)
+	usable_area = round(sum(r.summary.total_usable_area_m2 for r in results), 6)
+	piece_area = round(sum(r.summary.total_useful_piece_area_m2 for r in results), 6)
+	rem_area = round(sum(r.summary.total_reusable_remnant_area_m2 for r in results), 6)
+	scrap_area = round(sum(r.summary.total_scrap_area_m2 for r in results), 6)
+	kerf_area = round(sum(r.summary.total_kerf_loss_area_m2 for r in results), 6)
+	trim_area = round(sum(r.summary.total_trim_loss_area_m2 for r in results), 6)
+	other_area = round(sum(r.summary.total_other_unusable_area_m2 for r in results), 6)
+	cut_losses = round(kerf_area + trim_area + other_area, 6)
+	waste_area = round(scrap_area + cut_losses, 6)
+	if src_area > 0:
+		yield_pct = round((piece_area / src_area) * 100.0, 4)
+		util_pct = round(((piece_area + rem_area) / src_area) * 100.0, 4)
+		waste_pct = round((waste_area / src_area) * 100.0, 4)
+	else:
+		yield_pct = util_pct = waste_pct = 0.0
+	return OptimizationSummary(
+		total_required_pieces=total_req,
+		total_placed_pieces=total_placed,
+		total_unplaced_pieces=total_unplaced,
+		sheets_consumed=sheets,
+		total_source_area_m2=src_area,
+		total_usable_area_m2=usable_area,
+		total_useful_piece_area_m2=piece_area,
+		total_reusable_remnant_area_m2=rem_area,
+		total_scrap_area_m2=scrap_area,
+		total_kerf_loss_area_m2=kerf_area,
+		total_trim_loss_area_m2=trim_area,
+		total_other_unusable_area_m2=other_area,
+		total_cutting_losses_area_m2=cut_losses,
+		total_waste_area_m2=waste_area,
+		production_yield_percent=yield_pct,
+		material_utilization_percent=util_pct,
+		waste_percent=waste_pct,
+	)
 
 
 def compute_input_fingerprint(
@@ -313,6 +410,17 @@ def _material_from_row(row: Any, *, fallback_item_code: str = "") -> MaterialSpe
 	if thickness in (None, "", 0, 0.0):
 		thickness = _get(row, "gf_thickness_mm")
 	color = (_get(row, "color_or_tint") or _get(row, "color") or _get(row, "tint") or "").strip().upper()
+	coating = (_get(row, "coating") or _get(row, "gf_coating") or "").strip().upper()
+	raw_attrs = _get(row, "material_attributes") or _get(row, "attributes") or ()
+	attrs: tuple[tuple[str, str], ...] = ()
+	if isinstance(raw_attrs, Mapping):
+		attrs = tuple((str(k), str(v)) for k, v in raw_attrs.items())
+	elif isinstance(raw_attrs, (list, tuple)):
+		pairs: list[tuple[str, str]] = []
+		for item in raw_attrs:
+			if isinstance(item, (list, tuple)) and len(item) == 2:
+				pairs.append((str(item[0]), str(item[1])))
+		attrs = tuple(pairs)
 
 	parsed = parse_glass_item_code(fallback_item_code or _get(row, "item_code") or _get(row, "raw_sheet_item"))
 	if not glass_type and parsed:
@@ -326,7 +434,13 @@ def _material_from_row(row: Any, *, fallback_item_code: str = "") -> MaterialSpe
 			"Provide explicit glass_type or a standard GLS-{TYPE}-{THICKNESS}MM-... item code."
 		)
 	thickness_val = _validate_positive_dim(thickness, f"thickness_mm for {fallback_item_code or glass_type}")
-	return MaterialSpec(glass_type=glass_type, thickness_mm=thickness_val, color_or_tint=color)
+	return MaterialSpec(
+		glass_type=glass_type,
+		thickness_mm=thickness_val,
+		color_or_tint=color,
+		coating=coating,
+		attributes=attrs,
+	)
 
 
 def build_inputs_from_cutting_job(
@@ -406,22 +520,45 @@ def build_inputs_from_cutting_job(
 		else:
 			piece_rot = bool(allow_rot) if not isinstance(allow_rot, str) else allow_rot.lower() in ("1", "true", "yes")
 		material = _material_from_row(row, fallback_item_code=raw_item or final_item)
+		piece_id = str(_get(row, "piece_id") or f"P{idx}")
+		piece_row_ref = str(_get(row, "name") or f"PIECE-ROW-{idx:03d}")
+		sales_order = str(_get(row, "sales_order") or "")
+		sales_order_item = str(_get(row, "sales_order_item") or "")
+		glass_spec = str(_get(row, "glass_specification") or "")
+		qty_int = _validate_positive_int_qty(qty, f"Piece row {idx} qty")
+		unit_ids = expand_piece_unit_ids(
+			piece_id=piece_id,
+			piece_row_ref=piece_row_ref,
+			sales_order=sales_order,
+			sales_order_item=sales_order_item,
+			glass_specification=glass_spec,
+			qty=qty_int,
+		)
+		grain = str(_get(row, "grain_or_coating_direction") or "").strip()
+		if grain and piece_rot is None:
+			piece_rot = False
 		pieces.append(
 			PieceInput(
-				piece_id=str(_get(row, "piece_id") or f"P{idx}"),
+				piece_id=piece_id,
 				width_mm=_validate_positive_dim(length_mm, f"Piece row {idx} length_mm"),
 				height_mm=_validate_positive_dim(width_mm, f"Piece row {idx} width_mm"),
-				qty=_validate_positive_int_qty(qty, f"Piece row {idx} qty"),
+				qty=qty_int,
 				material=material,
 				allow_rotation=piece_rot,
-				cutting_job_row_ref=str(_get(row, "name") or f"PIECE-ROW-{idx:03d}"),
-				sales_order=str(_get(row, "sales_order") or ""),
-				sales_order_item=str(_get(row, "sales_order_item") or ""),
-				glass_specification=str(_get(row, "glass_specification") or ""),
+				cutting_job_row_ref=piece_row_ref,
+				sales_order=sales_order,
+				sales_order_item=sales_order_item,
+				glass_specification=glass_spec,
 				item_code=final_item or cut_wip_item,
 				cut_wip_item=cut_wip_item,
-				label=str(_get(row, "label") or final_item or f"P{idx}"),
+				label=str(_get(row, "label") or final_item or piece_id),
 				processing_flags=str(_get(row, "processing_flags") or ""),
+				customer=str(_get(row, "customer") or ""),
+				customer_name=str(_get(row, "customer_name") or ""),
+				grain_or_coating_direction=grain,
+				technical_summary=str(_get(row, "technical_summary") or ""),
+				operations_summary=str(_get(row, "operations_summary") or _get(row, "processing_flags") or ""),
+				deterministic_unit_ids=unit_ids,
 			)
 		)
 

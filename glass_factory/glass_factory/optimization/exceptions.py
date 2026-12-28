@@ -29,3 +29,15 @@ class ProviderExecutionError(OptimizationError):
 
 class OptimizationValidationError(OptimizationError):
 	"""Raised when an optimization result violates geometric or business invariants."""
+
+
+class OptimizationConflictError(OptimizationError):
+	"""Raised when competing allocations or concurrent edits conflict."""
+
+
+class OptimizationStaleError(OptimizationError):
+	"""Raised when a plan, fingerprint, or browser request is stale."""
+
+
+class OptimizationPermissionError(OptimizationError):
+	"""Raised when the current user lacks permission for an optimization action."""
