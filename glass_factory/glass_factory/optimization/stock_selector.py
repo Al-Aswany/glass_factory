@@ -680,10 +680,10 @@ def _sort_candidates_fifo_expiry(candidates: list[StockCandidate]) -> list[Stock
 			c.warehouse,
 		)
 
-	ordered = sorted(candidates, key=_key)
-	for rank, cand in enumerate(ordered, start=1):
+	candidates.sort(key=_key)
+	for rank, cand in enumerate(candidates, start=1):
 		cand.fifo_rank = rank
-	return ordered
+	return candidates
 
 
 def require_saved_draft_job(cutting_job: Any) -> tuple[str, str]:
