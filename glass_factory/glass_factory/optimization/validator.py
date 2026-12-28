@@ -188,6 +188,37 @@ def validate_optimization_result(
 			)
 
 		sheet_usage_counts[us.source_sheet_id] += 1
+		# Verify exact physical identity preservation (no post-solve substitution).
+		if src.item_code and us.item_code and us.item_code != src.item_code:
+			err(
+				"SHEET_ITEM_SUBSTITUTION",
+				f"Used sheet {us.sheet_instance_id!r} item_code {us.item_code!r} "
+				f"does not match source {src.item_code!r}.",
+			)
+		if src.batch_no and us.batch_no != src.batch_no:
+			err(
+				"SHEET_BATCH_SUBSTITUTION",
+				f"Used sheet {us.sheet_instance_id!r} batch_no {us.batch_no!r} "
+				f"does not match source {src.batch_no!r}.",
+			)
+		if src.warehouse and us.warehouse != src.warehouse:
+			err(
+				"SHEET_WAREHOUSE_SUBSTITUTION",
+				f"Used sheet {us.sheet_instance_id!r} warehouse {us.warehouse!r} "
+				f"does not match source {src.warehouse!r}.",
+			)
+		if src.source_type and us.source_type and us.source_type != src.source_type:
+			err(
+				"SHEET_ROLE_SUBSTITUTION",
+				f"Used sheet {us.sheet_instance_id!r} source_type {us.source_type!r} "
+				f"does not match source {src.source_type!r}.",
+			)
+		if src.sheet_instance_uid and us.sheet_instance_uid and us.sheet_instance_uid != src.sheet_instance_uid:
+			err(
+				"SHEET_UID_MISMATCH",
+				f"Used sheet {us.sheet_instance_id!r} UID {us.sheet_instance_uid!r} "
+				f"does not match source UID {src.sheet_instance_uid!r}.",
+			)
 		if not _approx_eq(us.original_width_mm, src.width_mm) or not _approx_eq(us.original_height_mm, src.height_mm):
 			err(
 				"SHEET_DIMENSION_MISMATCH",
@@ -507,6 +538,7 @@ def validate_optimization_result(
 				cuts=cuts_by_sheet.get(sid, []),
 				kerf_mm=constraints.kerf_mm,
 				max_stages=constraints.guillotine_stages,
+				cut_type=constraints.cut_type,
 			)
 			if tree_errors:
 				all_trees_valid = False
@@ -670,6 +702,7 @@ def _validate_sheet_cut_tree(
 	cuts: list[GuillotineCut],
 	kerf_mm: float,
 	max_stages: int | None,
+	cut_type: str = "Exact",
 ) -> list[tuple[str, str]]:
 	"""Independently verify guillotine cut tree geometry, kerf gaps, stages, and piece linkage."""
 	issues: list[tuple[str, str]] = []
@@ -831,12 +864,21 @@ def _validate_sheet_cut_tree(
 							f"Gap ({gap:.3f} mm) between siblings {prev.node_id} and {ch.node_id} < kerf {kerf_mm} mm.",
 						))
 
-	# Check stage depth limit (note: PackingSolver NonExact may report depth = stages+1 for a trailing trim)
-	if max_stages is not None and sheet.guillotine_stages_used > max_stages + 1:
-		issues.append((
-			"GUILLOTINE_STAGE_EXCEEDED",
-			f"Sheet {sheet.sheet_instance_id} used {sheet.guillotine_stages_used} stages > allowed {max_stages}.",
-		))
+	# Check stage depth limit strictly under CutType.Exact; allow +1 trailing trim only under NonExact.
+	if max_stages is not None:
+		allowed_depth = max_stages if cut_type == "Exact" else max_stages + 1
+		if sheet.guillotine_stages_used > allowed_depth:
+			issues.append((
+				"GUILLOTINE_STAGE_EXCEEDED",
+				f"Sheet {sheet.sheet_instance_id} used {sheet.guillotine_stages_used} stages > "
+				f"allowed {max_stages} (cut_type={cut_type}).",
+			))
+		if max_cut_stage > allowed_depth:
+			issues.append((
+				"GUILLOTINE_TREE_DEPTH_EXCEEDED",
+				f"Sheet {sheet.sheet_instance_id} cut tree depth {max_cut_stage} > "
+				f"allowed {max_stages} (cut_type={cut_type}).",
+			))
 
 	# Verify every placement corresponds to exactly one piece leaf node in the tree
 	if len(piece_nodes) != len(placements):
@@ -870,17 +912,107 @@ def _validate_sheet_cut_tree(
 			else:
 				matched_nodes.add(found.node_id)
 
-	# Verify cutting instructions reference valid parent nodes
+	# Verify cutting instructions reference valid parent nodes and match geometry
 	for cut in cuts:
 		if cut.parent_node_id not in node_by_id:
 			issues.append((
 				"CUT_INSTRUCTION_INVALID_PARENT",
 				f"Cut seq {cut.sequence} references missing parent node {cut.parent_node_id}.",
 			))
-		elif cut.parent_node_id not in cut_nodes_with_children:
+			continue
+		if cut.parent_node_id not in cut_nodes_with_children:
 			issues.append((
 				"CUT_INSTRUCTION_LEAF_PARENT",
 				f"Cut seq {cut.sequence} references leaf node {cut.parent_node_id} with no children.",
 			))
+			continue
+		pnode = node_by_id[cut.parent_node_id]
+		if (
+			not _approx_eq(cut.parent_rect.x_mm, pnode.x_mm)
+			or not _approx_eq(cut.parent_rect.y_mm, pnode.y_mm)
+			or not _approx_eq(cut.parent_rect.width_mm, pnode.width_mm)
+			or not _approx_eq(cut.parent_rect.height_mm, pnode.height_mm)
+		):
+			issues.append((
+				"CUT_INSTRUCTION_PARENT_RECT_MISMATCH",
+				f"Cut seq {cut.sequence} parent_rect does not match tree node {cut.parent_node_id}.",
+			))
+		if cut.orientation == "vertical":
+			if cut.position_mm < pnode.x_mm - GEOM_TOL_MM or cut.position_mm > pnode.x_mm + pnode.width_mm + GEOM_TOL_MM:
+				issues.append((
+					"CUT_INSTRUCTION_OUT_OF_PARENT",
+					f"Vertical cut seq {cut.sequence} at {cut.position_mm} mm lies outside parent node {pnode.node_id}.",
+				))
+		elif cut.orientation == "horizontal":
+			if cut.position_mm < pnode.y_mm - GEOM_TOL_MM or cut.position_mm > pnode.y_mm + pnode.height_mm + GEOM_TOL_MM:
+				issues.append((
+					"CUT_INSTRUCTION_OUT_OF_PARENT",
+					f"Horizontal cut seq {cut.sequence} at {cut.position_mm} mm lies outside parent node {pnode.node_id}.",
+				))
+		else:
+			issues.append((
+				"CUT_INSTRUCTION_INVALID_ORIENTATION",
+				f"Cut seq {cut.sequence} has invalid orientation {cut.orientation!r}.",
+			))
 
 	return issues
+
+
+def validate_multi_group_results(
+	opt_inputs: list[OptimizationInput],
+	results: list[OptimizationResult],
+) -> dict[str, object]:
+	"""Validate all material groups together; any failed/incomplete group blocks the whole plan."""
+	if len(opt_inputs) != len(results):
+		return {
+			"is_valid": False,
+			"is_complete": False,
+			"shop_floor_ready": False,
+			"status": OptimizationStatus.INVALID_OUTPUT.value,
+			"reports": [],
+			"blocking_groups": ["Group count mismatch between inputs and results."],
+		}
+	reports: list[ValidationReport] = []
+	blocking: list[str] = []
+	all_valid = True
+	all_complete = True
+	all_sf_ready = True
+	for inp, res in zip(opt_inputs, results, strict=True):
+		rep = validate_optimization_result(inp, res)
+		res.validation_report = rep
+		reports.append(rep)
+		if not rep.is_valid:
+			all_valid = False
+			blocking.append(f"{inp.material.material_key}: invalid ({res.status.value})")
+		if not rep.is_complete:
+			all_complete = False
+			blocking.append(f"{inp.material.material_key}: incomplete ({res.status.value})")
+		if not rep.shop_floor_ready:
+			all_sf_ready = False
+			if rep.is_valid and rep.is_complete:
+				blocking.append(f"{inp.material.material_key}: not shop-floor ready")
+	if not all_valid:
+		overall = OptimizationStatus.INVALID_OUTPUT.value
+	elif not all_complete:
+		if any(r.status == OptimizationStatus.PROVIDER_UNAVAILABLE for r in results):
+			overall = OptimizationStatus.PROVIDER_UNAVAILABLE.value
+		elif any(r.status == OptimizationStatus.EXECUTION_ERROR for r in results):
+			overall = OptimizationStatus.EXECUTION_ERROR.value
+		elif any(r.status == OptimizationStatus.INFEASIBLE for r in results):
+			overall = OptimizationStatus.INFEASIBLE.value
+		elif any(r.status == OptimizationStatus.TIMEOUT_NO_SOLUTION for r in results):
+			overall = OptimizationStatus.TIMEOUT_NO_SOLUTION.value
+		else:
+			overall = OptimizationStatus.VALID_PARTIAL.value
+	elif any(r.status == OptimizationStatus.TIMEOUT_WITH_INCUMBENT for r in results):
+		overall = OptimizationStatus.TIMEOUT_WITH_INCUMBENT.value
+	else:
+		overall = OptimizationStatus.VALID_COMPLETE.value
+	return {
+		"is_valid": all_valid,
+		"is_complete": all_complete,
+		"shop_floor_ready": all_sf_ready and all_valid and all_complete,
+		"status": overall,
+		"reports": reports,
+		"blocking_groups": blocking,
+	}

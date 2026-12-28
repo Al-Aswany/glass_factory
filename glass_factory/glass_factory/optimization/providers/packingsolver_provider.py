@@ -126,7 +126,7 @@ class PackingSolverProvider(OptimizationProvider):
 		self,
 		*,
 		objective_override: str | None = None,
-		cut_type: str = "NonExact",
+		cut_type: str | None = None,
 		optimization_mode: str = "Anytime",
 	) -> None:
 		self._objective_override = objective_override
@@ -246,13 +246,32 @@ class PackingSolverProvider(OptimizationProvider):
 			)
 		return None
 
-	def _effective_bin_cost(self, sheet: SheetInput, uw: int, uh: int, prefer_remnants: bool) -> float:
-		if sheet.material_cost is not None:
-			return float(sheet.material_cost)
+	def _effective_bin_cost(
+		self,
+		sheet: SheetInput,
+		uw: int,
+		uh: int,
+		*,
+		cost_basis: str,
+		prefer_remnants: bool,
+		remnant_preference_weight: float | None = None,
+	) -> tuple[float, str]:
+		"""Compute solver bin weight without misrepresenting heuristics as accounting cost."""
+		if cost_basis == "valuation" and sheet.material_cost is not None and sheet.material_cost > 0:
+			cost = float(sheet.material_cost)
+			if prefer_remnants and sheet.source_type == "Remnant":
+				tie_eps = float(remnant_preference_weight) if remnant_preference_weight is not None else 0.0001
+				return max(0.0001, round(cost - tie_eps, 6)), "valuation_tie_break"
+			return cost, "valuation"
 		usable_area = float(uw * uh)
 		if prefer_remnants and sheet.source_type == "Remnant":
-			return round(usable_area * REMNANT_COST_FACTOR, 2)
-		return usable_area
+			factor = (
+				float(remnant_preference_weight)
+				if remnant_preference_weight is not None
+				else REMNANT_COST_FACTOR
+			)
+			return round(usable_area * factor, 2), "area_tie_break"
+		return usable_area, "area"
 
 	def optimize(self, opt_input: OptimizationInput) -> OptimizationResult:
 		t0 = time.perf_counter()
@@ -327,7 +346,10 @@ class PackingSolverProvider(OptimizationProvider):
 			else:
 				builder.set_number_of_stages(int(c.guillotine_stages))
 
-			cut_type_enum = getattr(psg.CutType, self._cut_type)
+			effective_cut_type = self._cut_type or c.cut_type or "Exact"
+			if not hasattr(psg.CutType, effective_cut_type):
+				raise OptimizationInputError(f"Unsupported PackingSolver CutType {effective_cut_type!r}.")
+			cut_type_enum = getattr(psg.CutType, effective_cut_type)
 			builder.set_cut_type(cut_type_enum)
 
 			orient_map = {
@@ -340,14 +362,29 @@ class PackingSolverProvider(OptimizationProvider):
 			scaled_kerf = scale_to_int(c.kerf_mm, scale, "kerf_mm")
 			builder.set_cut_thickness(scaled_kerf)
 
+			# Resolve cost basis cleanly for the entire group (never mix currency & area).
+			if opt_input.cost_basis == "valuation":
+				group_cost_basis = (
+					"valuation"
+					if opt_input.sheets and all(s.material_cost is not None and s.material_cost > 0 for s in opt_input.sheets)
+					else "area"
+				)
+			elif opt_input.sheets and all(s.material_cost is not None and s.material_cost > 0 for s in opt_input.sheets):
+				group_cost_basis = "valuation"
+			else:
+				group_cost_basis = "area"
+
 			# Sort sheets deterministically so remnants appear before full raw sheets when preferred
 			ordered_sheets = list(opt_input.sheets)
 			if c.prefer_existing_remnants:
 				ordered_sheets.sort(
-					key=lambda s: (0 if s.source_type == "Remnant" else 1, s.width_mm * s.height_mm, s.sheet_id)
+					key=lambda s: (0 if s.source_type == "Remnant" else 1, s.fifo_rank, s.width_mm * s.height_mm, s.sheet_id)
 				)
+			else:
+				ordered_sheets.sort(key=lambda s: (s.fifo_rank, s.sheet_id))
 
 			bin_type_to_sheet: dict[int, SheetInput] = {}
+			bin_weight_modes: set[str] = set()
 			for s in ordered_sheets:
 				sw = scale_to_int(s.width_mm, scale, f"sheet {s.sheet_id} width_mm")
 				sh = scale_to_int(s.height_mm, scale, f"sheet {s.sheet_id} height_mm")
@@ -357,7 +394,15 @@ class PackingSolverProvider(OptimizationProvider):
 				stb = scale_to_int(tb, scale, f"sheet {s.sheet_id} trim_bottom_mm")
 				stt = scale_to_int(tt, scale, f"sheet {s.sheet_id} trim_top_mm")
 				uw, uh = sw - stl - str_, sh - stb - stt
-				cost = self._effective_bin_cost(s, uw, uh, c.prefer_existing_remnants)
+				cost, weight_mode = self._effective_bin_cost(
+					s,
+					uw,
+					uh,
+					cost_basis=group_cost_basis,
+					prefer_remnants=c.prefer_existing_remnants,
+					remnant_preference_weight=opt_input.remnant_preference_weight,
+				)
+				bin_weight_modes.add(weight_mode)
 				kwargs: dict[str, Any] = {"cost": cost, "copies": int(s.available_qty)}
 				if stl or str_ or stb or stt:
 					kwargs["trims"] = {
@@ -406,6 +451,9 @@ class PackingSolverProvider(OptimizationProvider):
 				"item_type_to_piece": item_type_to_piece,
 				"scale": scale,
 				"objective": objective_name,
+				"cut_type": effective_cut_type,
+				"cost_basis": group_cost_basis,
+				"weight_modes": sorted(bin_weight_modes),
 				"solver_version": version,
 				"time_limit_sec": float(c.time_limit_sec),
 				"output_json": output.to_json(),
@@ -452,6 +500,10 @@ class PackingSolverProvider(OptimizationProvider):
 
 		metadata: dict[str, Any] = {
 			"objective": objective_name,
+			"cut_type": str(raw_output.get("cut_type") or c.cut_type or "Exact"),
+			"cost_basis": str(raw_output.get("cost_basis") or opt_input.cost_basis or "area"),
+			"remnant_preference_mode": opt_input.remnant_preference_mode,
+			"weight_modes": raw_output.get("weight_modes") or [],
 			"geometry_scale": scale,
 			"solution_label": str(output.solution_label or ""),
 			"is_proven_optimal": bool(output.is_proven_optimal()),
@@ -600,6 +652,11 @@ class PackingSolverProvider(OptimizationProvider):
 							if is_square
 							else (abs(nw - pdef.height_mm) <= 1e-6 and abs(nh - pdef.width_mm) <= 1e-6)
 						)
+						det_uid = (
+							pdef.deterministic_unit_ids[unit_idx - 1]
+							if 0 < unit_idx <= len(pdef.deterministic_unit_ids)
+							else ""
+						)
 						pl = PiecePlacement(
 							placement_id=placement_id,
 							piece_id=pdef.piece_id,
@@ -621,6 +678,10 @@ class PackingSolverProvider(OptimizationProvider):
 							item_code=pdef.item_code,
 							cut_wip_item=pdef.cut_wip_item,
 							label=pdef.label,
+							customer=pdef.customer,
+							customer_name=pdef.customer_name,
+							operations_summary=pdef.operations_summary or pdef.processing_flags,
+							deterministic_piece_uid=det_uid,
 						)
 						sheet_placements.append(pl)
 						placements.append(pl)
@@ -707,8 +768,9 @@ class PackingSolverProvider(OptimizationProvider):
 					else:
 						ordered_children = sorted(children, key=lambda ch: ch.y_mm)
 
-					# Emit cut instructions for each actual split separating consecutive children
-					# (and trailing edge trim if a single child does not span the full parent).
+					# Emit cut instructions for each actual split separating consecutive children,
+					# plus any explicit trailing trim cut when the final/only child stops short of
+					# the parent's far edge (e.g., saw-kerf residual strip).
 					parent_rect = Rect(curr.x_mm, curr.y_mm, curr.width_mm, curr.height_mm)
 					child_rects = [Rect(ch.x_mm, ch.y_mm, ch.width_mm, ch.height_mm) for ch in ordered_children]
 					for split_idx in range(len(ordered_children) - 1):
@@ -731,6 +793,27 @@ class PackingSolverProvider(OptimizationProvider):
 								parent_rect=parent_rect,
 								child_rects=child_rects,
 								child_node_ids=[ch.node_id for ch in ordered_children],
+								is_trailing_trim=False,
+							)
+						)
+					last_ch = ordered_children[-1]
+					far_end = last_ch.x_mm + last_ch.width_mm if is_vertical else last_ch.y_mm + last_ch.height_mm
+					parent_end = curr.x_mm + curr.width_mm if is_vertical else curr.y_mm + curr.height_mm
+					if parent_end - far_end > 1e-6:
+						seq_counter += 1
+						cutting_instructions.append(
+							GuillotineCut(
+								sheet_instance_id=sheet_inst_id,
+								sequence=seq_counter,
+								stage=child_stage,
+								orientation=orient,
+								position_mm=far_end,
+								kerf_mm=float(c.kerf_mm),
+								parent_node_id=curr.node_id,
+								parent_rect=parent_rect,
+								child_rects=child_rects,
+								child_node_ids=[ch.node_id for ch in ordered_children],
+								is_trailing_trim=True,
 							)
 						)
 
@@ -777,6 +860,11 @@ class PackingSolverProvider(OptimizationProvider):
 						first_cut_orientation=first_orient_str,
 						guillotine_stages_used=int(sol_bin.number_of_stages_real),
 						material_cost=src_sheet.material_cost,
+						sheet_instance_uid=src_sheet.sheet_instance_uid,
+						valuation_source=src_sheet.valuation_source,
+						valuation_currency=src_sheet.valuation_currency,
+						valuation_is_estimate=bool(src_sheet.valuation_is_estimate),
+						cost_basis=str(raw_output.get("cost_basis") or src_sheet.cost_basis or "area"),
 					)
 				)
 
