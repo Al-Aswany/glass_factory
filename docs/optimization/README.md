@@ -14,6 +14,7 @@ This directory documents Milestone **OPT-1**: the configurable optimization prov
 8. [08_benchmark_results.md](./08_benchmark_results.md) — Actual measured PoC benchmark results across Scenarios A–G.
 9. [09_sample_cutting_layouts.md](./09_sample_cutting_layouts.md) — Guide to generated sample SVG cutting layouts in `samples/`.
 10. [10_known_limitations_and_next_milestone.md](./10_known_limitations_and_next_milestone.md) — Unsupported capabilities, residual risks, and recommended OPT-2 roadmap.
+11. [11_opt2_cutting_job_integration.md](./11_opt2_cutting_job_integration.md) — OPT-2 end-to-end draft Cutting Job workflow, ERPNext v16 stock selection, `CutType.Exact`, DocTypes, async execution, lifecycle guards, workshop print templates, and pending isolated UAT checks.
 
 ## Reproduce the Environment, Tests, and Proof of Concept
 
