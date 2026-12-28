@@ -10,6 +10,9 @@ frappe.ui.form.on("Cutting Job", {
 				"[glass_factory] Missing window.glass_factory.payment_controls; verify glass_factory.bundle.js."
 			);
 		}
+		if (window.glass_factory && window.glass_factory.cutting_optimization) {
+			window.glass_factory.cutting_optimization.render(frm);
+		}
 	},
 
 	set_source_sheet_queries(frm) {

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from typing import Dict, List, Tuple
 
 import frappe
 from frappe.utils import flt
@@ -35,6 +34,13 @@ def execute(filters=None):
 		return _empty_state(f"Cutting Job <b>{frappe.utils.escape_html(job_name)}</b> not found.")
 
 	job = frappe.get_doc("Cutting Job", job_name)
+
+	# 0. OPT-2 Glass Cutting Plan (explicit filter or active/applied plan on Cutting Job)
+	plan_name = (filters.get("cutting_plan") or "").strip() if filters else ""
+	if not plan_name:
+		plan_name = job.get("applied_cutting_plan") or job.get("active_cutting_plan") or ""
+	if plan_name and frappe.db.exists("DocType", "Glass Cutting Plan") and frappe.db.exists("Glass Cutting Plan", plan_name):
+		return _render_opt2_plan(job, plan_name)
 
 	# 1. Authoritative COP coordinate layout
 	sheets_data = _load_all_sheets(job) if _tabular_cop_files(job) else {}
@@ -73,7 +79,7 @@ def _empty_state(msg: str):
 # Lifecycle-aware piece quantities (never masks a legitimate 0)
 # ---------------------------------------------------------------------------
 
-def _piece_quantities(piece, job) -> Dict[str, float]:
+def _piece_quantities(piece, job) -> dict[str, float]:
 	"""Return (qty_required, qty_assigned, qty_cut, active_qty) preserving explicit zeros."""
 	raw_req = piece.get("qty_required")
 	raw_assigned = piece.get("qty_assigned")
@@ -109,6 +115,86 @@ def _piece_label(piece) -> str:
 
 
 # ---------------------------------------------------------------------------
+# OPT-2 Glass Cutting Plan interactive SVG visualizer (zero cost exposure)
+# ---------------------------------------------------------------------------
+
+
+def _render_opt2_plan(job, plan_name: str):
+	import json
+
+	from glass_factory.glass_factory.authorization import require_doc_permission
+	from glass_factory.glass_factory.optimization.svg_renderer import render_plan_sheets_html
+
+	require_doc_permission(job, "read")
+	plan = frappe.get_doc("Glass Cutting Plan", plan_name)
+	if plan.cutting_job != job.name:
+		return _empty_state(
+			f"Glass Cutting Plan <b>{frappe.utils.escape_html(plan_name)}</b> "
+			f"does not belong to Cutting Job <b>{frappe.utils.escape_html(job.name)}</b>."
+		)
+	payload = json.loads(plan.plan_payload_json or "{}")
+	html_body, callout_rows = render_plan_sheets_html(
+		payload,
+		title=f"{job.name} — {plan.name}",
+		revision_number=int(plan.revision_number or 0),
+		plan_status=str(plan.plan_status or ""),
+		include_customer=True,
+	)
+
+	columns = [
+		{"fieldname": "sheet", "label": "Sheet", "fieldtype": "Data", "width": 120},
+		{"fieldname": "callout", "label": "#", "fieldtype": "Int", "width": 50},
+		{"fieldname": "placement_id", "label": "Piece ID", "fieldtype": "Data", "width": 110},
+		{"fieldname": "material", "label": "Material", "fieldtype": "Data", "width": 120},
+		{"fieldname": "item_code", "label": "Item Code", "fieldtype": "Data", "width": 210},
+		{"fieldname": "width_mm", "label": "Placed W (mm)", "fieldtype": "Float", "width": 100},
+		{"fieldname": "height_mm", "label": "Placed H (mm)", "fieldtype": "Float", "width": 100},
+		{"fieldname": "x_mm", "label": "X (mm)", "fieldtype": "Float", "width": 80},
+		{"fieldname": "y_mm", "label": "Y (mm)", "fieldtype": "Float", "width": 80},
+		{"fieldname": "rotated", "label": "Rotated", "fieldtype": "Check", "width": 75},
+		{"fieldname": "sales_order", "label": "Sales Order", "fieldtype": "Link", "options": "Sales Order", "width": 130},
+		{"fieldname": "customer", "label": "Customer", "fieldtype": "Data", "width": 150},
+	]
+	data = [
+		{
+			"sheet": r["sheet"],
+			"callout": r["callout"],
+			"placement_id": r["placement_id"],
+			"material": r["material"],
+			"item_code": r["item_code"],
+			"width_mm": r["width_mm"],
+			"height_mm": r["height_mm"],
+			"x_mm": r["x_mm"],
+			"y_mm": r["y_mm"],
+			"rotated": 1 if r["rotated"] else 0,
+			"sales_order": r["sales_order"],
+			"customer": r["customer"],
+		}
+		for r in callout_rows
+	]
+	summary_d = payload.get("summary") or {}
+	src_area = flt(summary_d.get("total_source_area_m2"))
+	piece_area = flt(summary_d.get("total_useful_piece_area_m2"))
+	rem_area = flt(summary_d.get("total_reusable_remnant_area_m2"))
+	waste_area = (
+		flt(summary_d.get("total_scrap_area_m2"))
+		+ flt(summary_d.get("total_kerf_loss_area_m2"))
+		+ flt(summary_d.get("total_trim_loss_area_m2"))
+	)
+	yield_pct = (piece_area / src_area * 100.0) if src_area > 0 else 0.0
+	util_pct = ((piece_area + rem_area) / src_area * 100.0) if src_area > 0 else 0.0
+	report_summary = [
+		{"label": "Sheets Used", "value": int(summary_d.get("sheets_consumed") or 0), "indicator": "Blue", "datatype": "Int"},
+		{"label": "Placed Pieces", "value": f"{int(summary_d.get('total_placed_pieces') or 0)}/{int(summary_d.get('total_required_pieces') or 0)}", "indicator": "Green", "datatype": "Data"},
+		{"label": "Piece Yield %", "value": f"{yield_pct:.2f}%", "indicator": "Green", "datatype": "Data"},
+		{"label": "Utilization % (w/ Rem)", "value": f"{util_pct:.2f}%", "indicator": "Blue", "datatype": "Data"},
+		{"label": "Waste (m²)", "value": f"{waste_area:.4f}", "indicator": "Red", "datatype": "Data"},
+		{"label": "Duration (s)", "value": f"{flt(plan.duration_sec):.2f}", "indicator": "Grey", "datatype": "Data"},
+	]
+	return columns, data, f"{_styles()}\n{html_body}", None, report_summary
+
+
+# ---------------------------------------------------------------------------
 # Manual Cutting Job fallback (no fictional coordinates)
 # ---------------------------------------------------------------------------
 
@@ -129,7 +215,7 @@ def _render_manual_plan(job):
 		{"fieldname": "customer", "label": "Customer", "fieldtype": "Data", "width": 160},
 	]
 
-	data: List[Dict] = []
+	data: list[dict] = []
 	total_active_pieces = 0.0
 	total_piece_area = 0.0
 	for p in pieces:
@@ -155,7 +241,7 @@ def _render_manual_plan(job):
 	total_sheets = 0.0
 	total_sheet_area = 0.0
 	total_remnant_area = 0.0
-	sheet_cards_html: List[str] = []
+	sheet_cards_html: list[str] = []
 	for idx, src in enumerate(source_sheets, start=1):
 		s_len = flt(src.get("length_mm"))
 		s_wid = flt(src.get("width_mm"))
@@ -172,7 +258,7 @@ def _render_manual_plan(job):
 
 		batch_note = f" • Batch {frappe.utils.escape_html(src.get('batch_no'))}" if src.get("batch_no") else ""
 		rem_note = (
-			f" • Planned Remnant: {int(rem_len)}×{int(rem_wid)} mm ({rem_area:.4f} m²)"
+			f" • Planned Remnant: {int(rem_len)}×{int(rem_wid)} mm ({rem_area:.4f} m²)"  # noqa: RUF001
 			if rem_area > 0
 			else ""
 		)
@@ -180,7 +266,7 @@ def _render_manual_plan(job):
 			f'<div class="lv-card"><div class="lv-card-head">'
 			f'<div><span class="lv-sheet-tag">Source Sheet {idx}</span>'
 			f'<span class="lv-sheet-dim">{frappe.utils.escape_html(src.get("item_code") or "")} '
-			f'({int(s_len)} × {int(s_wid)} mm){batch_note}{rem_note}</span></div>'
+			f'({int(s_len)} × {int(s_wid)} mm){batch_note}{rem_note}</span></div>'  # noqa: RUF001
 			f'<div class="lv-metrics">'
 			f'<span class="lv-metric"><b>{s_qty:g}</b> sheet(s)</span>'
 			f'<span class="lv-metric"><b>{s_area:.4f}</b> m² input</span>'
@@ -217,7 +303,7 @@ def _render_optimizer_plan(job):
 	remnants = list(job.get("optimization_remnants") or [])
 	source_sheets = list(job.get("source_sheets") or [])
 
-	sheet_dims_by_id: Dict[str, Tuple[float, float, str]] = {}
+	sheet_dims_by_id: dict[str, tuple[float, float, str]] = {}
 	for idx, src in enumerate(source_sheets, start=1):
 		sheet_dims_by_id[f"SHEET-{idx:03d}"] = (
 			flt(src.get("length_mm")),
@@ -235,10 +321,10 @@ def _render_optimizer_plan(job):
 		{"fieldname": "area_m2", "label": "Total Area (m²)", "fieldtype": "Float", "precision": 4, "width": 120},
 	]
 
-	data: List[Dict] = []
+	data: list[dict] = []
 	total_pieces = 0.0
 	total_piece_area = 0.0
-	by_sheet: Dict[str, List[Dict]] = defaultdict(list)
+	by_sheet: dict[str, list[dict]] = defaultdict(list)
 	for row in placed:
 		qty = flt(row.get("qty"))
 		area = flt(flt(row.get("length_mm")) * flt(row.get("width_mm")) / 1_000_000, 6) * qty
@@ -258,7 +344,7 @@ def _render_optimizer_plan(job):
 
 	total_sheet_area = 0.0
 	total_sheets = 0.0
-	cards: List[str] = []
+	cards: list[str] = []
 	for us in used_sheets:
 		sid = us.get("sheet_id") or ""
 		uqty = flt(us.get("used_qty"))
@@ -270,7 +356,7 @@ def _render_optimizer_plan(job):
 		cards.append(
 			f'<div class="lv-card"><div class="lv-card-head">'
 			f'<div><span class="lv-sheet-tag">{frappe.utils.escape_html(sid)}</span>'
-			f'<span class="lv-sheet-dim">{frappe.utils.escape_html(item_code)} ({int(s_len)} × {int(s_wid)} mm)</span></div>'
+			f'<span class="lv-sheet-dim">{frappe.utils.escape_html(item_code)} ({int(s_len)} × {int(s_wid)} mm)</span></div>'  # noqa: RUF001
 			f'<div class="lv-metrics">'
 			f'<span class="lv-metric"><b>{uqty:g}</b> used</span>'
 			f'<span class="lv-metric"><b>{p_count:g}</b> placed piece(s)</span>'
@@ -310,20 +396,20 @@ def _tabular_cop_files(job):
 	]
 
 
-def _load_all_sheets(job) -> Dict[int, List[Dict]]:
+def _load_all_sheets(job) -> dict[int, list[dict]]:
 	"""Load every tabular file and group rows by sheet index."""
-	sheets_data: Dict[int, List[Dict]] = defaultdict(list)
+	sheets_data: dict[int, list[dict]] = defaultdict(list)
 	for tf in _tabular_cop_files(job):
 		try:
 			rows = _load_excel_rows(tf.attached_file)
-		except Exception as e:  # noqa: BLE001
+		except Exception as e:
 			frappe.log_error(f"Layout Visualizer: failed to load {tf.attached_file}: {e}")
 			rows = []
 		sheets_data[int(tf.sheet_index or 0)].extend(rows)
 	return sheets_data
 
 
-def _load_excel_rows(file_url: str) -> List[Dict]:
+def _load_excel_rows(file_url: str) -> list[dict]:
 	from openpyxl import load_workbook
 
 	file_name = file_url.split("/")[-1]
@@ -332,7 +418,7 @@ def _load_excel_rows(file_url: str) -> List[Dict]:
 	wb = load_workbook(file_path, data_only=True)
 	ws = wb.active
 
-	rows: List[Dict] = []
+	rows: list[dict] = []
 	headers = None
 	for row_idx, row in enumerate(ws.iter_rows(values_only=True)):
 		if row_idx == 0:
@@ -340,11 +426,11 @@ def _load_excel_rows(file_url: str) -> List[Dict]:
 			continue
 		if not any(c is not None and c != "" for c in row):
 			break
-		rows.append(dict(zip(headers, row)))
+		rows.append(dict(zip(headers, row, strict=False)))
 	return rows
 
 
-def _sheet_meta(job, sheet_idx: int) -> Dict:
+def _sheet_meta(job, sheet_idx: int) -> dict:
 	"""Return source-sheet metadata for a given sheet index (1-based)."""
 	source_sheets = list(job.get("source_sheets") or [])
 	if not source_sheets:
@@ -367,7 +453,7 @@ def _piece_key(label: str) -> str:
 	return re.split(r"\s*\|\s*", str(label))[0].strip()
 
 
-def _build_color_map(sheets_data: Dict[int, List[Dict]]) -> Dict[str, str]:
+def _build_color_map(sheets_data: dict[int, list[dict]]) -> dict[str, str]:
 	keys = []
 	seen = set()
 	for pieces in sheets_data.values():
@@ -404,7 +490,7 @@ def _header(job, layout_source: str = "cop") -> str:
 	"""
 
 
-def _render_sheet_card(sheet_idx: int, pieces: List[Dict], meta: Dict, color_map: Dict[str, str]) -> str:
+def _render_sheet_card(sheet_idx: int, pieces: list[dict], meta: dict, color_map: dict[str, str]) -> str:
 	if not pieces:
 		return f'<div class="lv-card"><div class="lv-card-head">Sheet {sheet_idx}</div>' \
 			'<div class="lv-empty">No pieces placed on this sheet.</div></div>'
@@ -453,7 +539,7 @@ def _render_sheet_card(sheet_idx: int, pieces: List[Dict], meta: Dict, color_map
 		h = width * scale
 
 		short_label = key
-		dim_label = f"{int(length)} × {int(width)}"
+		dim_label = f"{int(length)} × {int(width)}"  # noqa: RUF001
 		tooltip = frappe.utils.escape_html(f"{label}  •  {dim_label} mm  •  ({int(left)},{int(top)})")
 
 		svg_parts.append(
@@ -500,7 +586,7 @@ def _render_sheet_card(sheet_idx: int, pieces: List[Dict], meta: Dict, color_map
 		<div class="lv-card-head">
 			<div>
 				<span class="lv-sheet-tag">Sheet {sheet_idx}</span>
-				<span class="lv-sheet-dim">{int(sheet_w)} × {int(sheet_h)} mm{source_label}</span>
+				<span class="lv-sheet-dim">{int(sheet_w)} &times; {int(sheet_h)} mm{source_label}</span>
 			</div>
 			<div class="lv-metrics">
 				<span class="lv-metric"><b>{len(pieces)}</b> pieces</span>
@@ -512,13 +598,13 @@ def _render_sheet_card(sheet_idx: int, pieces: List[Dict], meta: Dict, color_map
 	"""
 
 
-def _infer_sheet_extent(pieces: List[Dict], axis: str) -> float:
+def _infer_sheet_extent(pieces: list[dict], axis: str) -> float:
 	if axis == "x":
 		return max((float(p.get("Left", 0)) + float(p.get("Length", 0))) for p in pieces) or 1
 	return max((float(p.get("Top", 0)) + float(p.get("Width", 0))) for p in pieces) or 1
 
 
-def _render_legend(color_map: Dict[str, str]) -> str:
+def _render_legend(color_map: dict[str, str]) -> str:
 	if not color_map:
 		return ""
 	chips = "".join(
@@ -529,7 +615,7 @@ def _render_legend(color_map: Dict[str, str]) -> str:
 	return f'<div class="lv-legend"><span class="lv-legend-title">Legend</span>{chips}</div>'
 
 
-def _build_cop_table(sheets_data: Dict[int, List[Dict]]) -> Tuple[List[Dict], List[Dict]]:
+def _build_cop_table(sheets_data: dict[int, list[dict]]) -> tuple[list[dict], list[dict]]:
 	columns = [
 		{"fieldname": "sheet", "label": "Sheet", "fieldtype": "Int", "width": 80},
 		{"fieldname": "piece", "label": "Piece", "fieldtype": "Data", "width": 220},
@@ -557,7 +643,7 @@ def _build_cop_table(sheets_data: Dict[int, List[Dict]]) -> Tuple[List[Dict], Li
 	return columns, data
 
 
-def _build_cop_summary(job, sheets_data: Dict[int, List[Dict]]) -> List[Dict]:
+def _build_cop_summary(job, sheets_data: dict[int, list[dict]]) -> list[dict]:
 	total_pieces = sum(len(v) for v in sheets_data.values())
 	used_area = sum(
 		flt(p.get("Length")) * flt(p.get("Width")) / 1_000_000
@@ -647,5 +733,12 @@ def _styles() -> str:
 .lv-legend-title { font-weight: 600; font-size: 12px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-right: 6px; }
 .lv-chip { display:inline-flex; align-items:center; gap: 6px; padding: 4px 10px; background: var(--bg-color); border: 1px solid var(--border-color); border-radius: 999px; font-size: 12px; color: var(--text-color); }
 .lv-chip i { width: 10px; height: 10px; border-radius: 2px; display:inline-block; }
+.gf-lv-toolbar { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+.gf-lv-tabs { display:flex; flex-wrap:wrap; gap:6px; }
+.gf-lv-tab { padding:5px 10px; border:1px solid var(--border-color); background:var(--fg-color); border-radius:6px; font-size:12px; cursor:pointer; }
+.gf-lv-tab.is-active { background:var(--primary); color:#fff; border-color:var(--primary); }
+.gf-lv-zoom button { padding:4px 9px; border:1px solid var(--border-color); background:var(--fg-color); border-radius:4px; font-size:12px; margin-left:4px; cursor:pointer; }
+.gf-lv-viewport { overflow:auto; max-height:620px; border:1px solid var(--border-color); border-radius:6px; padding:8px; background:#f8fafc; }
+.gf-piece { cursor:pointer; }
 </style>
 """

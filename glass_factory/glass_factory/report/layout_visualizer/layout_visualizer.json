@@ -10,6 +10,13 @@
    "label": "Cutting Job",
    "mandatory": 1,
    "options": "Cutting Job"
+  },
+  {
+   "fieldname": "cutting_plan",
+   "fieldtype": "Link",
+   "label": "Cutting Plan Revision",
+   "mandatory": 0,
+   "options": "Glass Cutting Plan"
   }
  ],
  "is_standard": "Yes",

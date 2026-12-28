@@ -1,0 +1,21 @@
+{
+ "creation": "2026-12-28 23:25:00.000000",
+ "custom_format": 1,
+ "disabled": 0,
+ "doc_type": "Cutting Job",
+ "doctype": "Print Format",
+ "font_size": 10,
+ "html": "{% set res = frappe.call('glass_factory.glass_factory.optimization.api.render_piece_labels', cutting_job_name=doc.name, plan_name=(doc.applied_cutting_plan or ''), preview_draft=0) %}{{ res.html }}",
+ "idx": 0,
+ "line_breaks": 0,
+ "modified": "2026-12-28 23:25:00.000000",
+ "modified_by": "Administrator",
+ "module": "Glass Factory",
+ "name": "Cutting Job Piece Labels",
+ "owner": "Administrator",
+ "print_format_builder": 0,
+ "print_format_type": "Jinja",
+ "raw_printing": 0,
+ "show_section_headings": 0,
+ "standard": "Yes"
+}

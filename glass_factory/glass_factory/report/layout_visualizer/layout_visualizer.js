@@ -11,11 +11,58 @@ frappe.query_reports["Layout Visualizer"] = {
 				(frappe.route_options && frappe.route_options.cutting_job) ||
 				"",
 		},
+		{
+			fieldname: "cutting_plan",
+			label: __("Cutting Plan Revision"),
+			fieldtype: "Link",
+			options: "Glass Cutting Plan",
+			default:
+				frappe.utils.get_url_arg("cutting_plan") ||
+				(frappe.route_options && frappe.route_options.cutting_plan) ||
+				"",
+		},
 	],
 
 	onload(report) {
 		report._layout_html = null;
 		report._layout_node = null;
+		report._zoom_scale = 1.0;
+
+		const bind_opt2_interactions = (root) => {
+			if (!root || !root.length) return;
+			const tabs = root.find(".gf-lv-tab");
+			const cards = root.find(".gf-lv-sheet-card");
+			if (tabs.length) {
+				tabs.off("click.gflv").on("click.gflv", function () {
+					const target = $(this).attr("data-target-sheet");
+					tabs.removeClass("is-active");
+					$(this).addClass("is-active");
+					cards.hide().filter(`[data-sheet-card="${target}"]`).show();
+				});
+			}
+			const applyZoom = (scale) => {
+				report._zoom_scale = Math.max(0.4, Math.min(3.0, scale));
+				root.find(".gf-sheet-svg").css({
+					transform: `scale(${report._zoom_scale})`,
+					"transform-origin": "top left",
+				});
+			};
+			root.find("[data-zoom-action]").off("click.gflv").on("click.gflv", function () {
+				const action = $(this).attr("data-zoom-action");
+				if (action === "in") applyZoom(report._zoom_scale + 0.25);
+				else if (action === "out") applyZoom(report._zoom_scale - 0.25);
+				else applyZoom(1.0);
+			});
+			root.find(".gf-piece").off("click.gflv").on("click.gflv", function () {
+				const pid = $(this).attr("data-placement-id");
+				root.find(".gf-piece rect").css("stroke-width", "1.0");
+				$(this).find("rect").css("stroke-width", "2.6");
+				if (report.$report && pid) {
+					report.$report.find(".dt-row").css("background", "");
+					report.$report.find(`.dt-row:contains("${pid}")`).css("background", "rgba(91,143,249,0.16)");
+				}
+			});
+		};
 
 		const render_layout_html = (html) => {
 			if (!html || !html.includes("lv-")) {
@@ -32,6 +79,7 @@ frappe.query_reports["Layout Visualizer"] = {
 			}
 
 			report._layout_node.html(html).show();
+			bind_opt2_interactions(report._layout_node);
 			report.$report.show();
 			report.toggle_print_buttons(true);
 			return true;
