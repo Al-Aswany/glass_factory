@@ -52,6 +52,16 @@
   "column_break_payment_controls",
   "allow_payment_overrides",
   "payment_override_role",
+  "optimization_section",
+  "enable_builtin_optimization",
+  "default_optimization_provider",
+  "allow_provider_override",
+  "guillotine_cutting_stages",
+  "column_break_optimization_settings",
+  "default_edge_trim_mm",
+  "allow_piece_rotation",
+  "optimization_time_limit_sec",
+  "prefer_existing_remnants",
   "cop_section",
   "enable_cop"
  ],
@@ -359,6 +369,75 @@
    "fieldtype": "Link",
    "label": "Payment Override Role",
    "options": "Role"
+  },
+  {
+   "collapsible": 1,
+   "description": "Configure the built-in rectangular guillotine optimization architecture. Reuses existing kerf_mm, min_remnant_area_m2, min_remnant_side_mm, and enable_cop settings. Built-in optimization is disabled by default so existing installations continue unchanged.",
+   "fieldname": "optimization_section",
+   "fieldtype": "Section Break",
+   "label": "Cutting Optimization"
+  },
+  {
+   "default": "0",
+   "description": "Enable the built-in PackingSolver rectangular guillotine optimization engine. Keep disabled for manual or external-only installations.",
+   "fieldname": "enable_builtin_optimization",
+   "fieldtype": "Check",
+   "label": "Enable Built-in Optimization"
+  },
+  {
+   "default": "Manual",
+   "description": "Default optimization provider used for new Cutting Jobs.",
+   "fieldname": "default_optimization_provider",
+   "fieldtype": "Select",
+   "label": "Default Optimization Provider",
+   "options": "Manual\nPackingSolver\nCOP"
+  },
+  {
+   "default": "0",
+   "description": "Allow authorized planners to override the default optimization provider on an individual Cutting Job request.",
+   "fieldname": "allow_provider_override",
+   "fieldtype": "Check",
+   "label": "Allow Provider Override"
+  },
+  {
+   "default": "3",
+   "description": "Maximum number of guillotine cutting stages permitted for built-in optimization.",
+   "fieldname": "guillotine_cutting_stages",
+   "fieldtype": "Select",
+   "label": "Guillotine Cutting Stages",
+   "options": "2\n3\n4\nUnlimited"
+  },
+  {
+   "fieldname": "column_break_optimization_settings",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "0",
+   "description": "Default outer edge trim (mm) applied to each side of raw glass sheets before cutting. Explicit 0 is allowed.",
+   "fieldname": "default_edge_trim_mm",
+   "fieldtype": "Float",
+   "label": "Default Edge Trim (mm)"
+  },
+  {
+   "default": "1",
+   "description": "Allow pieces to rotate 90 degrees during optimization unless restricted per piece.",
+   "fieldname": "allow_piece_rotation",
+   "fieldtype": "Check",
+   "label": "Allow Piece Rotation"
+  },
+  {
+   "default": "10",
+   "description": "Maximum solver runtime in seconds per optimization request (must be > 0 and <= 3600 when built-in optimization is enabled).",
+   "fieldname": "optimization_time_limit_sec",
+   "fieldtype": "Float",
+   "label": "Optimization Time Limit (seconds)"
+  },
+  {
+   "default": "1",
+   "description": "Prefer suitable existing reusable remnants over full raw sheets when explicit sheet costs are not supplied.",
+   "fieldname": "prefer_existing_remnants",
+   "fieldtype": "Check",
+   "label": "Prefer Existing Remnants"
   },
   {
    "collapsible": 1,

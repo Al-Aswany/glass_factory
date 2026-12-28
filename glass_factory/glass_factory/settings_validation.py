@@ -147,6 +147,7 @@ def _collect_setup_errors(settings, scope: str = "items") -> list[str]:
 		errors.extend(_validate_currency_price_lists(settings))
 		errors.extend(_validate_processing_cost_capitalization(settings))
 		errors.extend(_validate_payment_controls(settings))
+		errors.extend(_validate_optimization_settings(settings))
 
 	if scope in ("stock", "full"):
 		errors.extend(_validate_warehouses(settings))
@@ -763,3 +764,10 @@ def _validate_payment_controls(settings) -> list[str]:
 			)
 
 	return errors
+
+
+def _validate_optimization_settings(settings) -> list[str]:
+	"""Validate configurable optimization settings in Glass Factory Settings."""
+	from glass_factory.glass_factory.optimization.config import validate_optimization_settings_values
+
+	return validate_optimization_settings_values(settings)
