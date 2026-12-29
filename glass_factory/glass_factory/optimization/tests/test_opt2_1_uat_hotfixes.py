@@ -530,7 +530,7 @@ class TestWorkshopPrintFormatBlockedStates:
 		}
 		job_state["applied_cutting_plan"] = "GF-CPLAN-1"
 		res_cand = api_mod.render_cut_map_pack_print_format("GF-CUT-2026-00006")
-		assert res_cand["ok"] is False and res_cand["blocked"] is True and res_cand["reason_code"] == "ineligible_plan"
+		assert res_cand["ok"] is False and res_cand["blocked"] is True and res_cand["reason_code"] == "candidate_plan"
 		res_draft = api_mod.render_cut_map_pack("GF-CUT-2026-00006", "GF-CPLAN-1", preview_draft=1)
 		assert res_draft["ok"] is True and res_draft["draft_watermark"] is True
 		assert "DRAFT" in res_draft["html"] and "DO NOT CUT" in res_draft["html"]
