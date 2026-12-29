@@ -15,6 +15,7 @@ This directory documents Milestone **OPT-1**: the configurable optimization prov
 9. [09_sample_cutting_layouts.md](./09_sample_cutting_layouts.md) — Guide to generated sample SVG cutting layouts in `samples/`.
 10. [10_known_limitations_and_next_milestone.md](./10_known_limitations_and_next_milestone.md) — Unsupported capabilities, residual risks, and recommended OPT-2 roadmap.
 11. [11_opt2_cutting_job_integration.md](./11_opt2_cutting_job_integration.md) — OPT-2 end-to-end draft Cutting Job workflow, ERPNext v16 stock selection, `CutType.Exact`, DocTypes, async execution, lifecycle guards, workshop print templates, and pending isolated UAT checks.
+12. [12_opt2_3_reconciliation_print_and_ux_hotfixes.md](./12_opt2_3_reconciliation_print_and_ux_hotfixes.md) — OPT-2.3 Apply Plan manual source reconciliation, demand-only drafts & explicit zeros, Clear restoration, Print Format sync & stale-preview guard, Layout Visualizer zoom/cut clarity, remnant suitability, `I02`/`B09` findings, and targeted browser retest plan.
 
 ## Reproduce the Environment, Tests, and Proof of Concept
 

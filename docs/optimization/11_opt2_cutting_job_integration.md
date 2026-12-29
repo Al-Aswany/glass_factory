@@ -103,3 +103,5 @@ node --test glass_factory/glass_factory/tests/js/test_cutting_optimization_ui.mj
    - Browser verification of `Cutting Job` Optimization workflow + `Layout Visualizer` zoom/pan/highlight,
    - Printed PDF inspection (Cut Map Pack & Piece Labels) + physical barcode/QR scan check,
    - Posting boundary DB count check (`Stock Entry`, `Stock Ledger Entry`, `GL Entry`, `Batch` unchanged before/after OPT-2 actions).
+
+> **OPT-2.3 Follow-Up:** Live UAT hotfixes covering demand-only drafts, explicit manual source reconciliation (`adopt_manual` / `replace_manual`), Clear restoration, Print Format sync & stale-preview guard, Layout Visualizer zoom/cut clarity, remnant suitability, `I02`, and `B09` are documented in [12_opt2_3_reconciliation_print_and_ux_hotfixes.md](./12_opt2_3_reconciliation_print_and_ux_hotfixes.md).
