@@ -28,6 +28,7 @@ from glass_factory.glass_factory.optimization.exceptions import (
 	OptimizationInputError,
 	OptimizationPermissionError,
 	OptimizationStaleError,
+	StockLookupError,
 )
 from glass_factory.glass_factory.optimization.models import (
 	ApplyPreview,
@@ -755,7 +756,8 @@ def preview_apply_plan(
 	*,
 	backend: StockBackend,
 	prior_applied_plan_name: str | None = None,
-	posting_date: str | None = None,
+	posting_date: Any = None,
+	posting_time: Any = None,
 ) -> ApplyPreview:
 	"""Build a row-level diff preview and check every Apply precondition without mutating state."""
 	job_name, _company = require_saved_draft_job(cutting_job)
@@ -837,6 +839,7 @@ def preview_apply_plan(
 		backend=backend,
 		include_remnants=first_constraints.include_remnants,
 		posting_date=posting_date,
+		posting_time=posting_time,
 	)
 	blockers.extend(stock_errs)
 	warnings.extend(stock_warns)
@@ -1319,6 +1322,8 @@ def raise_for_opt_error(exc: Exception) -> None:
 
 	if isinstance(exc, OptimizationPermissionError):
 		frappe.throw(str(exc), frappe.PermissionError)
+	if isinstance(exc, StockLookupError):
+		frappe.throw(str(exc), title="Stock Lookup Failed")
 	if isinstance(exc, (OptimizationConflictError, OptimizationStaleError, OptimizationInputError)):
 		frappe.throw(str(exc))
 	raise exc

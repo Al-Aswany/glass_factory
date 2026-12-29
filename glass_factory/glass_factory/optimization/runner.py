@@ -45,6 +45,7 @@ from glass_factory.glass_factory.optimization.service import OptimizationService
 from glass_factory.glass_factory.optimization.stock_selector import (
 	StockBackend,
 	build_authoritative_inputs,
+	get_stock_snapshot_datetime,
 )
 from glass_factory.glass_factory.optimization.validator import validate_multi_group_results
 
@@ -104,7 +105,7 @@ def clamp_request_time_budget(
 	"""Enforce server-side upper cap so clients can never bypass time budgets."""
 	base = float(settings.optimization_time_limit_sec if requested_sec is None else requested_sec)
 	if base <= 0:
-		base = float(settings.optimization_time_limit_sec or 10.0)
+		base = float(settings.optimization_time_limit_sec or 5.0)
 	return min(base, float(server_config.max_time_limit_sec))
 
 
@@ -417,6 +418,7 @@ def start_optimization_run(
 	)
 
 	request_id = f"OPT-{uuid.uuid4().hex[:12].upper()}"
+	p_date, p_time, _p_dt = get_stock_snapshot_datetime()
 	opt_inputs, input_errors, input_warnings = build_authoritative_inputs(
 		cutting_job,
 		selected_sources,
@@ -425,6 +427,8 @@ def start_optimization_run(
 		provider=provider_name,
 		request_id=request_id,
 		total_time_budget_sec=clamped_time,
+		posting_date=p_date,
+		posting_time=p_time,
 	)
 	if input_errors:
 		return {"ok": False, "errors": input_errors, "warnings": input_warnings}

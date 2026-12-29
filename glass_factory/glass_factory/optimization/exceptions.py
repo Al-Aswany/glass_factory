@@ -41,3 +41,7 @@ class OptimizationStaleError(OptimizationError):
 
 class OptimizationPermissionError(OptimizationError):
 	"""Raised when the current user lacks permission for an optimization action."""
+
+
+class StockLookupError(OptimizationError):
+	"""Raised when an ERPNext stock, batch, or valuation lookup fails unexpectedly."""

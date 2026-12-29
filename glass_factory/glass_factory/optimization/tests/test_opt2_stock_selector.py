@@ -79,7 +79,14 @@ class FakeStockBackend:
 	def get_item_info(self, item_code: str):
 		return self.items.get(item_code)
 
-	def list_batches_in_warehouse(self, *, item_code: str, warehouse: str, posting_date=None):
+	def list_batches_in_warehouse(
+		self,
+		*,
+		item_code: str,
+		warehouse: str,
+		posting_date=None,
+		posting_time=None,
+	):
 		out = []
 		for bname, info in self.batches.items():
 			if info.get("item") != item_code:
@@ -93,13 +100,37 @@ class FakeStockBackend:
 		info = self.batches.get(batch_no)
 		return {**info, "name": batch_no} if info else None
 
-	def get_batch_qty(self, *, item_code: str, warehouse: str, batch_no: str, posting_date=None) -> float:
+	def get_batch_qty(
+		self,
+		*,
+		item_code: str,
+		warehouse: str,
+		batch_no: str,
+		posting_date=None,
+		posting_time=None,
+	) -> float:
 		return float(self.batch_qty.get((item_code, warehouse, batch_no), 0.0))
 
-	def get_stock_balance(self, *, item_code: str, warehouse: str) -> float:
+	def get_stock_balance(
+		self,
+		*,
+		item_code: str,
+		warehouse: str,
+		posting_date=None,
+		posting_time=None,
+	) -> float:
 		return sum(v for (ic, wh, _b), v in self.batch_qty.items() if ic == item_code and wh == warehouse)
 
-	def get_incoming_rate(self, *, item_code: str, warehouse: str, batch_no: str, company: str, posting_date=None):
+	def get_incoming_rate(
+		self,
+		*,
+		item_code: str,
+		warehouse: str,
+		batch_no: str,
+		company: str,
+		posting_date=None,
+		posting_time=None,
+	):
 		return self.incoming_rates.get((item_code, warehouse, batch_no))
 
 	def get_bin_valuation_rate(self, *, item_code: str, warehouse: str):

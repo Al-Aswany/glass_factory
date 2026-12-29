@@ -24,6 +24,7 @@ from typing import Any, Protocol
 from glass_factory.glass_factory.optimization.exceptions import (
 	OptimizationInputError,
 	OptimizationPermissionError,
+	StockLookupError,
 )
 from glass_factory.glass_factory.optimization.input_builder import (
 	allocate_group_time_budgets,
@@ -99,6 +100,89 @@ def _get(obj: Any, key: str, default: Any = None) -> Any:
 	return getattr(obj, key, default)
 
 
+def _now_datetime_safe() -> datetime.datetime:
+	try:
+		from frappe.utils import now_datetime
+
+		dt = now_datetime()
+		if isinstance(dt, datetime.datetime):
+			return dt
+	except Exception:
+		pass
+	return datetime.datetime.now()
+
+
+def _parse_time(val: Any) -> datetime.time | None:
+	if val is None or val == "":
+		return None
+	if isinstance(val, datetime.time):
+		return val
+	if isinstance(val, datetime.datetime):
+		return val.time()
+	if isinstance(val, datetime.timedelta):
+		return (datetime.datetime.min + val).time()
+	text = str(val).strip()
+	if not text:
+		return None
+	try:
+		return datetime.time.fromisoformat(text)
+	except ValueError:
+		pass
+	try:
+		from frappe.utils import get_time
+
+		t = get_time(text)
+		if isinstance(t, datetime.time):
+			return t
+	except Exception:
+		pass
+	return None
+
+
+def get_stock_snapshot_datetime(
+	posting_date: Any = None,
+	posting_time: Any = None,
+) -> tuple[datetime.date, datetime.time, datetime.datetime]:
+	"""Return a guaranteed ``(date, time, datetime)`` snapshot for ERPNext v16 stock APIs.
+
+	ERPNext v16's ``get_batch_qty()`` passes ``posting_date`` and ``posting_time`` to
+	``get_combine_datetime()``, which raises ``TypeError`` if ``posting_time`` is ``None``.
+	This helper guarantees ``posting_time`` is always a valid ``datetime.time``.
+	"""
+	now_dt = _now_datetime_safe()
+	p_date = _parse_date(posting_date)
+	if p_date is None and posting_date not in (None, ""):
+		try:
+			from frappe.utils import getdate
+
+			parsed = getdate(posting_date)
+			if isinstance(parsed, datetime.date):
+				p_date = parsed
+		except Exception:
+			pass
+	if p_date is None:
+		p_date = now_dt.date()
+
+	p_time = _parse_time(posting_time)
+	if p_time is None and isinstance(posting_date, datetime.datetime):
+		p_time = posting_date.time()
+	if p_time is None:
+		p_time = now_dt.time()
+
+	return p_date, p_time, datetime.datetime.combine(p_date, p_time)
+
+
+def _is_permission_error(exc: Exception) -> bool:
+	if isinstance(exc, (OptimizationPermissionError, PermissionError)):
+		return True
+	try:
+		import frappe
+
+		return isinstance(exc, frappe.PermissionError)
+	except Exception:
+		return False
+
+
 class StockBackend(Protocol):
 	"""Abstraction over ERPNext v16 stock, batch, valuation, and permission queries."""
 
@@ -112,7 +196,8 @@ class StockBackend(Protocol):
 		*,
 		item_code: str,
 		warehouse: str,
-		posting_date: str | None = None,
+		posting_date: Any = None,
+		posting_time: Any = None,
 	) -> list[dict[str, Any]]: ...
 	def get_batch_info(self, batch_no: str) -> dict[str, Any] | None: ...
 	def get_batch_qty(
@@ -121,9 +206,17 @@ class StockBackend(Protocol):
 		item_code: str,
 		warehouse: str,
 		batch_no: str,
-		posting_date: str | None = None,
+		posting_date: Any = None,
+		posting_time: Any = None,
 	) -> float: ...
-	def get_stock_balance(self, *, item_code: str, warehouse: str) -> float: ...
+	def get_stock_balance(
+		self,
+		*,
+		item_code: str,
+		warehouse: str,
+		posting_date: Any = None,
+		posting_time: Any = None,
+	) -> float: ...
 	def get_incoming_rate(
 		self,
 		*,
@@ -131,7 +224,8 @@ class StockBackend(Protocol):
 		warehouse: str,
 		batch_no: str,
 		company: str,
-		posting_date: str | None = None,
+		posting_date: Any = None,
+		posting_time: Any = None,
 	) -> float | None: ...
 	def get_bin_valuation_rate(self, *, item_code: str, warehouse: str) -> float | None: ...
 	def get_existing_commitments(
@@ -235,20 +329,30 @@ class FrappeStockBackend:
 		*,
 		item_code: str,
 		warehouse: str,
-		posting_date: str | None = None,
+		posting_date: Any = None,
+		posting_time: Any = None,
 	) -> list[dict[str, Any]]:
 		import frappe
 		from erpnext.stock.doctype.batch.batch import get_batch_qty
-		from frappe.utils import nowdate
 
+		p_date, p_time, p_dt = get_stock_snapshot_datetime(posting_date, posting_time)
 		# Verified ERPNext v16 API: get_batch_qty(item_code=..., warehouse=...) returns list of batch dicts
 		# with qty net of reserved stock (ignore_reserved_stock=False).
-		rows = get_batch_qty(
-			item_code=item_code,
-			warehouse=warehouse,
-			posting_date=posting_date or nowdate(),
-			ignore_reserved_stock=False,
-		)
+		try:
+			rows = get_batch_qty(
+				item_code=item_code,
+				warehouse=warehouse,
+				posting_date=p_date,
+				posting_time=p_time,
+				posting_datetime=p_dt,
+				ignore_reserved_stock=False,
+			)
+		except Exception as exc:
+			if _is_permission_error(exc):
+				raise
+			raise StockLookupError(
+				f"Stock lookup failed while listing batches for {item_code} in {warehouse}: {exc}"
+			) from exc
 		if not rows:
 			return []
 		if isinstance(rows, (int, float)):
@@ -295,25 +399,57 @@ class FrappeStockBackend:
 		item_code: str,
 		warehouse: str,
 		batch_no: str,
-		posting_date: str | None = None,
+		posting_date: Any = None,
+		posting_time: Any = None,
 	) -> float:
 		from erpnext.stock.doctype.batch.batch import get_batch_qty
-		from frappe.utils import nowdate
 
-		return _to_float(
-			get_batch_qty(
-				batch_no=batch_no,
-				warehouse=warehouse,
-				item_code=item_code,
-				posting_date=posting_date or nowdate(),
-				ignore_reserved_stock=False,
+		p_date, p_time, p_dt = get_stock_snapshot_datetime(posting_date, posting_time)
+		try:
+			return _to_float(
+				get_batch_qty(
+					batch_no=batch_no,
+					warehouse=warehouse,
+					item_code=item_code,
+					posting_date=p_date,
+					posting_time=p_time,
+					posting_datetime=p_dt,
+					ignore_reserved_stock=False,
+				)
 			)
-		)
+		except Exception as exc:
+			if _is_permission_error(exc):
+				raise
+			raise StockLookupError(
+				f"Stock lookup failed for batch {batch_no} ({item_code} in {warehouse}): {exc}"
+			) from exc
 
-	def get_stock_balance(self, *, item_code: str, warehouse: str) -> float:
+	def get_stock_balance(
+		self,
+		*,
+		item_code: str,
+		warehouse: str,
+		posting_date: Any = None,
+		posting_time: Any = None,
+	) -> float:
 		from erpnext.stock.utils import get_stock_balance
 
-		return _to_float(get_stock_balance(item_code=item_code, warehouse=warehouse))
+		p_date, p_time, _p_dt = get_stock_snapshot_datetime(posting_date, posting_time)
+		try:
+			return _to_float(
+				get_stock_balance(
+					item_code=item_code,
+					warehouse=warehouse,
+					posting_date=p_date,
+					posting_time=p_time,
+				)
+			)
+		except Exception as exc:
+			if _is_permission_error(exc):
+				raise
+			raise StockLookupError(
+				f"Stock balance lookup failed for {item_code} in {warehouse}: {exc}"
+			) from exc
 
 	def get_incoming_rate(
 		self,
@@ -322,23 +458,33 @@ class FrappeStockBackend:
 		warehouse: str,
 		batch_no: str,
 		company: str,
-		posting_date: str | None = None,
+		posting_date: Any = None,
+		posting_time: Any = None,
 	) -> float | None:
 		import frappe
 		from erpnext.stock.utils import get_incoming_rate
-		from frappe.utils import nowdate
 
+		p_date, p_time, p_dt = get_stock_snapshot_datetime(posting_date, posting_time)
 		args = frappe._dict(
 			{
 				"item_code": item_code,
 				"warehouse": warehouse,
-				"posting_date": posting_date or nowdate(),
+				"posting_date": p_date,
+				"posting_time": p_time,
+				"posting_datetime": p_dt,
 				"qty": -1,
 				"company": company,
 				"batch_no": batch_no,
 			}
 		)
-		rate = get_incoming_rate(args, raise_error_if_no_rate=False)
+		try:
+			rate = get_incoming_rate(args, raise_error_if_no_rate=False)
+		except Exception as exc:
+			if _is_permission_error(exc):
+				raise
+			raise StockLookupError(
+				f"Valuation lookup failed for batch {batch_no} ({item_code} in {warehouse}): {exc}"
+			) from exc
 		rate_f = _to_float(rate, 0.0)
 		return rate_f if rate_f > 0 else None
 
@@ -552,7 +698,8 @@ def _resolve_valuation(
 	company: str,
 	currency: str,
 	stock_uom: str,
-	posting_date: str | None = None,
+	posting_date: Any = None,
+	posting_time: Any = None,
 ) -> ValuationEvidence:
 	"""Resolve defensible ERPNext valuation rate without treating buying price lists as valuation."""
 	batch_rate = backend.get_incoming_rate(
@@ -561,6 +708,7 @@ def _resolve_valuation(
 		batch_no=batch_no,
 		company=company,
 		posting_date=posting_date,
+		posting_time=posting_time,
 	)
 	if batch_rate is not None and batch_rate > 0:
 		return ValuationEvidence(
@@ -709,7 +857,8 @@ def suggest_available_sources(
 	backend: StockBackend,
 	include_remnants: bool = True,
 	material_filter: set[str] | None = None,
-	posting_date: str | None = None,
+	posting_date: Any = None,
+	posting_time: Any = None,
 	include_costs: bool | None = None,
 ) -> StockSelectionResult:
 	"""List eligible physical sheets and remnants in configured warehouses for confirmation.
@@ -720,7 +869,9 @@ def suggest_available_sources(
 	allow_costs = backend.can_view_costs() if include_costs is None else (include_costs and backend.can_view_costs())
 	warehouses = backend.get_configured_warehouses()
 	currency = backend.get_company_currency(company)
-	today_date = _parse_date(posting_date or backend.today()) or datetime.date.today()
+	p_date, p_time, _p_dt = get_stock_snapshot_datetime(posting_date or backend.today(), posting_time)
+	p_date_iso = p_date.isoformat()
+	today_date = p_date
 
 	warnings: list[str] = []
 	errors: list[str] = []
@@ -775,7 +926,10 @@ def suggest_available_sources(
 
 		stock_uom = str(item.get("stock_uom") or "Nos")
 		batches = backend.list_batches_in_warehouse(
-			item_code=item_code, warehouse=wh, posting_date=posting_date
+			item_code=item_code,
+			warehouse=wh,
+			posting_date=p_date_iso,
+			posting_time=p_time,
 		)
 		for b in batches:
 			batch_no = str(b.get("batch_no") or b.get("name") or "")
@@ -825,7 +979,8 @@ def suggest_available_sources(
 				company=company,
 				currency=currency,
 				stock_uom=stock_uom,
-				posting_date=posting_date,
+				posting_date=p_date_iso,
+				posting_time=p_time,
 			)
 			if valuation.is_estimate:
 				cand_warnings.append("Valuation uses warehouse Bin average (estimate, not batch-specific).")
@@ -888,7 +1043,8 @@ def validate_selected_sources(
 	*,
 	backend: StockBackend,
 	include_remnants: bool = True,
-	posting_date: str | None = None,
+	posting_date: Any = None,
+	posting_time: Any = None,
 	exclude_plan_name: str | None = None,
 ) -> tuple[list[StockCandidate], list[str], list[str]]:
 	"""Validate explicitly selected physical sheet/remnant rows against live ERPNext stock.
@@ -898,7 +1054,9 @@ def validate_selected_sources(
 	job_name, company = require_saved_draft_job(cutting_job)
 	_ = exclude_plan_name
 	currency = backend.get_company_currency(company)
-	today_date = _parse_date(posting_date or backend.today()) or datetime.date.today()
+	p_date, p_time, _p_dt = get_stock_snapshot_datetime(posting_date or backend.today(), posting_time)
+	p_date_iso = p_date.isoformat()
+	today_date = p_date
 	commitments = backend.get_existing_commitments(exclude_cutting_job=job_name, company=company)
 	conflict_map = _group_conflicts(commitments=commitments, backend=backend)
 
@@ -991,7 +1149,11 @@ def validate_selected_sources(
 			continue
 
 		phys_qty = backend.get_batch_qty(
-			item_code=item_code, warehouse=warehouse, batch_no=batch_no, posting_date=posting_date
+			item_code=item_code,
+			warehouse=warehouse,
+			batch_no=batch_no,
+			posting_date=p_date_iso,
+			posting_time=p_time,
 		)
 		if phys_qty <= 0:
 			errors.append(
@@ -1043,7 +1205,8 @@ def validate_selected_sources(
 			company=company,
 			currency=currency,
 			stock_uom=stock_uom,
-			posting_date=posting_date,
+			posting_date=p_date_iso,
+			posting_time=p_time,
 		)
 		validated.append(
 			StockCandidate(
@@ -1084,7 +1247,8 @@ def build_authoritative_inputs(
 	provider: str,
 	request_id: str | None = None,
 	total_time_budget_sec: float | None = None,
-	posting_date: str | None = None,
+	posting_date: Any = None,
+	posting_time: Any = None,
 ) -> tuple[list[OptimizationInput], list[str], list[str]]:
 	"""Build authoritative material-grouped OptimizationInputs from persisted draft job + live stock.
 
@@ -1102,6 +1266,7 @@ def build_authoritative_inputs(
 		backend=backend,
 		include_remnants=constraints.include_remnants,
 		posting_date=posting_date,
+		posting_time=posting_time,
 	)
 	if errors:
 		return [], errors, warnings
