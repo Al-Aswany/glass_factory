@@ -7,15 +7,22 @@ from frappe.model.document import Document
 from frappe.utils import cint, flt
 
 from glass_factory.glass_factory.authorization import require_doc_permission, require_stock_movement_authority
+from glass_factory.glass_factory.cutting_execution import (
+	accepted_cut_wip_qty_by_so_item,
+	allocated_processing_qty_by_so_item,
+	is_whole_positive_int,
+)
 from glass_factory.glass_factory.selling_uom import sales_order_item_pieces
 from glass_factory.glass_factory.settings_validation import assert_operating_company
 from glass_factory.glass_factory.stock_movements import (
+	CUTTING_FLOW,
 	PROCESSING_FLOW,
 	assert_job_cancel_allowed,
 	clear_cancelled_link,
 	guard_linked_movement,
 	lock_job,
 	mark_posted_after_submit,
+	output_qty_by_sales_order_item,
 )
 from glass_factory.glass_factory.stock_posting import build_processing_repack
 
@@ -214,6 +221,8 @@ class GlassProcessingJob(Document):
 		for row in self.outputs:
 			if flt(row.qty) <= 0:
 				frappe.throw(f"Output row {row.idx}: quantity must be greater than zero.")
+			if not is_whole_positive_int(row.qty):
+				frappe.throw(f"Output row {row.idx}: physical glass piece quantity ({row.qty}) must be a positive whole integer.")
 			so_item = frappe.db.get_value(
 				"Sales Order Item",
 				row.sales_order_item,
@@ -233,11 +242,43 @@ class GlassProcessingJob(Document):
 		for row in self.inputs:
 			if flt(row.qty) <= 0:
 				frappe.throw(f"Input row {row.idx}: quantity must be greater than zero.")
+			if not is_whole_positive_int(row.qty):
+				frappe.throw(f"Input row {row.idx}: physical glass piece quantity ({row.qty}) must be a positive whole integer.")
 			input_by_so_item[row.sales_order_item] = input_by_so_item.get(row.sales_order_item, 0) + flt(row.qty)
 
 		for so_item, output_qty in output_by_so_item.items():
 			if output_qty > input_by_so_item.get(so_item, 0):
 				frappe.throw(f"Output quantity for Sales Order Item {so_item} exceeds Cut WIP input quantity.")
+
+		if self.cutting_job and frappe.db.exists("Cutting Job", self.cutting_job):
+			cj = frappe.get_doc("Cutting Job", self.cutting_job)
+			accepted_map = accepted_cut_wip_qty_by_so_item(cj)
+			other_alloc_map = allocated_processing_qty_by_so_item(
+				self.cutting_job,
+				exclude_processing_job=self.name,
+			)
+			posted_map = output_qty_by_sales_order_item(
+				flow=CUTTING_FLOW,
+				cutting_job=self.cutting_job,
+				job=cj,
+			)
+			for so_item, cur_qty in input_by_so_item.items():
+				if not so_item:
+					continue
+				accepted_limit = flt(accepted_map.get(so_item, 0.0))
+				other_used = flt(other_alloc_map.get(so_item, 0.0))
+				if other_used + cur_qty > accepted_limit + 1e-6:
+					frappe.throw(
+						f"Input quantity for Sales Order Item {so_item} ({other_used + cur_qty:g}) exceeds "
+						f"accepted Cut WIP quantity ({accepted_limit:g}) on Cutting Job {self.cutting_job}."
+					)
+				if posted_map and so_item in posted_map:
+					posted_limit = flt(posted_map.get(so_item, 0.0))
+					if other_used + cur_qty > posted_limit + 1e-6:
+						frappe.throw(
+							f"Input quantity for Sales Order Item {so_item} ({other_used + cur_qty:g}) exceeds "
+							f"posted Cut WIP quantity ({posted_limit:g}) from Repack #1."
+						)
 
 	def _validate_operations_completed(self):
 		for row in self.operations:
