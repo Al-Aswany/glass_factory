@@ -395,7 +395,9 @@ def _validate_raw_sheet_defaults(settings) -> list[str]:
 	width_empty = _is_empty_setting_dim(raw_width)
 
 	if length_empty and width_empty:
-		settings.default_sheet_area_m2 = 0.0
+		existing_area = settings.get("default_sheet_area_m2")
+		if not _is_empty_setting_dim(existing_area) and flt(existing_area) != 0.0:
+			settings.default_sheet_area_m2 = 0.0
 		return []
 
 	# Frappe Desk normalizes untouched optional Float fields on Single DocTypes to 0 / 0.0.
@@ -678,7 +680,6 @@ def _validate_default_waste_percent(settings) -> list[str]:
 	"""Validate Default Waste % strictly in [0, 100)."""
 	raw_value = settings.get("default_waste_percent")
 	if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
-		settings.default_waste_percent = 0.0
 		return []
 	if isinstance(raw_value, bool):
 		return ["Default Waste % must be a finite percentage >= 0 and < 100."]

@@ -63,6 +63,70 @@ def item_area_from_code_or_doc(item_code: str | None, cache: dict[str, float] | 
 	return area
 
 
+def is_missing_qty(value: Any) -> bool:
+	"""Return True only for None or blank strings; preserve explicit numeric zero (0 / 0.0 / '0')."""
+	return value is None or (isinstance(value, str) and not value.strip())
+
+
+def resolve_piece_quantities(piece: Any) -> dict[str, float | None]:
+	"""Resolve Cutting Job Piece quantities while distinguishing missing values from explicit 0."""
+	raw_req = piece.get("qty_required")
+	raw_assigned = piece.get("qty_assigned")
+	raw_cut = piece.get("qty_cut")
+
+	qty_required = 0.0 if is_missing_qty(raw_req) else flt(raw_req)
+	qty_assigned = qty_required if is_missing_qty(raw_assigned) else flt(raw_assigned)
+	qty_cut_explicit = None if is_missing_qty(raw_cut) else flt(raw_cut)
+	qty_planned = qty_assigned if qty_assigned > 0 else qty_required
+	qty_actual_or_fallback = (
+		qty_cut_explicit
+		if qty_cut_explicit is not None
+		else (qty_assigned if not is_missing_qty(raw_assigned) else qty_required)
+	)
+	return {
+		"qty_required": qty_required,
+		"qty_assigned": qty_assigned,
+		"qty_cut_explicit": qty_cut_explicit,
+		"qty_planned": qty_planned,
+		"qty_actual_or_fallback": qty_actual_or_fallback,
+	}
+
+
+def is_demand_only_planning_draft(cutting_job: Any) -> bool:
+	"""Return True ONLY for an unposted, source-less pre-planning draft with zero physical output.
+
+	Strict material validation remains active whenever source sheets exist, physical output
+	exists, a plan is applied, a stock/processing link exists, or docstatus != 0.
+	"""
+	if int(cutting_job.get("docstatus") or 0) != 0:
+		return False
+	if cutting_job.get("source_sheets"):
+		return False
+	if cutting_job.get("applied_cutting_plan"):
+		return False
+	if str(cutting_job.get("optimization_status") or "Not Exported") == "Imported":
+		return False
+	if (
+		cutting_job.get("optimization_used_sheets")
+		or cutting_job.get("optimization_placed_pieces")
+		or cutting_job.get("optimization_remnants")
+	):
+		return False
+	if flt(cutting_job.get("optimization_waste_area_m2")) > 0:
+		return False
+	if flt(cutting_job.get("posted_scrap_area_m2")) > 0:
+		return False
+	if cutting_job.get("linked_stock_entry") or cutting_job.get("linked_processing_job"):
+		return False
+	if str(cutting_job.get("status") or "Draft") not in ("Draft", "Planned", ""):
+		return False
+	for piece in cutting_job.get("pieces") or []:
+		raw_cut = piece.get("qty_cut")
+		if not is_missing_qty(raw_cut) and flt(raw_cut) > 0:
+			return False
+	return True
+
+
 def compute_cutting_job_area_balance(
 	cutting_job,
 	*,
@@ -80,7 +144,7 @@ def compute_cutting_job_area_balance(
 		unit_area = calculate_sheet_area_m2(length_mm, width_mm)
 		if unit_area <= 0 and src.get("item_code"):
 			unit_area = item_area_from_code_or_doc(src.get("item_code"), area_cache)
-		qty = flt(src.get("qty_consumed")) if src.get("qty_consumed") is not None else 1.0
+		qty = 1.0 if is_missing_qty(src.get("qty_consumed")) else flt(src.get("qty_consumed"))
 		raw_area += unit_area * qty
 
 		rem_qty = flt(src.get("remnant_qty"))
@@ -92,23 +156,34 @@ def compute_cutting_job_area_balance(
 
 		entered_scrap += flt(src.get("scrap_qty"))
 
-	produced_area = 0.0
+	required_area = 0.0
+	assigned_area = 0.0
+	planned_area = 0.0
+	actual_produced_area = 0.0
 	for p in cutting_job.get("pieces") or []:
-		p_qty = (
-			flt(p.get("qty_cut"))
-			if p.get("qty_cut") not in (None, 0, "")
-			else flt(p.get("qty_assigned") if p.get("qty_assigned") not in (None, 0, "") else p.get("qty_required"))
-		)
+		qtys = resolve_piece_quantities(p)
 		unit_p = calculate_sheet_area_m2(p.get("length_mm"), p.get("width_mm")) or flt(p.get("area_m2"))
 		if unit_p > 0:
-			produced_area += unit_p * p_qty
+			required_area += unit_p * flt(qtys["qty_required"])
+			assigned_area += unit_p * flt(qtys["qty_assigned"])
+			planned_area += unit_p * flt(qtys["qty_planned"])
+			actual_produced_area += unit_p * flt(qtys["qty_actual_or_fallback"])
 		else:
-			produced_area += flt(p.get("total_area_m2"))
+			fallback_total = flt(p.get("total_area_m2"))
+			req = flt(qtys["qty_required"])
+			required_area += fallback_total
+			if req > 0:
+				assigned_area += fallback_total * (flt(qtys["qty_assigned"]) / req)
+				planned_area += fallback_total * (flt(qtys["qty_planned"]) / req)
+				actual_produced_area += fallback_total * (flt(qtys["qty_actual_or_fallback"]) / req)
+			elif flt(qtys["qty_actual_or_fallback"]) > 0:
+				actual_produced_area += fallback_total
 
 	opt_active = (
 		cutting_job.get("optimization_status") == "Imported"
 		and bool(cutting_job.get("optimization_used_sheets"))
 	)
+	opt_placed_area = 0.0
 	if opt_active:
 		# When an OPT-2 or optimizer plan is active, count reusable remnants from optimization_remnants
 		# and waste from optimization_waste_area_m2 without modifying protected stock_posting.py.
@@ -117,8 +192,43 @@ def compute_cutting_job_area_balance(
 			r_qty = flt(rem.get("qty"))
 			if r_qty > 0:
 				opt_rem_area += calculate_sheet_area_m2(rem.get("length_mm"), rem.get("width_mm")) * r_qty
+		for pl in cutting_job.get("optimization_placed_pieces") or []:
+			pl_qty = flt(pl.get("qty"))
+			if pl_qty > 0:
+				opt_placed_area += calculate_sheet_area_m2(pl.get("length_mm"), pl.get("width_mm")) * pl_qty
 		remnant_area = opt_rem_area
 		entered_scrap = flt(cutting_job.get("optimization_waste_area_m2"))
+
+	required_area = flt(required_area, 6)
+	assigned_area = flt(assigned_area, 6)
+	actual_produced_area = flt(actual_produced_area, 6)
+	planned_area = flt(opt_placed_area, 6) if (opt_active and opt_placed_area > 0) else flt(planned_area, 6)
+
+	if is_demand_only_planning_draft(cutting_job):
+		return {
+			"total_raw_area_m2": 0.0,
+			"total_required_area_m2": required_area,
+			"total_assigned_area_m2": assigned_area,
+			"total_planned_area_m2": planned_area,
+			"actual_produced_area_m2": 0.0,
+			"total_produced_area_m2": 0.0,
+			"total_remnant_area_m2": 0.0,
+			"calculated_waste_area_m2": 0.0,
+			"entered_scrap_area_m2": 0.0,
+			"effective_scrap_area_m2": 0.0,
+			"area_reconciliation_diff_m2": 0.0,
+			"area_balance_status": "Planning Draft",
+			"is_demand_only_draft": True,
+		}
+
+	if opt_active:
+		produced_area = (
+			actual_produced_area
+			if actual_produced_area > 0
+			else (flt(opt_placed_area, 6) if opt_placed_area > 0 else planned_area)
+		)
+	else:
+		produced_area = actual_produced_area
 
 	raw_area = flt(raw_area, 6)
 	produced_area = flt(produced_area, 6)
@@ -138,6 +248,10 @@ def compute_cutting_job_area_balance(
 
 	return {
 		"total_raw_area_m2": raw_area,
+		"total_required_area_m2": required_area,
+		"total_assigned_area_m2": assigned_area,
+		"total_planned_area_m2": planned_area,
+		"actual_produced_area_m2": actual_produced_area,
 		"total_produced_area_m2": produced_area,
 		"total_remnant_area_m2": remnant_area,
 		"calculated_waste_area_m2": max(calc_waste, 0.0) if -AREA_BALANCE_TOLERANCE_M2 <= calc_waste < 0 else calc_waste,
@@ -145,6 +259,7 @@ def compute_cutting_job_area_balance(
 		"effective_scrap_area_m2": effective_scrap,
 		"area_reconciliation_diff_m2": diff,
 		"area_balance_status": status,
+		"is_demand_only_draft": False,
 	}
 
 

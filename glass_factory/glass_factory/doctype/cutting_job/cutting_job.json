@@ -18,6 +18,7 @@
   "source_sheets",
   "section_area_reconciliation",
   "total_raw_area_m2",
+  "total_required_area_m2",
   "total_produced_area_m2",
   "total_remnant_area_m2",
   "column_break_area_rec",
@@ -45,6 +46,7 @@
   "cutting_plan_utilization_pct",
   "cutting_plan_fingerprint",
   "applied_rows_digest",
+  "gf_reconciled_sources_snapshot_json",
   "section_optimization_results",
   "optimization_used_sheets",
   "optimization_placed_pieces",
@@ -132,6 +134,14 @@
    "fieldname": "total_raw_area_m2",
    "fieldtype": "Float",
    "label": "Raw Input Area (m²)",
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "total_required_area_m2",
+   "fieldtype": "Float",
+   "label": "Required Piece Area (m²)",
    "precision": "6",
    "read_only": 1
   },
@@ -351,6 +361,16 @@
    "read_only": 1
   },
   {
+   "allow_on_submit": 1,
+   "fieldname": "gf_reconciled_sources_snapshot_json",
+   "fieldtype": "Long Text",
+   "hidden": 1,
+   "label": "Reconciled Sources Snapshot",
+   "no_copy": 1,
+   "print_hide": 1,
+   "read_only": 1
+  },
+  {
    "collapsed": 1,
    "collapsible": 1,
    "fieldname": "section_optimization_results",
@@ -434,7 +454,7 @@
   }
  ],
  "is_submittable": 1,
- "modified": "2026-12-27 18:00:00.000000",
+ "modified": "2026-12-29 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Glass Factory",
  "name": "Cutting Job",

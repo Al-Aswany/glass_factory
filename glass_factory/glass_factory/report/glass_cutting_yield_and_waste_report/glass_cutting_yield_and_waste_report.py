@@ -208,6 +208,7 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 	sources = _source_sheets_by_job(job_names)
 	pieces = _pieces_by_job(job_names)
 	opt_used_sheets = _opt_used_sheets_by_job(job_names)
+	opt_placed_pieces = _opt_placed_pieces_by_job(job_names)
 	opt_remnants = _opt_remnants_by_job(job_names)
 	posted_se_by_job = _submitted_cutting_se_details(job_names)
 	wip_wh = _wip_warehouse()
@@ -272,6 +273,17 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 			else:
 				finished_area += flt(p.get("total_area_m2"))
 			qty_produced += p_qty
+
+		# When an OPT-2 plan is applied onto an unposted draft with qty_cut=0, use
+		# optimization_placed_pieces so the report reconciles consistently with Cutting Job.
+		placed_rows = opt_placed_pieces.get(job_name, [])
+		if optimizer_active and finished_area <= 0 and placed_rows:
+			for pl in placed_rows:
+				pl_qty = flt(pl.get("qty"))
+				if pl_qty <= 0:
+					continue
+				finished_area += calculate_sheet_area_m2(pl.get("length_mm"), pl.get("width_mm")) * pl_qty
+				qty_produced += pl_qty
 
 		# Authoritative remnant area:
 		# 1. Submitted non-cancelled Repack #1 remnant rows (if posted)
@@ -428,6 +440,20 @@ def _opt_used_sheets_by_job(job_names: List[str]) -> Dict[str, List[Dict]]:
 		.run(as_dict=True)
 	)
 	out: Dict[str, List[Dict]] = {}
+	for r in rows:
+		out.setdefault(r["job_name"], []).append(r)
+	return out
+
+
+def _opt_placed_pieces_by_job(job_names: list[str]) -> dict[str, list[dict]]:
+	child = DocType("Cutting Job Optimization Placed Piece")
+	rows = (
+		frappe.qb.from_(child)
+		.select(child.parent.as_("job_name"), child.length_mm, child.width_mm, child.qty)
+		.where(child.parent.isin(job_names))
+		.run(as_dict=True)
+	)
+	out: dict[str, list[dict]] = {}
 	for r in rows:
 		out.setdefault(r["job_name"], []).append(r)
 	return out
