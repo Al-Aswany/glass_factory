@@ -18,7 +18,9 @@ from frappe.utils import cint, flt
 from glass_factory.glass_factory.cutting_area import (
 	AREA_BALANCE_TOLERANCE_M2,
 	classify_area_reconciliation,
+	is_missing_qty,
 	item_area_from_code_or_doc,
+	stock_row_effective_qty,
 )
 from glass_factory.glass_factory.item_resolver import calculate_sheet_area_m2
 from glass_factory.glass_factory.report.report_utils import (
@@ -40,39 +42,45 @@ def execute(filters=None):
 	show_costs = can_view_costs()
 	columns = _columns(show_costs=show_costs)
 	data = _data(filters, show_costs=show_costs)
+	# Aggregate factory performance KPIs strictly from CONFIRMED/LEGACY posted rows (never unconfirmed plans!)
+	kpi_rows = [
+		r
+		for r in data
+		if flt(r.get("raw_area_m2")) > 0
+		and str(r.get("metric_basis") or "") in ("Posted Actual", "Confirmed Execution", "Legacy Posted", "Legacy")
+	]
 	field_map = {
 		"raw_area_m2": "Total Raw Input Area (m²)",
-		"finished_area_m2": "Total Produced Area (m²)",
-		"remnant_area_m2": "Total Reusable Remnant Area (m²)",
-		"waste_area_m2": "Total Actual Waste Area (m²)",
+		"finished_area_m2": "Total Actual Accepted Area (m²)",
+		"remnant_area_m2": "Total Actual Recovered Remnant Area (m²)",
+		"waste_area_m2": "Total Irrecoverable Waste (m²)",
 	}
 	if show_costs:
 		field_map["total_scrap_cost"] = "Total Scrap Cost"
 	summary = totals_summary(
-		data,
+		kpi_rows if kpi_rows else [],
 		field_map=field_map,
 	)
-	valid_rows = [r for r in data if flt(r.get("raw_area_m2")) > 0]
-	if valid_rows:
-		total_raw = sum(flt(r.get("raw_area_m2")) for r in valid_rows)
-		total_finished = sum(flt(r.get("finished_area_m2")) for r in valid_rows)
-		total_remnant = sum(flt(r.get("remnant_area_m2")) for r in valid_rows)
-		total_waste = sum(flt(r.get("waste_area_m2")) for r in valid_rows)
+	if kpi_rows:
+		total_raw = sum(flt(r.get("raw_area_m2")) for r in kpi_rows)
+		total_finished = sum(flt(r.get("finished_area_m2")) for r in kpi_rows)
+		total_remnant = sum(flt(r.get("remnant_area_m2")) for r in kpi_rows)
+		total_waste = sum(flt(r.get("waste_area_m2")) for r in kpi_rows)
 		summary.extend([
 			{
-				"label": _("Production Yield %"),
+				"label": _("Finished Piece Yield %"),
 				"value": f"{pct(total_finished, total_raw):.2f}%",
 				"indicator": "Green",
 				"datatype": "Data",
 			},
 			{
-				"label": _("Total Utilization %"),
-				"value": f"{pct(total_finished + total_remnant, total_raw):.2f}%",
+				"label": _("Reusable Remnant Recovery %"),
+				"value": f"{pct(total_remnant, total_raw):.2f}%",
 				"indicator": "Blue",
 				"datatype": "Data",
 			},
 			{
-				"label": _("Actual Waste %"),
+				"label": _("Irrecoverable Waste %"),
 				"value": f"{pct(total_waste, total_raw):.2f}%",
 				"indicator": "Orange",
 				"datatype": "Data",
@@ -85,31 +93,45 @@ def _columns(*, show_costs: bool = True) -> List[Dict]:
 	cols = [
 		{"fieldname": "cutting_job", "label": _("Cutting Job"), "fieldtype": "Link",
 		 "options": "Cutting Job", "width": 130},
+		{"fieldname": "execution_status", "label": _("Execution Status"), "fieldtype": "Data", "width": 120},
+		{"fieldname": "metric_basis", "label": _("Metric Basis"), "fieldtype": "Data", "width": 150},
 		{"fieldname": "company", "label": _("Company"), "fieldtype": "Link",
 		 "options": "Company", "width": 110},
 		{"fieldname": "raw_sheet_item", "label": _("Raw Sheet Item"), "fieldtype": "Link",
 		 "options": "Item", "width": 180},
 		{"fieldname": "raw_dimensions", "label": _("Raw Dimensions (mm)"), "fieldtype": "Data", "width": 130},
+		{"fieldname": "qty_planned", "label": _("Planned Qty"), "fieldtype": "Float", "width": 95},
+		{"fieldname": "qty_accepted", "label": _("Accepted Qty"), "fieldtype": "Float", "width": 95},
+		{"fieldname": "qty_broken", "label": _("Broken Qty"), "fieldtype": "Float", "width": 90},
+		{"fieldname": "qty_remaining", "label": _("Remaining Qty"), "fieldtype": "Float", "width": 100},
 		{"fieldname": "raw_area_m2", "label": _("Raw Input Area (m²)"), "fieldtype": "Float",
 		 "precision": 6, "width": 130},
-		{"fieldname": "finished_area_m2", "label": _("Produced Piece Area (m²)"), "fieldtype": "Float",
-		 "precision": 6, "width": 145},
-		{"fieldname": "remnant_area_m2", "label": _("Reusable Remnant Area (m²)"), "fieldtype": "Float",
+		{"fieldname": "finished_area_m2", "label": _("Actual Accepted Area (m²)"), "fieldtype": "Float",
 		 "precision": 6, "width": 155},
-		{"fieldname": "waste_area_m2", "label": _("Actual Waste Area (m²)"), "fieldtype": "Float",
-		 "precision": 6, "width": 140},
-		{"fieldname": "posted_scrap_m2", "label": _("Posted Scrap (m²)"), "fieldtype": "Float",
+		{"fieldname": "remnant_area_m2", "label": _("Actual Recovered Remnant Area (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 175},
+		{"fieldname": "broken_area_m2", "label": _("Broken Area (m²)"), "fieldtype": "Float",
 		 "precision": 6, "width": 125},
-		{"fieldname": "reconciliation_diff_m2", "label": _("Scrap / Loss Variance (m²)"), "fieldtype": "Float",
+		{"fieldname": "kerf_trim_area_m2", "label": _("Kerf and Trim Area (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 145},
+		{"fieldname": "lost_remnant_area_m2", "label": _("Lost Remnant Area (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 145},
+		{"fieldname": "other_scrap_area_m2", "label": _("Other Scrap Area (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 140},
+		{"fieldname": "waste_area_m2", "label": _("Total Irrecoverable Waste (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 165},
+		{"fieldname": "posted_scrap_m2", "label": _("Posted Scrap Area (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 140},
+		{"fieldname": "reconciliation_diff_m2", "label": _("Rounding Difference (m²)"), "fieldtype": "Float",
 		 "precision": 6, "width": 145},
 	]
 	if show_costs:
 		cols.append({"fieldname": "total_scrap_cost", "label": _("Total Scrap Cost"), "fieldtype": "Currency", "width": 130})
 	cols.extend([
 		{"fieldname": "qty_produced", "label": _("Qty Produced"), "fieldtype": "Float", "width": 95},
-		{"fieldname": "production_yield_percent", "label": _("Production Yield %"), "fieldtype": "Percent", "width": 120},
-		{"fieldname": "remnant_percent", "label": _("Reusable Remnant %"), "fieldtype": "Percent", "width": 125},
-		{"fieldname": "waste_percent", "label": _("Actual Waste %"), "fieldtype": "Percent", "width": 110},
+		{"fieldname": "production_yield_percent", "label": _("Finished Piece Yield %"), "fieldtype": "Percent", "width": 140},
+		{"fieldname": "remnant_percent", "label": _("Reusable Remnant Recovery %"), "fieldtype": "Percent", "width": 160},
+		{"fieldname": "waste_percent", "label": _("Irrecoverable Waste %"), "fieldtype": "Percent", "width": 135},
 		{"fieldname": "utilization_percent", "label": _("Total Material Utilization %"), "fieldtype": "Percent", "width": 150},
 		{"fieldname": "area_balance_status", "label": _("Area Balance"), "fieldtype": "Data", "width": 135},
 		{"fieldname": "source_warehouse", "label": _("Source Warehouse"), "fieldtype": "Link",
@@ -180,18 +202,36 @@ def compute_cutting_yield_metrics(
 
 def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 	CJ = DocType("Cutting Job")
+	cj_meta = frappe.get_meta("Cutting Job") if hasattr(frappe, "get_meta") else None
+	select_fields = [
+		CJ.name,
+		CJ.company,
+		CJ.status,
+		CJ.docstatus,
+		CJ.linked_stock_entry,
+		CJ.optimization_status,
+		CJ.optimization_waste_area_m2,
+		CJ.creation,
+	]
+	for opt_field in (
+		"execution_status",
+		"total_planned_qty",
+		"total_actual_cut_qty",
+		"total_broken_qty",
+		"total_remaining_qty",
+		"total_actual_cut_area_m2",
+		"total_broken_area_m2",
+		"total_actual_remnant_area_m2",
+		"total_kerf_trim_waste_m2",
+		"total_lost_remnant_area_m2",
+		"total_other_scrap_area_m2",
+		"total_irrecoverable_waste_m2",
+	):
+		if cj_meta is None or cj_meta.has_field(opt_field):
+			select_fields.append(getattr(CJ, opt_field))
 	query = (
 		frappe.qb.from_(CJ)
-		.select(
-			CJ.name,
-			CJ.company,
-			CJ.status,
-			CJ.docstatus,
-			CJ.linked_stock_entry,
-			CJ.optimization_status,
-			CJ.optimization_waste_area_m2,
-			CJ.creation,
-		)
+		.select(*select_fields)
 		.where(CJ.docstatus < 2)
 		.where(CJ.status != "Cancelled")
 	)
@@ -299,7 +339,7 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 			)
 			posted_scrap = flt(
 				sum(
-					flt(row.get("transfer_qty")) or flt(row.get("qty"))
+					stock_row_effective_qty(row)
 					for row in se_details
 					if row.get("gf_source_item_role") == "Scrap" and row.get("t_warehouse")
 				),
@@ -323,14 +363,78 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 				remnant_area += rem_unit_area * rem_qty
 			posted_scrap = flt(sum(flt(src.get("scrap_qty")) for src in source_rows), 6)
 
-		metrics = compute_cutting_yield_metrics(
-			raw_area_m2=raw_area,
-			finished_area_m2=finished_area,
-			remnant_area_m2=remnant_area,
-			posted_scrap_m2=posted_scrap,
-			optimizer_active=optimizer_active,
-			optimization_waste_area_m2=flt(job.get("optimization_waste_area_m2")) if optimizer_active else None,
-		)
+		exec_status = str(job.get("execution_status") or "").strip()
+		if not exec_status:
+			exec_status = "Legacy" if cint(job.get("docstatus")) == 1 else "Not Started"
+
+		is_confirmed = exec_status == "Confirmed"
+		is_legacy = exec_status == "Legacy"
+
+		if is_confirmed:
+			metric_basis = "Posted Actual" if se_details is not None else "Confirmed Execution"
+			qty_planned = flt(job.get("total_planned_qty"))
+			qty_accepted = flt(job.get("total_actual_cut_qty"))
+			qty_broken: Optional[float] = flt(job.get("total_broken_qty"))
+			qty_remaining = flt(job.get("total_remaining_qty"))
+			finished_area = flt(job.get("total_actual_cut_area_m2"), 6)
+			remnant_area = flt(job.get("total_actual_remnant_area_m2"), 6)
+			broken_area: Optional[float] = flt(job.get("total_broken_area_m2"), 6)
+			kerf_trim_area: Optional[float] = flt(job.get("total_kerf_trim_waste_m2"), 6)
+			lost_remnant_area: Optional[float] = flt(job.get("total_lost_remnant_area_m2"), 6)
+			other_scrap_area: Optional[float] = flt(job.get("total_other_scrap_area_m2"), 6)
+			irrecoverable_waste = flt(job.get("total_irrecoverable_waste_m2"), 6)
+			qty_produced = qty_accepted
+			metrics = compute_cutting_yield_metrics(
+				raw_area_m2=raw_area,
+				finished_area_m2=finished_area,
+				remnant_area_m2=remnant_area,
+				posted_scrap_m2=posted_scrap,
+				optimizer_active=True,
+				optimization_waste_area_m2=irrecoverable_waste,
+			)
+		elif is_legacy:
+			metric_basis = "Legacy Posted" if se_details is not None else "Legacy"
+			qty_planned = sum(
+				flt(p.get("qty_assigned") if not is_missing_qty(p.get("qty_assigned")) else p.get("qty_required"))
+				for p in piece_rows
+			)
+			qty_accepted = qty_produced
+			# Never fabricate zero historical breakage where it was never captured!
+			qty_broken = None
+			qty_remaining = max(0.0, flt(qty_planned - qty_accepted, 6))
+			broken_area = None
+			kerf_trim_area = None
+			lost_remnant_area = None
+			other_scrap_area = None
+			metrics = compute_cutting_yield_metrics(
+				raw_area_m2=raw_area,
+				finished_area_m2=finished_area,
+				remnant_area_m2=remnant_area,
+				posted_scrap_m2=posted_scrap,
+				optimizer_active=optimizer_active,
+				optimization_waste_area_m2=flt(job.get("optimization_waste_area_m2")) if optimizer_active else None,
+			)
+		else:
+			metric_basis = "In Progress (Unconfirmed)" if exec_status == "In Progress" else "Planned (Unconfirmed)"
+			qty_planned = sum(
+				flt(p.get("qty_assigned") if not is_missing_qty(p.get("qty_assigned")) else p.get("qty_required"))
+				for p in piece_rows
+			)
+			qty_accepted = sum(0.0 if is_missing_qty(p.get("qty_cut")) else flt(p.get("qty_cut")) for p in piece_rows)
+			qty_broken = sum(0.0 if is_missing_qty(p.get("qty_broken")) else flt(p.get("qty_broken")) for p in piece_rows) if exec_status == "In Progress" else None
+			qty_remaining = max(0.0, flt(qty_planned - qty_accepted, 6))
+			broken_area = flt(job.get("total_broken_area_m2"), 6) if exec_status == "In Progress" else None
+			kerf_trim_area = flt(job.get("total_kerf_trim_waste_m2"), 6) if exec_status == "In Progress" else None
+			lost_remnant_area = flt(job.get("total_lost_remnant_area_m2"), 6) if exec_status == "In Progress" else None
+			other_scrap_area = flt(job.get("total_other_scrap_area_m2"), 6) if exec_status == "In Progress" else None
+			metrics = compute_cutting_yield_metrics(
+				raw_area_m2=raw_area,
+				finished_area_m2=finished_area,
+				remnant_area_m2=remnant_area,
+				posted_scrap_m2=posted_scrap,
+				optimizer_active=optimizer_active,
+				optimization_waste_area_m2=flt(job.get("optimization_waste_area_m2")) if optimizer_active else None,
+			)
 
 		linked_se = job.get("linked_stock_entry") or ""
 		if linked_se and se_docstatus_map.get(linked_se) == 2:
@@ -344,9 +448,19 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 
 		row_out = {
 			"cutting_job": job_name,
+			"execution_status": exec_status,
+			"metric_basis": metric_basis,
 			"company": comp,
 			"raw_sheet_item": raw_item,
 			"raw_dimensions": raw_dims,
+			"qty_planned": flt(qty_planned, 3),
+			"qty_accepted": flt(qty_accepted, 3),
+			"qty_broken": flt(qty_broken, 3) if qty_broken is not None else None,
+			"qty_remaining": flt(qty_remaining, 3),
+			"broken_area_m2": broken_area,
+			"kerf_trim_area_m2": kerf_trim_area,
+			"lost_remnant_area_m2": lost_remnant_area,
+			"other_scrap_area_m2": other_scrap_area,
 			**metrics,
 			"qty_produced": flt(qty_produced, 3),
 			"source_warehouse": source_wh,

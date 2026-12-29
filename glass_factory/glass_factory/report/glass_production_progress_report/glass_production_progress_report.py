@@ -43,9 +43,14 @@ def _columns() -> List[Dict]:
 		{"fieldname": "delivery_note", "label": _("Delivery Note"), "fieldtype": "Link",
 		 "options": "Delivery Note", "width": 130},
 		{"fieldname": "qty_ordered", "label": _("Qty Ordered"), "fieldtype": "Float", "width": 90},
-		{"fieldname": "qty_cut", "label": _("Qty Cut"), "fieldtype": "Float", "width": 80},
+		{"fieldname": "qty_planned", "label": _("Qty Planned"), "fieldtype": "Float", "width": 95},
+		{"fieldname": "qty_cut", "label": _("Accepted Qty"), "fieldtype": "Float", "width": 95},
+		{"fieldname": "qty_broken", "label": _("Broken Qty"), "fieldtype": "Float", "width": 90},
+		{"fieldname": "qty_remaining_demand", "label": _("Remaining Demand"), "fieldtype": "Float", "width": 120},
 		{"fieldname": "qty_processed", "label": _("Qty Processed"), "fieldtype": "Float", "width": 100},
+		{"fieldname": "qty_remaining_processing", "label": _("Remaining Processing"), "fieldtype": "Float", "width": 135},
 		{"fieldname": "qty_delivered", "label": _("Qty Delivered"), "fieldtype": "Float", "width": 100},
+		{"fieldname": "active_cutting_jobs", "label": _("Cutting Jobs"), "fieldtype": "Data", "width": 140},
 		{"fieldname": "current_stage", "label": _("Current Stage"), "fieldtype": "Data", "width": 140},
 		{"fieldname": "company", "label": _("Company"), "fieldtype": "Link",
 		 "options": "Company", "width": 110},
@@ -106,6 +111,28 @@ def build_progress_row(spec: Dict, so_row: Dict | None, filters: Dict | None = N
 	qty_processed = flt((so_row or {}).get("gf_processed_qty"))
 	qty_delivered = flt((so_row or {}).get("gf_delivered_qty"))
 
+	qty_planned = 0.0
+	qty_broken = None
+	qty_remaining_demand = max(0.0, flt(qty_ordered - qty_cut, 6))
+	active_cj_list = ""
+	if so_item_name:
+		try:
+			from glass_factory.glass_factory.cutting_execution import get_sales_order_item_demand_summary
+
+			ds = get_sales_order_item_demand_summary([so_item_name]).get(so_item_name) or {}
+			if ds:
+				qty_planned = flt(ds.get("total_planned_qty"))
+				qty_broken = ds.get("total_broken_qty")
+				qty_remaining_demand = flt(ds.get("remaining_qty"))
+				if ds.get("has_confirmed_execution"):
+					# Confirmed cross-job accepted count is capped at customer order fulfillment
+					# only in remaining display; show actual accepted fulfillment accurately.
+					qty_cut = max(qty_cut, flt(ds.get("total_accepted_qty")))
+				active_cj_list = ", ".join(ds.get("active_cutting_jobs") or [])
+		except Exception:
+			active_cj_list = cutting_job
+	qty_remaining_processing = max(0.0, flt(qty_cut - qty_processed, 6))
+
 	stage = derive_production_stage(
 		quotation=quotation,
 		sales_order=(so_row or {}).get("sales_order") or "",
@@ -132,9 +159,14 @@ def build_progress_row(spec: Dict, so_row: Dict | None, filters: Dict | None = N
 		"processing_stock_entry": processing_se,
 		"delivery_note": delivery_note,
 		"qty_ordered": qty_ordered,
+		"qty_planned": qty_planned,
 		"qty_cut": qty_cut,
+		"qty_broken": qty_broken,
+		"qty_remaining_demand": qty_remaining_demand,
 		"qty_processed": qty_processed,
+		"qty_remaining_processing": qty_remaining_processing,
 		"qty_delivered": qty_delivered,
+		"active_cutting_jobs": active_cj_list or cutting_job,
 		"current_stage": stage,
 		"company": spec.get("company") or (so_row or {}).get("company") or "",
 	}
