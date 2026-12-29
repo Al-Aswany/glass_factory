@@ -8,7 +8,7 @@
  "html": "{% set res = frappe.call('glass_factory.glass_factory.optimization.api.render_cut_map_pack_print_format', cutting_job_name=doc.name) %}{{ res.html }}",
  "idx": 0,
  "line_breaks": 0,
- "modified": "2026-12-28 23:25:00.000000",
+ "modified": "2026-12-29 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Glass Factory",
  "name": "Cutting Job Cut Map Pack",
