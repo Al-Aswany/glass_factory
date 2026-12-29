@@ -165,7 +165,7 @@ def build_cutting_repack(cutting_job):
 	scrap_item_code = get_scrap_item()
 	posted_scrap_total = flt(
 		sum(
-			flt(r.qty)
+			flt(r.get("transfer_qty")) or flt(r.get("qty"))
 			for r in se.items
 			if r.t_warehouse and (r.get("gf_source_item_role") == "Scrap" or r.item_code == scrap_item_code)
 		),
@@ -281,18 +281,21 @@ def _append_optimization_outputs(se, cutting_job, settings) -> None:
 	waste_area_m2 = flt(cutting_job.get("optimization_waste_area_m2"))
 	if waste_area_m2 > 0:
 		scrap_item = get_scrap_item()
-		se.append("items", {
-			"item_code": scrap_item,
-			"gf_cutting_job": cutting_job.name,
-			"t_warehouse": settings.scrap_warehouse,
-			"qty": waste_area_m2,
-			"transfer_qty": waste_area_m2,
-			"uom": _stock_uom(scrap_item),
-			"stock_uom": _stock_uom(scrap_item),
-			"conversion_factor": 1,
-			"is_finished_item": 1,
-			"gf_source_item_role": "Scrap",
-		})
+		scrap_precision = cint(frappe.get_precision("Stock Entry Detail", "qty")) or 3
+		rounded_scrap_qty = round_stock_area_m2(waste_area_m2, scrap_precision)
+		if rounded_scrap_qty > 0:
+			se.append("items", {
+				"item_code": scrap_item,
+				"gf_cutting_job": cutting_job.name,
+				"t_warehouse": settings.scrap_warehouse,
+				"qty": rounded_scrap_qty,
+				"transfer_qty": rounded_scrap_qty,
+				"uom": _stock_uom(scrap_item),
+				"stock_uom": _stock_uom(scrap_item),
+				"conversion_factor": 1,
+				"is_finished_item": 1,
+				"gf_source_item_role": "Scrap",
+			})
 
 
 def build_processing_repack(processing_job):

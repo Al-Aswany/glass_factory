@@ -8,11 +8,24 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import cint, flt
 
+from glass_factory.glass_factory.authorization import (
+	require_doc_permission,
+	require_doctype_permission,
+	require_stock_movement_authority,
+)
 from glass_factory.glass_factory.cutting_area import (
 	AREA_BALANCE_TOLERANCE_M2,
+	AREA_RECONCILIATION_FIELDS,
 	compute_cutting_job_area_balance,
+	compute_historical_cutting_job_area_balance,
+	fetch_submitted_cutting_se_details_for_job,
+	is_demand_only_planning_draft,
+	is_missing_qty,
+	needs_historical_area_reconciliation,
 )
 from glass_factory.glass_factory.item_resolver import get_item_glass_meta, item_role
+from glass_factory.glass_factory.selling_uom import row_pieces, sales_order_item_pieces
+from glass_factory.glass_factory.settings_validation import assert_operating_company, get_raw_warehouse
 from glass_factory.glass_factory.spec_production import (
 	build_cutting_piece_from_so_item,
 	build_processing_input_row,
@@ -23,13 +36,6 @@ from glass_factory.glass_factory.spec_production import (
 	resolve_processing_job_customer,
 	sales_order_has_glass_production_items,
 )
-from glass_factory.glass_factory.authorization import (
-	require_doc_permission,
-	require_doctype_permission,
-	require_stock_movement_authority,
-)
-from glass_factory.glass_factory.selling_uom import row_pieces, sales_order_item_pieces
-from glass_factory.glass_factory.settings_validation import assert_operating_company, get_raw_warehouse
 from glass_factory.glass_factory.stock_movements import (
 	CUTTING_FLOW,
 	assert_job_cancel_allowed,
@@ -43,6 +49,24 @@ from glass_factory.glass_factory.stock_posting import build_cutting_repack
 
 
 class CuttingJob(Document):
+	def onload(self):
+		# Hydrate read-only display values for historical submitted jobs without writing to DB.
+		if needs_historical_area_reconciliation(self):
+			se_details = fetch_submitted_cutting_se_details_for_job(self.name)
+			bal = compute_historical_cutting_job_area_balance(self, se_details=se_details)
+			for fieldname in AREA_RECONCILIATION_FIELDS:
+				if self.meta.has_field(fieldname):
+					self.set(fieldname, bal[fieldname])
+			sheets = self.get("source_sheets") or []
+			if (
+				len(sheets) == 1
+				and flt(bal.get("calculated_waste_area_m2")) > 0
+				and flt(sheets[0].get("calculated_waste_area_m2")) == 0
+				and hasattr(sheets[0], "meta")
+				and sheets[0].meta.has_field("calculated_waste_area_m2")
+			):
+				sheets[0].calculated_waste_area_m2 = bal["calculated_waste_area_m2"]
+
 	def before_insert(self):
 		if self.get("amended_from"):
 			self.status = "Planned" if self.get("pieces") else "Draft"
@@ -50,6 +74,21 @@ class CuttingJob(Document):
 			self.linked_processing_job = None
 			self.posted_scrap_area_m2 = 0
 			self.area_reconciliation_diff_m2 = 0
+			# Clear transient OPT-2 references on amend so the new job starts clean.
+			for fieldname in (
+				"current_optimization_run",
+				"active_cutting_plan",
+				"applied_cutting_plan",
+				"applied_plan_revision",
+				"cutting_plan_status",
+				"cutting_plan_fingerprint",
+				"applied_rows_digest",
+				"gf_reconciled_sources_snapshot_json",
+				"cutting_plan_yield_pct",
+				"cutting_plan_utilization_pct",
+			):
+				if self.meta.has_field(fieldname):
+					self.set(fieldname, "None" if fieldname == "cutting_plan_status" else (0 if fieldname in ("applied_plan_revision", "cutting_plan_yield_pct", "cutting_plan_utilization_pct") else None))
 
 	def validate(self):
 		self._validate_sales_orders()
@@ -57,7 +96,27 @@ class CuttingJob(Document):
 		self._validate_pieces()
 		self._validate_assignment_limits()
 		self._validate_source_sheets()
+		self._validate_opt2_integrity()
 		self._sync_area_reconciliation()
+
+	def before_submit(self):
+		if not (self.get("pieces") or []):
+			frappe.throw("Add at least one cutting piece before submitting the Cutting Job.")
+		if not (self.get("source_sheets") or []):
+			frappe.throw("Add at least one source sheet before submitting the Cutting Job.")
+		for row in self.get("pieces") or []:
+			assigned = flt(row.get("qty_required")) if is_missing_qty(row.get("qty_assigned")) else flt(row.get("qty_assigned"))
+			if assigned <= 0:
+				frappe.throw(f"Piece row {row.idx}: assigned quantity must be greater than zero before submission.")
+		self._sync_area_reconciliation()
+		from glass_factory.glass_factory.optimization.lifecycle import assert_cutting_job_handoff_valid
+
+		assert_cutting_job_handoff_valid(self)
+
+	def _validate_opt2_integrity(self):
+		from glass_factory.glass_factory.optimization.lifecycle import validate_cutting_job_opt2_integrity
+
+		validate_cutting_job_opt2_integrity(self, for_handoff=False)
 
 	def before_cancel(self):
 		assert_job_cancel_allowed(self)
@@ -70,8 +129,18 @@ class CuttingJob(Document):
 
 	def _sync_area_reconciliation(self):
 		if not self.get("source_sheets") and not self.get("pieces"):
+			if self.meta.has_field("total_raw_area_m2"):
+				self.total_raw_area_m2 = 0.0
+				self.total_produced_area_m2 = 0.0
+				self.total_remnant_area_m2 = 0.0
+				self.calculated_waste_area_m2 = 0.0
+				self.area_reconciliation_diff_m2 = 0.0
+			if self.meta.has_field("total_required_area_m2"):
+				self.total_required_area_m2 = 0.0
 			return
 		bal = compute_cutting_job_area_balance(self)
+		if self.meta.has_field("total_required_area_m2"):
+			self.total_required_area_m2 = bal["total_required_area_m2"]
 		if self.meta.has_field("total_raw_area_m2"):
 			self.total_raw_area_m2 = bal["total_raw_area_m2"]
 			self.total_produced_area_m2 = bal["total_produced_area_m2"]
@@ -84,12 +153,15 @@ class CuttingJob(Document):
 			else:
 				self.area_reconciliation_diff_m2 = bal["area_reconciliation_diff_m2"]
 
+		if bal.get("is_demand_only_draft"):
+			return
+
 		sheets = self.get("source_sheets") or []
 		if len(sheets) == 1:
 			src = sheets[0]
 			prev_calc = flt(src.get("calculated_waste_area_m2"), 6)
 			new_calc = bal["calculated_waste_area_m2"]
-			if src.meta.has_field("calculated_waste_area_m2"):
+			if hasattr(src, "meta") and src.meta.has_field("calculated_waste_area_m2"):
 				src.calculated_waste_area_m2 = new_calc
 			cur_scrap = flt(src.get("scrap_qty"), 6)
 			scrap_was_auto = (
@@ -106,9 +178,42 @@ class CuttingJob(Document):
 				if self.meta.has_field("area_reconciliation_diff_m2"):
 					self.area_reconciliation_diff_m2 = 0.0
 
+		if not sheets:
+			if (
+				bal["total_produced_area_m2"] > AREA_BALANCE_TOLERANCE_M2
+				or bal["total_remnant_area_m2"] > AREA_BALANCE_TOLERANCE_M2
+				or bal["entered_scrap_area_m2"] > AREA_BALANCE_TOLERANCE_M2
+				or self.get("applied_cutting_plan")
+				or self.get("optimization_status") == "Imported"
+				or cint(self.docstatus) == 1
+			):
+				frappe.throw(
+					f"Area balance error: Produced ({bal['total_produced_area_m2']:.6f} m²) + "
+					f"Remnant ({bal['total_remnant_area_m2']:.6f} m²) exceeds Raw Input "
+					f"({bal['total_raw_area_m2']:.6f} m²)."
+				)
+			return
+
 		if bal["calculated_waste_area_m2"] < -AREA_BALANCE_TOLERANCE_M2:
 			frappe.throw(
 				f"Area balance error: Produced ({bal['total_produced_area_m2']:.6f} m²) + "
+				f"Remnant ({bal['total_remnant_area_m2']:.6f} m²) exceeds Raw Input "
+				f"({bal['total_raw_area_m2']:.6f} m²)."
+			)
+
+		opt_active = (
+			self.get("optimization_status") == "Imported"
+			and bool(self.get("optimization_used_sheets"))
+		)
+		if (
+			not opt_active
+			and bal["actual_produced_area_m2"] == 0
+			and bal["total_assigned_area_m2"] > 0
+			and (bal["total_raw_area_m2"] - bal["total_assigned_area_m2"] - bal["total_remnant_area_m2"])
+			< -AREA_BALANCE_TOLERANCE_M2
+		):
+			frappe.throw(
+				f"Area balance error: Assigned ({bal['total_assigned_area_m2']:.6f} m²) + "
 				f"Remnant ({bal['total_remnant_area_m2']:.6f} m²) exceeds Raw Input "
 				f"({bal['total_raw_area_m2']:.6f} m²)."
 			)
@@ -194,6 +299,9 @@ class CuttingJob(Document):
 	def create_repack_stock_entry(self):
 		if self.docstatus != 1:
 			frappe.throw("Submit the Cutting Job before creating a stock movement.")
+		from glass_factory.glass_factory.optimization.lifecycle import assert_cutting_job_handoff_valid
+
+		assert_cutting_job_handoff_valid(self)
 		self._validate_source_sheet_batches()
 		require_stock_movement_authority(self, CUTTING_FLOW)
 		locked = lock_job(self.doctype, self.name)
@@ -214,6 +322,9 @@ class CuttingJob(Document):
 	def submit_repack_stock_entry(self):
 		if self.docstatus != 1:
 			frappe.throw("Submit the Cutting Job before posting a stock movement.")
+		from glass_factory.glass_factory.optimization.lifecycle import assert_cutting_job_handoff_valid
+
+		assert_cutting_job_handoff_valid(self)
 		require_stock_movement_authority(self, CUTTING_FLOW)
 		locked = lock_job(self.doctype, self.name)
 		if not locked.linked_stock_entry:
@@ -400,6 +511,7 @@ class CuttingJob(Document):
 					)
 
 	def _validate_pieces(self):
+		allow_zero_assigned = is_demand_only_planning_draft(self)
 		for row in self.get("pieces") or []:
 			if not row.sales_order or not row.sales_order_item:
 				frappe.throw(f"Piece row {row.idx}: Sales Order and Sales Order Item are required.")
@@ -407,12 +519,19 @@ class CuttingJob(Document):
 				frappe.throw(f"Piece row {row.idx}: Cut WIP Item and Final Item are required.")
 			if flt(row.get("qty_required")) <= 0:
 				frappe.throw(f"Piece row {row.idx}: required quantity must be greater than zero.")
-			assigned = flt(row.get("qty_assigned") or row.get("qty_required"))
-			if assigned <= 0:
+			raw_assigned = row.get("qty_assigned")
+			assigned = flt(row.get("qty_required")) if is_missing_qty(raw_assigned) else flt(raw_assigned)
+			if assigned < 0:
+				frappe.throw(f"Piece row {row.idx}: assigned quantity cannot be negative.")
+			if assigned == 0 and not allow_zero_assigned:
 				frappe.throw(f"Piece row {row.idx}: assigned quantity must be greater than zero.")
 			if assigned > flt(row.get("qty_required")):
 				frappe.throw(f"Piece row {row.idx}: assigned quantity cannot exceed required quantity.")
-			if flt(row.get("qty_cut") or assigned) > assigned:
+			raw_cut = row.get("qty_cut")
+			cut_qty = 0.0 if is_missing_qty(raw_cut) else flt(raw_cut)
+			if cut_qty < 0:
+				frappe.throw(f"Piece row {row.idx}: cut quantity cannot be negative.")
+			if cut_qty > assigned:
 				frappe.throw(f"Piece row {row.idx}: cut quantity cannot exceed assigned quantity.")
 			so_item = frappe.db.get_value("Sales Order Item", row.sales_order_item, ["item_code", "gf_final_item"], as_dict=True)
 			if so_item and row.final_item != (so_item.gf_final_item or so_item.item_code):
@@ -423,10 +542,13 @@ class CuttingJob(Document):
 		for row in self.get("pieces") or []:
 			if not row.sales_order_item:
 				continue
-			assigned = flt(row.get("qty_assigned") or row.get("qty_required"))
+			raw_assigned = row.get("qty_assigned")
+			assigned = flt(row.get("qty_required")) if is_missing_qty(raw_assigned) else flt(raw_assigned)
 			totals[row.sales_order_item] = totals.get(row.sales_order_item, 0) + assigned
 
 		for so_item_name, assigned_total in totals.items():
+			if assigned_total <= 0:
+				continue
 			ordered_qty = sales_order_item_pieces(so_item_name)
 			other_jobs_qty = self._assigned_qty(so_item_name)
 			if other_jobs_qty + assigned_total > ordered_qty:
@@ -484,7 +606,11 @@ class CuttingJob(Document):
 				pluck="name",
 			)
 		)
-		return sum(flt(row.qty_assigned or row.qty_required) for row in rows if row.parent not in cancelled)
+		return sum(
+			flt(row.qty_required) if is_missing_qty(row.qty_assigned) else flt(row.qty_assigned)
+			for row in rows
+			if row.parent not in cancelled
+		)
 
 	def _update_so_item(self, row_name, values):
 		for fieldname, value in values.items():

@@ -147,6 +147,7 @@ def _collect_setup_errors(settings, scope: str = "items") -> list[str]:
 		errors.extend(_validate_currency_price_lists(settings))
 		errors.extend(_validate_processing_cost_capitalization(settings))
 		errors.extend(_validate_payment_controls(settings))
+		errors.extend(_validate_optimization_settings(settings))
 
 	if scope in ("stock", "full"):
 		errors.extend(_validate_warehouses(settings))
@@ -394,7 +395,9 @@ def _validate_raw_sheet_defaults(settings) -> list[str]:
 	width_empty = _is_empty_setting_dim(raw_width)
 
 	if length_empty and width_empty:
-		settings.default_sheet_area_m2 = 0.0
+		existing_area = settings.get("default_sheet_area_m2")
+		if not _is_empty_setting_dim(existing_area) and flt(existing_area) != 0.0:
+			settings.default_sheet_area_m2 = 0.0
 		return []
 
 	# Frappe Desk normalizes untouched optional Float fields on Single DocTypes to 0 / 0.0.
@@ -677,7 +680,6 @@ def _validate_default_waste_percent(settings) -> list[str]:
 	"""Validate Default Waste % strictly in [0, 100)."""
 	raw_value = settings.get("default_waste_percent")
 	if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
-		settings.default_waste_percent = 0.0
 		return []
 	if isinstance(raw_value, bool):
 		return ["Default Waste % must be a finite percentage >= 0 and < 100."]
@@ -763,3 +765,10 @@ def _validate_payment_controls(settings) -> list[str]:
 			)
 
 	return errors
+
+
+def _validate_optimization_settings(settings) -> list[str]:
+	"""Validate configurable optimization settings in Glass Factory Settings."""
+	from glass_factory.glass_factory.optimization.config import validate_optimization_settings_values
+
+	return validate_optimization_settings_values(settings)

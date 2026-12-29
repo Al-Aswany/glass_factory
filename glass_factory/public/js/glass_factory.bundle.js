@@ -4,3 +4,5 @@
 import "./gf_namespace.js";
 import "./gf_glass_sync.js";
 import "./gf_payment_controls.js";
+import "./gf_cutting_optimization.js";
+import "./gf_cutting_print_guard.js";

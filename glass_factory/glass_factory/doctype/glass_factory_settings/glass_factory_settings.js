@@ -14,6 +14,12 @@ const OPERATION_PRICING_BASIS = {
 };
 
 function gf_update_default_sheet_area(frm) {
+	const lengthEmpty = frm.doc.default_sheet_length_mm === null || frm.doc.default_sheet_length_mm === undefined || frm.doc.default_sheet_length_mm === "";
+	const widthEmpty = frm.doc.default_sheet_width_mm === null || frm.doc.default_sheet_width_mm === undefined || frm.doc.default_sheet_width_mm === "";
+	const areaEmpty = frm.doc.default_sheet_area_m2 === null || frm.doc.default_sheet_area_m2 === undefined || frm.doc.default_sheet_area_m2 === "";
+	if (lengthEmpty && widthEmpty && areaEmpty) {
+		return;
+	}
 	const length = flt(frm.doc.default_sheet_length_mm);
 	const width = flt(frm.doc.default_sheet_width_mm);
 	const area = length > 0 && width > 0 ? flt((length * width) / 1000000, 6) : 0;

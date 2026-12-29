@@ -1,0 +1,34 @@
+{
+ "actions": [],
+ "creation": "2026-12-28 23:20:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "item_code",
+  "warehouse",
+  "batch_no",
+  "source_type",
+  "qty_allocated",
+  "length_mm",
+  "width_mm",
+  "is_active"
+ ],
+ "fields": [
+  {"fieldname": "item_code", "fieldtype": "Link", "in_list_view": 1, "label": "Item Code", "options": "Item", "read_only": 1, "reqd": 1},
+  {"fieldname": "warehouse", "fieldtype": "Link", "in_list_view": 1, "label": "Warehouse", "options": "Warehouse", "read_only": 1, "reqd": 1},
+  {"fieldname": "batch_no", "fieldtype": "Link", "in_list_view": 1, "label": "Batch", "options": "Batch", "read_only": 1, "reqd": 1},
+  {"fieldname": "source_type", "fieldtype": "Select", "in_list_view": 1, "label": "Source Type", "options": "Raw Sheet\nRemnant", "read_only": 1},
+  {"default": "0", "fieldname": "qty_allocated", "fieldtype": "Float", "in_list_view": 1, "label": "Qty Allocated", "read_only": 1, "reqd": 1},
+  {"default": "0", "fieldname": "length_mm", "fieldtype": "Float", "label": "Length (mm)", "read_only": 1},
+  {"default": "0", "fieldname": "width_mm", "fieldtype": "Float", "label": "Width (mm)", "read_only": 1},
+  {"default": "1", "fieldname": "is_active", "fieldtype": "Check", "in_list_view": 1, "label": "Active", "read_only": 1}
+ ],
+ "istable": 1,
+ "modified": "2026-12-28 23:20:00.000000",
+ "modified_by": "Administrator",
+ "module": "Glass Factory",
+ "name": "Glass Cutting Plan Allocation",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_order": 50
+}
