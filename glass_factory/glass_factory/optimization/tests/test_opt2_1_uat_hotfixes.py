@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 import sys
 import types
 from pathlib import Path
@@ -186,44 +187,60 @@ class TestStockSnapshotPostingTime:
 			(None, None),
 			("2026-12-29", None),
 			(datetime.date(2026, 12, 29), None),
-			(datetime.datetime(2026, 12, 29, 14, 30, 5), None),
+			(datetime.datetime(2026, 12, 29, 14, 30, 5, 123456), None),
 			("2026-12-29", "09:45:12"),
+			("2026-12-29", "09:45:12.654321"),
 			("2026-12-29", datetime.timedelta(hours=8, minutes=20)),
-			("2026-12-29", datetime.time(16, 5, 0)),
+			("2026-12-29", datetime.time(16, 5, 0, 999)),
 		],
 	)
-	def test_snapshot_always_returns_valid_date_time_and_datetime(self, raw_date, raw_time):
+	def test_snapshot_always_returns_valid_date_str_time_str_and_datetime(self, raw_date, raw_time):
 		p_date, p_time, p_dt = get_stock_snapshot_datetime(raw_date, raw_time)
-		assert isinstance(p_date, datetime.date)
-		assert isinstance(p_time, datetime.time)
+		assert isinstance(p_date, str)
+		assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", p_date), p_date
+		assert isinstance(p_time, str)
+		assert not isinstance(p_time, datetime.time)
+		assert p_time is not None
+		assert re.fullmatch(r"\d{2}:\d{2}:\d{2}", p_time), p_time
 		assert isinstance(p_dt, datetime.datetime)
+		assert p_dt.microsecond == 0
 		# Must satisfy ERPNext v16 get_combine_datetime without TypeError
 		assert _erpnext_v16_get_combine_datetime(p_date, p_time) == p_dt
 
 	def test_frappe_stock_backend_passes_valid_posting_time_everywhere(self, monkeypatch):
 		recorded: list[dict] = []
 
+		def _assert_runtime_types(kwargs):
+			p_date = kwargs.get("posting_date")
+			p_time = kwargs.get("posting_time")
+			assert isinstance(p_date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", p_date)
+			assert p_time is not None
+			assert not isinstance(p_time, datetime.time)
+			assert isinstance(p_time, str) and re.fullmatch(r"\d{2}:\d{2}:\d{2}", p_time)
+			if "posting_datetime" in kwargs:
+				p_dt = kwargs["posting_datetime"]
+				assert isinstance(p_dt, datetime.datetime) and p_dt.microsecond == 0
+				assert _erpnext_v16_get_combine_datetime(p_date, p_time) == p_dt
+			else:
+				_erpnext_v16_get_combine_datetime(p_date, p_time)
+
 		def _strict_get_batch_qty(**kwargs):
 			recorded.append({"fn": "get_batch_qty", **kwargs})
-			# Simulate exact ERPNext v16 batch.py:311 path
+			# Simulate exact ERPNext v16 batch.py @frappe.whitelist runtime type validator + combine_datetime
 			assert kwargs.get("ignore_reserved_stock") is False
-			assert kwargs.get("posting_time") is not None
-			assert isinstance(kwargs["posting_time"], datetime.time)
-			_erpnext_v16_get_combine_datetime(kwargs["posting_date"], kwargs["posting_time"])
+			_assert_runtime_types(kwargs)
 			if kwargs.get("batch_no"):
 				return 3.0
 			return [{"batch_no": "B-001", "qty": 3.0}]
 
 		def _strict_stock_balance(**kwargs):
 			recorded.append({"fn": "get_stock_balance", **kwargs})
-			assert isinstance(kwargs["posting_time"], datetime.time)
-			_erpnext_v16_get_combine_datetime(kwargs["posting_date"], kwargs["posting_time"])
+			_assert_runtime_types(kwargs)
 			return 3.0
 
 		def _strict_incoming_rate(args, raise_error_if_no_rate=False):
 			recorded.append({"fn": "get_incoming_rate", **dict(args)})
-			assert isinstance(args["posting_time"], datetime.time)
-			_erpnext_v16_get_combine_datetime(args["posting_date"], args["posting_time"])
+			_assert_runtime_types(args)
 			return 425.0
 
 		_install_fake_frappe_and_erpnext(
@@ -249,6 +266,54 @@ class TestStockSnapshotPostingTime:
 		)
 		assert len(recorded) == 4
 
+	def test_real_erpnext_runtime_type_validator_accepts_snapshot_and_rejects_datetime_time(self):
+		pytest.importorskip("erpnext")
+		pytest.importorskip("frappe")
+		from erpnext.stock.doctype.batch.batch import get_batch_qty
+		from frappe.exceptions import FrappeTypeError
+		from frappe.utils.typing_validations import validate_argument_types
+
+		def _probe(
+			batch_no=None,
+			warehouse=None,
+			item_code=None,
+			posting_datetime=None,
+			posting_date=None,
+			posting_time=None,
+			ignore_reserved_stock=False,
+		):
+			return True
+
+		target = get_batch_qty.__wrapped__ if hasattr(get_batch_qty, "__wrapped__") else get_batch_qty
+		_probe.__annotations__ = {
+			k: v
+			for k, v in target.__annotations__.items()
+			if k in _probe.__code__.co_varnames
+		}
+		validated_probe = validate_argument_types(_probe)
+
+		p_date, p_time, p_dt = get_stock_snapshot_datetime()
+		assert (
+			validated_probe(
+				item_code="GLS-CLEAR-8MM-3201X2601",
+				warehouse="Glass Raw Stock - EML",
+				posting_date=p_date,
+				posting_time=p_time,
+				posting_datetime=p_dt,
+				ignore_reserved_stock=False,
+			)
+			is True
+		)
+		with pytest.raises(FrappeTypeError, match="posting_time"):
+			validated_probe(
+				item_code="GLS-CLEAR-8MM-3201X2601",
+				warehouse="Glass Raw Stock - EML",
+				posting_date=p_date,
+				posting_time=datetime.time(12, 0, 0),
+				posting_datetime=p_dt,
+				ignore_reserved_stock=False,
+			)
+
 	def test_backend_wraps_unexpected_error_as_stock_lookup_error_and_propagates_permission_error(self, monkeypatch):
 		def _boom(**kwargs):
 			raise TypeError("simulated backend error")
@@ -272,18 +337,20 @@ class TestStockSnapshotPostingTime:
 
 	def test_selector_and_preview_apply_forward_posting_time(self):
 		items, batches, batch_qty = _base_fixture()
-		seen_times: list[tuple[str, datetime.time]] = []
+		seen_times: list[tuple[str, str]] = []
 
 		class _RecordingBackend(FakeStockBackend):
 			def list_batches_in_warehouse(self, *, item_code, warehouse, posting_date=None, posting_time=None):
-				assert isinstance(posting_time, datetime.time)
+				assert isinstance(posting_time, str) and re.fullmatch(r"\d{2}:\d{2}:\d{2}", posting_time)
+				assert not isinstance(posting_time, datetime.time)
 				seen_times.append(("list", posting_time))
 				return super().list_batches_in_warehouse(
 					item_code=item_code, warehouse=warehouse, posting_date=posting_date, posting_time=posting_time
 				)
 
 			def get_batch_qty(self, *, item_code, warehouse, batch_no, posting_date=None, posting_time=None):
-				assert isinstance(posting_time, datetime.time)
+				assert isinstance(posting_time, str) and re.fullmatch(r"\d{2}:\d{2}:\d{2}", posting_time)
+				assert not isinstance(posting_time, datetime.time)
 				seen_times.append(("qty", posting_time))
 				return super().get_batch_qty(
 					item_code=item_code,
@@ -294,7 +361,8 @@ class TestStockSnapshotPostingTime:
 				)
 
 			def get_incoming_rate(self, *, item_code, warehouse, batch_no, company, posting_date=None, posting_time=None):
-				assert isinstance(posting_time, datetime.time)
+				assert isinstance(posting_time, str) and re.fullmatch(r"\d{2}:\d{2}:\d{2}", posting_time)
+				assert not isinstance(posting_time, datetime.time)
 				seen_times.append(("rate", posting_time))
 				return super().get_incoming_rate(
 					item_code=item_code,

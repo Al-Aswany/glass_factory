@@ -142,12 +142,20 @@ def _parse_time(val: Any) -> datetime.time | None:
 def get_stock_snapshot_datetime(
 	posting_date: Any = None,
 	posting_time: Any = None,
-) -> tuple[datetime.date, datetime.time, datetime.datetime]:
-	"""Return a guaranteed ``(date, time, datetime)`` snapshot for ERPNext v16 stock APIs.
+) -> tuple[str, str, datetime.datetime]:
+	"""Return a guaranteed ``(date_str, time_str, datetime)`` snapshot for ERPNext v16 stock APIs.
 
-	ERPNext v16's ``get_batch_qty()`` passes ``posting_date`` and ``posting_time`` to
-	``get_combine_datetime()``, which raises ``TypeError`` if ``posting_time`` is ``None``.
-	This helper guarantees ``posting_time`` is always a valid ``datetime.time``.
+	ERPNext v16's whitelisted ``get_batch_qty()`` enforces runtime argument validation on
+	``posting_time: str | datetime.timedelta | None`` — passing ``datetime.time`` raises
+	``FrappeTypeError``, while passing ``posting_date`` with ``posting_time=None`` raises
+	``TypeError`` inside ``get_combine_datetime()``.
+
+	Whole-second ``HH:MM:SS`` string formatting is used deliberately because:
+	- It satisfies Frappe's runtime typing validator for ``str | datetime.timedelta | None``.
+	- It satisfies ``get_combine_datetime(p_date_str, p_time_str) == p_dt`` exactly.
+	- Truncating microseconds avoids sub-second mismatch between ``posting_time`` and
+	  ``posting_datetime`` across ``get_batch_qty``, ``get_stock_balance``, and
+	  ``get_incoming_rate`` (which all filter ERPNext ledger rows by ``posting_datetime``).
 	"""
 	now_dt = _now_datetime_safe()
 	p_date = _parse_date(posting_date)
@@ -169,7 +177,10 @@ def get_stock_snapshot_datetime(
 	if p_time is None:
 		p_time = now_dt.time()
 
-	return p_date, p_time, datetime.datetime.combine(p_date, p_time)
+	p_time = p_time.replace(microsecond=0)
+	p_date_str = p_date.strftime("%Y-%m-%d")
+	p_time_str = p_time.strftime("%H:%M:%S")
+	return p_date_str, p_time_str, datetime.datetime.combine(p_date, p_time)
 
 
 def _is_permission_error(exc: Exception) -> bool:
@@ -869,9 +880,8 @@ def suggest_available_sources(
 	allow_costs = backend.can_view_costs() if include_costs is None else (include_costs and backend.can_view_costs())
 	warehouses = backend.get_configured_warehouses()
 	currency = backend.get_company_currency(company)
-	p_date, p_time, _p_dt = get_stock_snapshot_datetime(posting_date or backend.today(), posting_time)
-	p_date_iso = p_date.isoformat()
-	today_date = p_date
+	p_date_iso, p_time_str, _p_dt = get_stock_snapshot_datetime(posting_date or backend.today(), posting_time)
+	today_date = _parse_date(p_date_iso) or datetime.date.today()
 
 	warnings: list[str] = []
 	errors: list[str] = []
@@ -929,7 +939,7 @@ def suggest_available_sources(
 			item_code=item_code,
 			warehouse=wh,
 			posting_date=p_date_iso,
-			posting_time=p_time,
+			posting_time=p_time_str,
 		)
 		for b in batches:
 			batch_no = str(b.get("batch_no") or b.get("name") or "")
@@ -980,7 +990,7 @@ def suggest_available_sources(
 				currency=currency,
 				stock_uom=stock_uom,
 				posting_date=p_date_iso,
-				posting_time=p_time,
+				posting_time=p_time_str,
 			)
 			if valuation.is_estimate:
 				cand_warnings.append("Valuation uses warehouse Bin average (estimate, not batch-specific).")
@@ -1054,9 +1064,8 @@ def validate_selected_sources(
 	job_name, company = require_saved_draft_job(cutting_job)
 	_ = exclude_plan_name
 	currency = backend.get_company_currency(company)
-	p_date, p_time, _p_dt = get_stock_snapshot_datetime(posting_date or backend.today(), posting_time)
-	p_date_iso = p_date.isoformat()
-	today_date = p_date
+	p_date_iso, p_time_str, _p_dt = get_stock_snapshot_datetime(posting_date or backend.today(), posting_time)
+	today_date = _parse_date(p_date_iso) or datetime.date.today()
 	commitments = backend.get_existing_commitments(exclude_cutting_job=job_name, company=company)
 	conflict_map = _group_conflicts(commitments=commitments, backend=backend)
 
@@ -1153,7 +1162,7 @@ def validate_selected_sources(
 			warehouse=warehouse,
 			batch_no=batch_no,
 			posting_date=p_date_iso,
-			posting_time=p_time,
+			posting_time=p_time_str,
 		)
 		if phys_qty <= 0:
 			errors.append(
@@ -1206,7 +1215,7 @@ def validate_selected_sources(
 			currency=currency,
 			stock_uom=stock_uom,
 			posting_date=p_date_iso,
-			posting_time=p_time,
+			posting_time=p_time_str,
 		)
 		validated.append(
 			StockCandidate(
