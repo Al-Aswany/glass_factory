@@ -497,9 +497,58 @@
 			args: { cutting_job_name: frm.doc.name },
 			callback({ message }) {
 				if (!message) return;
+				if (message.can_clear === false) {
+					frappe.msgprint({
+						title: __("Clear Plan Blocked"),
+						indicator: "red",
+						message: (message.conflicts || [__("Reopen Execution before clearing the plan.")]).map(esc).join("<br>"),
+					});
+					return;
+				}
 				const rm = (message.rows_to_remove || []).map((r) => `<li>Remove ${esc(r.row_key)} (${esc(r.reason)})</li>`).join("");
 				const rs = (message.rows_to_restore || []).map((r) => `<li>Restore ${esc(r.row_key)} (${esc(r.reason)})</li>`).join("");
 				const kp = (message.rows_preserved || []).map((r) => `<li>Preserve ${esc(r.row_key)} (${esc(r.reason)})</li>`).join("");
+				const cf = (message.conflicts || []).map((c) => `<li class="text-warning">${esc(c)}</li>`).join("");
+				const needsReset = (message.conflicts || []).some((c) => /in progress|execution reset/i.test(c));
+				if (needsReset) {
+					const dlg = new frappe.ui.Dialog({
+						title: __("Clear Plan & Reset In-Progress Execution"),
+						fields: [
+							{ fieldname: "html", fieldtype: "HTML" },
+							{
+								fieldname: "confirm_reset",
+								fieldtype: "Check",
+								default: 0,
+								label: __("I explicitly confirm resetting recorded in-progress execution data."),
+							},
+						],
+						primary_action_label: __("Clear Plan"),
+						primary_action(values) {
+							if (!values.confirm_reset) {
+								frappe.msgprint(__("Confirm resetting in-progress execution data before clearing."));
+								return;
+							}
+							frappe.call({
+								method: `${API_PREFIX}.clear_cutting_plan`,
+								args: {
+									cutting_job_name: frm.doc.name,
+									confirmed: 1,
+									reset_execution: 1,
+									expected_modified: frm.doc.modified,
+								},
+								freeze: true,
+								callback({ message: res }) {
+									frappe.show_alert({ message: res.message, indicator: "orange" });
+									dlg.hide();
+									frm.reload_doc();
+								},
+							});
+						},
+					});
+					dlg.fields_dict.html.$wrapper.html(`<div><p>${__("Clear optimization plan and release this job's soft allocations?")}</p><ul>${cf}${rm}${rs}${kp}</ul></div>`);
+					dlg.show();
+					return;
+				}
 				frappe.confirm(
 					`<div><p>${__("Clear optimization plan and release this job's soft allocations?")}</p><ul>${rm}${rs}${kp}</ul></div>`,
 					() => {

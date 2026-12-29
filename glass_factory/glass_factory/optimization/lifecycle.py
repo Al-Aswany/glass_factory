@@ -194,7 +194,12 @@ def compute_job_demand_fingerprint(
 				"length_mm": round(_to_float(_get(p, "length_mm")), 3),
 				"width_mm": round(_to_float(_get(p, "width_mm")), 3),
 				"qty_required": round(_to_float(_get(p, "qty_required")), 6),
-				"qty_assigned": round(_to_float(_get(p, "qty_assigned") or _get(p, "qty_required")), 6),
+				"qty_assigned": round(
+					_to_float(_get(p, "qty_required"))
+					if _get(p, "qty_assigned") in (None, "")
+					else _to_float(_get(p, "qty_assigned")),
+					6,
+				),
 				"processing_flags": str(_get(p, "processing_flags") or ""),
 				"grain_or_coating_direction": str(_get(p, "grain_or_coating_direction") or ""),
 				"allow_rotation": _get(p, "allow_rotation"),
@@ -675,10 +680,11 @@ def check_repack_contract_compatibility(
 			if pl.get("item_code"):
 				placed_by_item[str(pl["item_code"])] += 1
 
-	# Check qty_cut / qty_required alignment with stock_posting.py line 106 (qty_cut or qty_required)
+	# Verify planned placements match assigned piece quantities without forcing qty_cut pre-execution.
 	for idx, p in enumerate(_get(cutting_job, "pieces") or [], start=1):
 		ref = str(_get(p, "name") or f"PIECE-ROW-{idx:03d}")
-		expected_qty = round(_to_float(_get(p, "qty_assigned") or _get(p, "qty_required")))
+		raw_assigned = _get(p, "qty_assigned")
+		expected_qty = round(_to_float(_get(p, "qty_required")) if raw_assigned in (None, "") else _to_float(raw_assigned))
 		actual_placed = placed_by_row.get(ref, 0)
 		if actual_placed == 0 and ref.startswith("PIECE-ROW-"):
 			actual_placed = placed_by_item.get(str(_get(p, "final_item") or ""), 0)
@@ -686,15 +692,6 @@ def check_repack_contract_compatibility(
 			gaps.append(
 				f"Piece row {idx} ({ref}): plan places {actual_placed} unit(s), "
 				f"job expects {expected_qty}."
-			)
-		raw_cut = _get(p, "qty_cut")
-		raw_req = _to_float(_get(p, "qty_required"))
-		effective_repack_qty = _to_float(raw_cut) if _to_float(raw_cut) > 0 else raw_req
-		if abs(effective_repack_qty - expected_qty) > 1e-6:
-			gaps.append(
-				f"Piece row {idx} ({ref}): Repack #1 reads qty_cut or qty_required "
-				f"({effective_repack_qty:g}), which differs from assigned qty ({expected_qty}). "
-				"Align qty_cut or qty_required before Apply."
 			)
 
 	return len(gaps) == 0, gaps
@@ -1455,6 +1452,13 @@ def preview_apply_plan(
 	if not reconcile_manual_sources:
 		all_blockers.extend(rec["confirmation_blockers"])
 
+	exec_status = str(_get(cutting_job, "execution_status") or "Not Started")
+	if exec_status in ("In Progress", "Confirmed"):
+		hard_blockers.append(
+			f"Cannot apply plan while Actual Cutting Execution is {exec_status}. "
+			"Reopen/reset execution before applying a different plan."
+		)
+
 	preview_fp = _compute_preview_fingerprint(
 		job_name=job_name,
 		plan_name=plan_name,
@@ -1599,6 +1603,10 @@ def apply_plan_to_job_object(
 	# Demand-only draft pieces with explicit qty_assigned == 0 get assigned to planned qty
 	# while preserving original qty_assigned so Clear Plan restores demand-only draft cleanly.
 	piece_qty_snap = dict(prior_snap["piece_qty_assigned_before_apply"])
+	placed_qty_by_row: Counter[str] = Counter()
+	for pl in projected.get("optimization_placed_pieces") or []:
+		if pl.get("piece_id"):
+			placed_qty_by_row[str(pl["piece_id"])] += int(_to_float(pl.get("qty")))
 	for idx, piece in enumerate(_get(cutting_job, "pieces") or [], start=1):
 		pkey = str(_get(piece, "name") or f"PIECE-{idx}")
 		raw_assigned = _get(piece, "qty_assigned")
@@ -1606,6 +1614,11 @@ def apply_plan_to_job_object(
 		if raw_assigned not in (None, "") and _to_float(raw_assigned) == 0.0 and raw_req > 0:
 			piece_qty_snap.setdefault(pkey, 0.0)
 			_set(piece, "qty_assigned", raw_req)
+		effective_assigned = raw_req if raw_assigned in (None, "") else _to_float(raw_assigned)
+		if effective_assigned == 0.0 and raw_req > 0:
+			effective_assigned = raw_req
+		# Snapshot planned qty without touching qty_cut (actual accepted must be explicitly recorded!)
+		_set(piece, "qty_planned", effective_assigned)
 
 	def _replace_table(field: str, rows: list[dict[str, Any]]) -> None:
 		if hasattr(cutting_job, "set") and callable(cutting_job.set) and not isinstance(cutting_job, dict):
@@ -1782,10 +1795,31 @@ def preview_clear_plan(
 			)
 		)
 
+	exec_status = str(_get(cutting_job, "execution_status") or "Not Started")
+	has_recorded_actuals = (
+		bool(_get(cutting_job, "actual_remnants"))
+		or bool(_get(cutting_job, "piece_sheet_allocations"))
+		or any(
+			_to_float(_get(p, "qty_cut")) > 0 or _to_float(_get(p, "qty_broken")) > 0
+			for p in (_get(cutting_job, "pieces") or [])
+		)
+	)
+	can_clear = True
+	if exec_status == "Confirmed":
+		can_clear = False
+		conflicts.append(
+			"Cutting Execution is Confirmed. Reopen Execution before clearing the applied plan."
+		)
+	elif exec_status == "In Progress" and has_recorded_actuals:
+		conflicts.append(
+			"Actual execution data is recorded (In Progress). Explicit execution reset confirmation "
+			"is required before clearing the plan."
+		)
+
 	return ClearPreview(
 		cutting_job=job_name,
 		plan_name=plan_name,
-		can_clear=True,
+		can_clear=can_clear,
 		pending_runs_to_cancel=list(pending_runs),
 		allocations_to_release=int(allocations_count),
 		rows_to_remove=to_remove,

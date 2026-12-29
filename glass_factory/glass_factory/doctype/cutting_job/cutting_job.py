@@ -6,7 +6,7 @@ import json
 
 import frappe
 from frappe.model.document import Document
-from frappe.utils import cint, flt
+from frappe.utils import cint, flt, now_datetime
 
 from glass_factory.glass_factory.authorization import (
 	require_doc_permission,
@@ -22,6 +22,30 @@ from glass_factory.glass_factory.cutting_area import (
 	is_demand_only_planning_draft,
 	is_missing_qty,
 	needs_historical_area_reconciliation,
+)
+from glass_factory.glass_factory.cutting_execution import (
+	EXECUTION_STATUS_CONFIRMED,
+	EXECUTION_STATUS_IN_PROGRESS,
+	EXECUTION_STATUS_NOT_STARTED,
+	allocated_processing_qty_by_so_item,
+	assert_execution_confirmed_for_posting,
+	build_execution_audit_comment,
+	consumed_demand_for_sales_order_item,
+	eligible_processing_qty_for_piece,
+	guard_server_managed_execution_fields,
+	is_whole_nonnegative_int,
+	lock_sales_order_items,
+	sync_execution_totals_on_job,
+)
+from glass_factory.glass_factory.cutting_execution import (
+	confirm_cutting_execution as _api_confirm_cutting_execution,
+)
+from glass_factory.glass_factory.cutting_execution import get_execution_summary as _api_get_execution_summary
+from glass_factory.glass_factory.cutting_execution import (
+	initialize_actual_execution as _api_initialize_actual_execution,
+)
+from glass_factory.glass_factory.cutting_execution import (
+	reopen_cutting_execution as _api_reopen_cutting_execution,
 )
 from glass_factory.glass_factory.item_resolver import get_item_glass_meta, item_role
 from glass_factory.glass_factory.selling_uom import row_pieces, sales_order_item_pieces
@@ -90,7 +114,42 @@ class CuttingJob(Document):
 				if self.meta.has_field(fieldname):
 					self.set(fieldname, "None" if fieldname == "cutting_plan_status" else (0 if fieldname in ("applied_plan_revision", "cutting_plan_yield_pct", "cutting_plan_utilization_pct") else None))
 
+			# Clear transient OPT-2.5 actual execution references/totals on amend.
+			for fieldname in (
+				"execution_status",
+				"execution_confirmed_by",
+				"execution_confirmed_on",
+				"execution_remarks",
+				"execution_fingerprint",
+				"total_planned_qty",
+				"total_actual_cut_qty",
+				"total_broken_qty",
+				"total_remaining_qty",
+				"total_unaccounted_qty",
+				"total_actual_cut_area_m2",
+				"total_broken_area_m2",
+				"total_actual_remnant_area_m2",
+				"total_kerf_trim_waste_m2",
+				"total_lost_remnant_area_m2",
+				"total_other_scrap_area_m2",
+				"total_irrecoverable_waste_m2",
+			):
+				if self.meta.has_field(fieldname):
+					val = (
+						EXECUTION_STATUS_NOT_STARTED
+						if fieldname == "execution_status"
+						else (0.0 if fieldname.startswith("total_") else None)
+					)
+					self.set(fieldname, val)
+			if self.meta.has_field("actual_remnants"):
+				self.set("actual_remnants", [])
+			if self.meta.has_field("piece_sheet_allocations"):
+				self.set("piece_sheet_allocations", [])
+
 	def validate(self):
+		guard_server_managed_execution_fields(self)
+		if cint(self.docstatus) == 0 and self.meta.has_field("execution_status") and not self.get("execution_status"):
+			self.execution_status = EXECUTION_STATUS_NOT_STARTED
 		self._validate_sales_orders()
 		self._validate_company_consistency()
 		self._validate_pieces()
@@ -108,6 +167,12 @@ class CuttingJob(Document):
 			assigned = flt(row.get("qty_required")) if is_missing_qty(row.get("qty_assigned")) else flt(row.get("qty_assigned"))
 			if assigned <= 0:
 				frappe.throw(f"Piece row {row.idx}: assigned quantity must be greater than zero before submission.")
+		if self.meta.has_field("execution_status") and self.get("execution_status") != EXECUTION_STATUS_CONFIRMED:
+			frappe.throw(
+				"Confirm Actual Cutting Execution before submitting the Cutting Job "
+				f"(current status: {self.get('execution_status') or EXECUTION_STATUS_NOT_STARTED})."
+			)
+		assert_execution_confirmed_for_posting(self)
 		self._sync_area_reconciliation()
 		from glass_factory.glass_factory.optimization.lifecycle import assert_cutting_job_handoff_valid
 
@@ -154,6 +219,15 @@ class CuttingJob(Document):
 				self.area_reconciliation_diff_m2 = bal["area_reconciliation_diff_m2"]
 
 		if bal.get("is_demand_only_draft"):
+			return
+
+		exec_status = str(self.get("execution_status") or "")
+		if exec_status in (EXECUTION_STATUS_IN_PROGRESS, EXECUTION_STATUS_CONFIRMED):
+			sync_execution_totals_on_job(
+				self,
+				strict_for_confirm=(exec_status == EXECUTION_STATUS_CONFIRMED),
+			)
+			# Keep planning source_sheets/optimization_* untouched when execution is active.
 			return
 
 		sheets = self.get("source_sheets") or []
@@ -302,6 +376,7 @@ class CuttingJob(Document):
 		from glass_factory.glass_factory.optimization.lifecycle import assert_cutting_job_handoff_valid
 
 		assert_cutting_job_handoff_valid(self)
+		assert_execution_confirmed_for_posting(self)
 		self._validate_source_sheet_batches()
 		require_stock_movement_authority(self, CUTTING_FLOW)
 		locked = lock_job(self.doctype, self.name)
@@ -312,6 +387,17 @@ class CuttingJob(Document):
 		se.insert(ignore_permissions=True)
 		locked.db_set("linked_stock_entry", se.name)
 		locked.db_set("status", "Ready for Cutting")
+		if hasattr(locked, "add_comment"):
+			locked.add_comment(
+				"Info",
+				build_execution_audit_comment(
+					"Repack #1 Created",
+					locked,
+					user=frappe.session.user or "Administrator",
+					timestamp=str(now_datetime()),
+					detail=f"Stock Entry: {se.name}.",
+				),
+			)
 		message = "Draft cutting stock movement created."
 		if locked.get("optimization_status") == "Imported" and locked.get("optimization_used_sheets"):
 			message = "Draft cutting stock movement created from imported optimization result."
@@ -325,6 +411,7 @@ class CuttingJob(Document):
 		from glass_factory.glass_factory.optimization.lifecycle import assert_cutting_job_handoff_valid
 
 		assert_cutting_job_handoff_valid(self)
+		assert_execution_confirmed_for_posting(self)
 		require_stock_movement_authority(self, CUTTING_FLOW)
 		locked = lock_job(self.doctype, self.name)
 		if not locked.linked_stock_entry:
@@ -348,6 +435,17 @@ class CuttingJob(Document):
 	def recover_cancelled_stock_movement(self):
 		"""Clear a cancelled movement link. Does not create a replacement Stock Entry."""
 		cancelled_name = clear_cancelled_link(self, flow=CUTTING_FLOW)
+		if hasattr(self, "add_comment"):
+			self.add_comment(
+				"Info",
+				build_execution_audit_comment(
+					"Repack #1 Recovered",
+					self,
+					user=frappe.session.user or "Administrator",
+					timestamp=str(now_datetime()),
+					detail=f"Cancelled Stock Entry {cancelled_name} unlinked.",
+				),
+			)
 		return {
 			"message": (
 				f"Cancelled Stock Entry {cancelled_name} was unlinked. "
@@ -355,6 +453,35 @@ class CuttingJob(Document):
 			),
 			"stock_entry": cancelled_name,
 		}
+
+	@frappe.whitelist()
+	def initialize_actual_execution(self, use_planned_as_actual=0, overwrite_existing=0, expected_modified=None):
+		return _api_initialize_actual_execution(
+			self.name,
+			use_planned_as_actual=use_planned_as_actual,
+			overwrite_existing=overwrite_existing,
+			expected_modified=expected_modified,
+		)
+
+	@frappe.whitelist()
+	def confirm_cutting_execution(self, execution_remarks=None, expected_modified=None):
+		return _api_confirm_cutting_execution(
+			self.name,
+			execution_remarks=execution_remarks,
+			expected_modified=expected_modified,
+		)
+
+	@frappe.whitelist()
+	def reopen_cutting_execution(self, reason: str, expected_modified=None):
+		return _api_reopen_cutting_execution(
+			self.name,
+			reason=reason,
+			expected_modified=expected_modified,
+		)
+
+	@frappe.whitelist()
+	def get_execution_summary(self):
+		return _api_get_execution_summary(self.name)
 
 	@frappe.whitelist()
 	def make_processing_job(self):
@@ -369,34 +496,55 @@ class CuttingJob(Document):
 			company=self.company,
 			message="You do not have permission to create a Glass Processing Job.",
 		)
-		existing = self.get("linked_processing_job") or frappe.db.get_value(
-			"Glass Processing Job",
-			{"cutting_job": self.name, "docstatus": ["!=", 2]},
-			"name",
-		)
-		if existing:
-			return {"message": "Glass Processing Job opened.", "processing_job": existing}
+		# Compute remaining unprocessed ACCEPTED Cut WIP quantities (never broken/planned!)
+		already_allocated = allocated_processing_qty_by_so_item(self.name)
+		remaining_rows: list[tuple] = []
+		total_eligible = 0.0
+		for piece in self.pieces:
+			accepted_qty = eligible_processing_qty_for_piece(self, piece)
+			total_eligible += accepted_qty
+			if accepted_qty <= 0:
+				continue
+			used = flt(already_allocated.get(piece.sales_order_item or "", 0.0))
+			rem = flt(accepted_qty - used, 6)
+			if rem > 0:
+				already_allocated[piece.sales_order_item or ""] = used + rem
+				remaining_rows.append((piece, rem))
+
+		if total_eligible <= 0:
+			frappe.throw(
+				f"Cannot create Glass Processing Job: Cutting Job {self.name} has zero accepted Cut WIP pieces."
+			)
+
+		if not remaining_rows:
+			existing = self.get("linked_processing_job") or frappe.db.get_value(
+				"Glass Processing Job",
+				{"cutting_job": self.name, "docstatus": ["!=", 2]},
+				"name",
+			)
+			if existing:
+				return {"message": "All accepted Cut WIP pieces are already assigned to processing.", "processing_job": existing}
+			frappe.throw(f"No remaining unprocessed accepted pieces exist on Cutting Job {self.name}.")
+
 		job = frappe.new_doc("Glass Processing Job")
 		job.cutting_job = self.name
 		if self.company:
 			job.company = self.company
 		job.status = "Ready for Processing"
-		for piece in self.pieces:
-			qty = flt(piece.get("qty_cut") or piece.get("qty_required"))
-			if qty <= 0:
-				continue
+		for piece, qty in remaining_rows:
 			job.append("inputs", build_processing_input_row(piece, qty))
 			job.append("outputs", build_processing_output_row(piece, qty))
 			for operation in build_processing_operations_from_piece(piece, qty):
 				job.append("operations", operation)
 
-		customer, customer_name, customer_display = resolve_processing_job_customer(self.pieces)
+		customer, customer_name, customer_display = resolve_processing_job_customer([p for p, _q in remaining_rows])
 		job.customer = customer
 		job.customer_name = customer_name
 		job.customer_display = customer_display
 		job.insert(ignore_permissions=True)
-		self.linked_processing_job = job.name
-		self.save(ignore_permissions=True)
+		if not self.get("linked_processing_job"):
+			self.linked_processing_job = job.name
+			self.save(ignore_permissions=True)
 		return {"message": "Glass Processing Job created.", "processing_job": job.name}
 
 	@frappe.whitelist()
@@ -530,9 +678,39 @@ class CuttingJob(Document):
 			raw_cut = row.get("qty_cut")
 			cut_qty = 0.0 if is_missing_qty(raw_cut) else flt(raw_cut)
 			if cut_qty < 0:
-				frappe.throw(f"Piece row {row.idx}: cut quantity cannot be negative.")
+				frappe.throw(f"Piece row {row.idx}: actual accepted quantity cannot be negative.")
+			if not is_whole_nonnegative_int(cut_qty):
+				frappe.throw(f"Piece row {row.idx}: actual accepted quantity ({cut_qty}) must be a whole integer.")
 			if cut_qty > assigned:
-				frappe.throw(f"Piece row {row.idx}: cut quantity cannot exceed assigned quantity.")
+				frappe.throw(f"Piece row {row.idx}: actual accepted quantity cannot exceed assigned quantity.")
+
+			raw_broken = row.get("qty_broken")
+			broken_qty = 0.0 if is_missing_qty(raw_broken) else flt(raw_broken)
+			if broken_qty < 0:
+				frappe.throw(f"Piece row {row.idx}: broken quantity cannot be negative.")
+			if not is_whole_nonnegative_int(broken_qty):
+				frappe.throw(f"Piece row {row.idx}: broken quantity ({broken_qty}) must be a whole integer.")
+			if broken_qty > 0 and not str(row.get("broken_reason") or "").strip():
+				frappe.throw(f"Piece row {row.idx}: breakage reason is required when broken quantity is greater than zero.")
+
+			raw_planned = row.get("qty_planned")
+			if not is_missing_qty(raw_planned) and flt(raw_planned) > 0:
+				planned_qty = flt(raw_planned)
+				if not is_whole_nonnegative_int(planned_qty):
+					frappe.throw(f"Piece row {row.idx}: planned quantity ({planned_qty}) must be a whole integer.")
+				if planned_qty > assigned:
+					frappe.throw(f"Piece row {row.idx}: planned quantity cannot exceed assigned quantity.")
+				if cut_qty + broken_qty > planned_qty:
+					frappe.throw(
+						f"Piece row {row.idx}: accepted ({cut_qty:g}) + broken ({broken_qty:g}) "
+						f"cannot exceed planned quantity ({planned_qty:g})."
+					)
+			elif cut_qty + broken_qty > assigned:
+				frappe.throw(
+					f"Piece row {row.idx}: accepted ({cut_qty:g}) + broken ({broken_qty:g}) "
+					f"cannot exceed assigned quantity ({assigned:g})."
+				)
+
 			so_item = frappe.db.get_value("Sales Order Item", row.sales_order_item, ["item_code", "gf_final_item"], as_dict=True)
 			if so_item and row.final_item != (so_item.gf_final_item or so_item.item_code):
 				frappe.throw(f"Piece row {row.idx}: final Item must match Sales Order Item.")
@@ -546,11 +724,18 @@ class CuttingJob(Document):
 			assigned = flt(row.get("qty_required")) if is_missing_qty(raw_assigned) else flt(raw_assigned)
 			totals[row.sales_order_item] = totals.get(row.sales_order_item, 0) + assigned
 
+		if totals:
+			lock_sales_order_items(sorted(totals.keys()))
+
 		for so_item_name, assigned_total in totals.items():
 			if assigned_total <= 0:
 				continue
 			ordered_qty = sales_order_item_pieces(so_item_name)
-			other_jobs_qty = self._assigned_qty(so_item_name)
+			other_jobs_qty = consumed_demand_for_sales_order_item(
+				so_item_name,
+				exclude_cutting_job=self.name,
+				lock_rows=True,
+			)
 			if other_jobs_qty + assigned_total > ordered_qty:
 				frappe.throw(
 					f"Sales Order Item {so_item_name}: assigned quantity "
@@ -582,34 +767,26 @@ class CuttingJob(Document):
 				frappe.throw(f"Source sheet row {row.idx}: source Item must be Raw Sheet or Remnant.")
 
 	def _processing_required(self) -> bool:
-		return any(piece_has_processing(piece) for piece in self.get("pieces") or [])
+		exec_status = str(self.get("execution_status") or "")
+		for piece in self.get("pieces") or []:
+			if not piece_has_processing(piece):
+				continue
+			if exec_status == EXECUTION_STATUS_CONFIRMED:
+				if eligible_processing_qty_for_piece(self, piece) <= 0:
+					continue
+			return True
+		return False
 
 	def _assigned_qty(self, so_item_name):
-		"""Pieces already assigned to other live Cutting Jobs for this Sales Order row."""
-		filters = {
-			"sales_order_item": so_item_name,
-			"parenttype": "Cutting Job",
-		}
-		if self.name:
-			filters["parent"] = ["!=", self.name]
-		rows = frappe.get_all(
-			"Cutting Job Piece",
-			filters=filters,
-			fields=["parent", "qty_assigned", "qty_required"],
-		)
-		if not rows:
-			return 0
-		cancelled = set(
-			frappe.get_all(
-				"Cutting Job",
-				filters={"name": ["in", list({row.parent for row in rows})], "docstatus": 2},
-				pluck="name",
-			)
-		)
-		return sum(
-			flt(row.qty_required) if is_missing_qty(row.qty_assigned) else flt(row.qty_assigned)
-			for row in rows
-			if row.parent not in cancelled
+		"""Pieces consumed by other live Cutting Jobs for this Sales Order row.
+
+		Confirmed jobs release broken shortfalls (count accepted qty_cut); Draft / In Progress
+		/ Legacy jobs reserve qty_assigned; Cancelled jobs release demand.
+		"""
+		return consumed_demand_for_sales_order_item(
+			so_item_name,
+			exclude_cutting_job=self.name,
+			lock_rows=False,
 		)
 
 	def _update_so_item(self, row_name, values):
