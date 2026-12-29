@@ -174,6 +174,42 @@
 		`;
 	}
 
+	function syncFormAfterServerAction(frm, dlg, actionMessage, indicator = "green") {
+		const isDirty = typeof frm.is_dirty === "function" ? frm.is_dirty() : false;
+		if (isDirty) {
+			if (dlg && typeof dlg.hide === "function") dlg.hide();
+			frappe.show_alert({
+				message: __("{0} Unsaved local edits were preserved; reload before submitting.", [actionMessage]),
+				indicator: "orange",
+			});
+			return Promise.resolve();
+		}
+		if (typeof frm.reload_doc === "function") {
+			return Promise.resolve(frm.reload_doc()).then(() => {
+				if (dlg && typeof dlg.hide === "function") dlg.hide();
+				frappe.show_alert({ message: actionMessage, indicator });
+			}).catch(() => {
+				if (dlg && typeof dlg.hide === "function") dlg.hide();
+				frappe.show_alert({
+					message: __("{0} Reload the document to refresh state before submitting.", [actionMessage]),
+					indicator: "orange",
+				});
+			});
+		}
+		if (dlg && typeof dlg.hide === "function") dlg.hide();
+		frappe.show_alert({ message: actionMessage, indicator });
+		return Promise.resolve();
+	}
+
+	function setDialogPrimaryDisabled(dlg, disabled) {
+		if (dlg && typeof dlg.get_primary_btn === "function") {
+			const btn = dlg.get_primary_btn();
+			if (btn && typeof btn.prop === "function") {
+				btn.prop("disabled", Boolean(disabled));
+			}
+		}
+	}
+
 	function openInitializeDialog(frm) {
 		if (!ensureSaved(frm, __("initializing actual execution"))) return;
 		const isInProgress = frm.doc.execution_status === "In Progress";
@@ -208,15 +244,19 @@
 			});
 		}
 
+		let inFlight = false;
 		const dlg = new frappe.ui.Dialog({
 			title: __("Initialize Actual Cutting Execution"),
 			fields,
 			primary_action_label: __("Initialize"),
 			primary_action(values) {
+				if (inFlight) return;
 				if (isInProgress && !values.overwrite_existing) {
 					frappe.msgprint(__("Confirm overwrite explicitly before resetting in-progress execution entries."));
 					return;
 				}
+				inFlight = true;
+				setDialogPrimaryDisabled(dlg, true);
 				frappe.call({
 					method: `${EXEC_API}.initialize_actual_execution`,
 					args: {
@@ -228,10 +268,17 @@
 					freeze: true,
 					callback({ message }) {
 						if (message && message.ok) {
-							frappe.show_alert({ message: message.message, indicator: "green" });
-							dlg.hide();
-							frm.reload_doc();
+							syncFormAfterServerAction(frm, dlg, message.message, "green").finally(() => {
+								inFlight = false;
+							});
+						} else {
+							inFlight = false;
+							setDialogPrimaryDisabled(dlg, false);
 						}
+					},
+					error() {
+						inFlight = false;
+						setDialogPrimaryDisabled(dlg, false);
 					},
 				});
 			},
@@ -276,6 +323,7 @@
 						}
 					);
 				}
+				let inFlight = false;
 				const dlg = new frappe.ui.Dialog({
 					title: __("Confirm Cutting Execution — {0}", [frm.doc.name]),
 					size: "large",
@@ -286,10 +334,13 @@
 							dlg.hide();
 							return;
 						}
+						if (inFlight) return;
 						if (!values.confirm_check) {
 							frappe.msgprint(__("Tick the confirmation checkbox before confirming execution."));
 							return;
 						}
+						inFlight = true;
+						setDialogPrimaryDisabled(dlg, true);
 						frappe.call({
 							method: `${EXEC_API}.confirm_cutting_execution`,
 							args: {
@@ -300,10 +351,17 @@
 							freeze: true,
 							callback({ message: res }) {
 								if (res && res.ok) {
-									frappe.show_alert({ message: res.message, indicator: "green" });
-									dlg.hide();
-									frm.reload_doc();
+									syncFormAfterServerAction(frm, dlg, res.message, "green").finally(() => {
+										inFlight = false;
+									});
+								} else {
+									inFlight = false;
+									setDialogPrimaryDisabled(dlg, !dlg.get_value("confirm_check"));
 								}
+							},
+							error() {
+								inFlight = false;
+								setDialogPrimaryDisabled(dlg, !dlg.get_value("confirm_check"));
 							},
 						});
 					},
@@ -348,6 +406,7 @@
 
 	function openReopenDialog(frm) {
 		if (!ensureSaved(frm, __("reopening cutting execution"))) return;
+		let inFlight = false;
 		const dlg = new frappe.ui.Dialog({
 			title: __("Reopen Cutting Execution — {0}", [frm.doc.name]),
 			fields: [
@@ -360,11 +419,14 @@
 			],
 			primary_action_label: __("Reopen Execution"),
 			primary_action(values) {
+				if (inFlight) return;
 				const reason = String(values.reason || "").trim();
 				if (!reason) {
 					frappe.msgprint(__("A reason is required to reopen confirmed cutting execution."));
 					return;
 				}
+				inFlight = true;
+				setDialogPrimaryDisabled(dlg, true);
 				frappe.call({
 					method: `${EXEC_API}.reopen_cutting_execution`,
 					args: {
@@ -375,10 +437,17 @@
 					freeze: true,
 					callback({ message: res }) {
 						if (res && res.ok) {
-							frappe.show_alert({ message: res.message, indicator: "orange" });
-							dlg.hide();
-							frm.reload_doc();
+							syncFormAfterServerAction(frm, dlg, res.message, "orange").finally(() => {
+								inFlight = false;
+							});
+						} else {
+							inFlight = false;
+							setDialogPrimaryDisabled(dlg, false);
 						}
+					},
+					error() {
+						inFlight = false;
+						setDialogPrimaryDisabled(dlg, false);
 					},
 				});
 			},

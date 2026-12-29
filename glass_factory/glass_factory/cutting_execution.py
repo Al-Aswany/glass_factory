@@ -6,12 +6,15 @@ physical shop-floor execution results. Strictly free of internal cost/valuation 
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
+import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import frappe
 from frappe.utils import cint, flt, now_datetime
@@ -307,6 +310,117 @@ def resolve_cutting_execution_mode(cutting_job: Any) -> str:
 	return "legacy"
 
 
+def _is_empty_server_value(val: Any) -> bool:
+	return val is None or (isinstance(val, str) and not val.strip())
+
+
+def _parse_server_datetime(val: Any) -> tuple[datetime.datetime | None, bool, bool]:
+	"""Parse a datetime-like value for strict server-controlled comparison.
+
+	Returns ``(dt, has_explicit_subsecond, has_tzinfo)``. Never passes ``None`` or
+	blank strings to ``frappe.utils.get_datetime()`` because that returns ``now_datetime()``.
+	"""
+	if _is_empty_server_value(val) or isinstance(val, bool | int | float):
+		return None, False, False
+
+	if isinstance(val, datetime.datetime):
+		return val, True, val.tzinfo is not None
+
+	# Reject bare date objects (not datetime)
+	if isinstance(val, datetime.date):
+		return None, False, False
+
+	if not isinstance(val, str):
+		return None, False, False
+
+	s = val.strip()
+	if not re.search(r"[ T]\d{2}:\d{2}", s):
+		return None, False, False
+
+	has_subsec = bool(re.search(r"\.\d+", s))
+	parsed: Any = None
+	get_dt = getattr(getattr(frappe, "utils", None), "get_datetime", None)
+	if callable(get_dt):
+		try:
+			parsed = get_dt(s)
+		except Exception:
+			parsed = None
+	if parsed is None:
+		try:
+			iso_s = s[:-1] + "+00:00" if s.endswith("Z") else s
+			parsed = datetime.datetime.fromisoformat(iso_s)
+		except ValueError:
+			return None, False, False
+
+	if not isinstance(parsed, datetime.datetime):
+		return None, False, False
+
+	has_tz = parsed.tzinfo is not None
+	if has_tz:
+		get_sys_tz = getattr(getattr(frappe, "utils", None), "get_system_timezone", None)
+		if callable(get_sys_tz):
+			try:
+				sys_tz_name = get_sys_tz()
+				if sys_tz_name:
+					parsed = parsed.astimezone(ZoneInfo(sys_tz_name)).replace(tzinfo=None)
+			except (ZoneInfoNotFoundError, ValueError, TypeError, Exception):
+				# Fail closed if timezone cannot be safely converted
+				pass
+
+	return parsed, has_subsec, has_tz
+
+
+def _server_datetime_matches_persisted(incoming: Any, persisted: Any) -> tuple[bool, Any]:
+	"""Compare an incoming server-controlled datetime against the persisted DB value.
+
+	Accepts exact equivalent representations and ONLY the exact whole-second string
+	produced by Frappe Desk's ``moment(d).format("YYYY-MM-DD HH:mm:ss")`` serialization
+	when the persisted timestamp carries microseconds. Always returns the authoritative
+	persisted value so original microsecond precision is preserved.
+	"""
+	if _is_empty_server_value(incoming) and _is_empty_server_value(persisted):
+		return True, persisted
+	if _is_empty_server_value(incoming) or _is_empty_server_value(persisted):
+		return False, persisted
+
+	inc_dt, inc_has_subsec, inc_has_tz = _parse_server_datetime(incoming)
+	per_dt, _per_has_subsec, _per_has_tz = _parse_server_datetime(persisted)
+	if inc_dt is None or per_dt is None:
+		return False, persisted
+
+	# Exact full-precision match (both naive or both aware with matching tz semantics)
+	if (inc_dt.tzinfo is None) == (per_dt.tzinfo is None) and inc_dt == per_dt:
+		return True, persisted
+
+	# Exact proven Desk whole-second serialization loss ONLY (never blanket tolerance!)
+	if (
+		isinstance(incoming, str)
+		and not inc_has_subsec
+		and per_dt.microsecond > 0
+		and inc_dt.tzinfo is None
+		and per_dt.tzinfo is None
+	):
+		trimmed = incoming.strip()
+		if inc_has_tz:
+			if inc_dt == per_dt.replace(microsecond=0):
+				return True, persisted
+		elif trimmed in (
+			per_dt.strftime("%Y-%m-%d %H:%M:%S"),
+			per_dt.strftime("%Y-%m-%dT%H:%M:%S"),
+		):
+			return True, persisted
+
+	return False, persisted
+
+
+def _server_text_matches_persisted(incoming: Any, persisted: Any) -> bool:
+	if _is_empty_server_value(incoming) and _is_empty_server_value(persisted):
+		return True
+	if _is_empty_server_value(incoming) or _is_empty_server_value(persisted):
+		return False
+	return str(incoming) == str(persisted)
+
+
 def guard_server_managed_execution_fields(job: Any) -> None:
 	"""Prevent direct browser tampering with execution status, totals, or confirmed records."""
 	flags = getattr(job, "flags", None)
@@ -338,15 +452,30 @@ def guard_server_managed_execution_fields(job: Any) -> None:
 			frappe.PermissionError,
 		)
 
-	for fieldname in ("execution_confirmed_by", "execution_confirmed_on", "execution_fingerprint"):
-		if _has_field(job, fieldname) and _get(job, fieldname) != _get(before, fieldname):
+	for fieldname in ("execution_confirmed_by", "execution_fingerprint"):
+		if _has_field(job, fieldname):
+			persisted_val = _get(before, fieldname)
+			if not _server_text_matches_persisted(_get(job, fieldname), persisted_val):
+				frappe.throw(
+					f"Field '{fieldname}' is server-controlled and cannot be edited directly.",
+					frappe.PermissionError,
+				)
+			_set(job, fieldname, persisted_val)
+
+	if _has_field(job, "execution_confirmed_on"):
+		persisted_ts = _get(before, "execution_confirmed_on")
+		matched, authoritative_ts = _server_datetime_matches_persisted(_get(job, "execution_confirmed_on"), persisted_ts)
+		if not matched:
 			frappe.throw(
-				f"Field '{fieldname}' is server-controlled and cannot be edited directly.",
+				"Field 'execution_confirmed_on' is server-controlled and cannot be edited directly.",
 				frappe.PermissionError,
 			)
+		# Always retain the authoritative persisted value (preserving original microseconds)
+		_set(job, "execution_confirmed_on", authoritative_ts)
 
-	# When execution is Confirmed on a draft (or posted), lock execution/source/demand edits
-	if prev_status == EXECUTION_STATUS_CONFIRMED and cint(_get(job, "docstatus")) == 0:
+	# When execution is Confirmed on a draft (including during Draft -> Submit transition),
+	# lock execution/source/demand edits.
+	if prev_status == EXECUTION_STATUS_CONFIRMED and cint(_get(before, "docstatus")) == 0:
 		if _rows_signature(_get(job, "pieces") or [], PIECE_DEMAND_FIELDS + PIECE_EXECUTION_EDITABLE_FIELDS) != _rows_signature(
 			_get(before, "pieces") or [], PIECE_DEMAND_FIELDS + PIECE_EXECUTION_EDITABLE_FIELDS
 		):
@@ -381,7 +510,7 @@ def _rows_signature(rows: Sequence[Any], fields: Sequence[str]) -> list[tuple[An
 		item = []
 		for f in fields:
 			v = _get(r, f)
-			if isinstance(v, (int, float)) and not isinstance(v, bool):
+			if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool):
 				item.append(round(float(v), 6))
 			else:
 				item.append("" if v is None else str(v).strip())
@@ -2180,6 +2309,7 @@ def initialize_actual_execution(
 	return {
 		"ok": True,
 		"execution_status": locked.execution_status,
+		"modified": str(locked.modified or ""),
 		"summary": build_execution_summary_payload(locked),
 		"message": "Actual cutting execution initialized. Review actual results and confirm separately.",
 	}
@@ -2292,6 +2422,7 @@ def confirm_cutting_execution(
 		"execution_confirmed_by": user,
 		"execution_confirmed_on": str(ts),
 		"execution_fingerprint": fp,
+		"modified": str(locked.modified or ""),
 		"summary": build_execution_summary_payload(locked),
 		"message": "Cutting execution confirmed. Inventory remains unchanged until Repack #1 is submitted.",
 	}
@@ -2394,5 +2525,6 @@ def reopen_cutting_execution(
 	return {
 		"ok": True,
 		"execution_status": EXECUTION_STATUS_IN_PROGRESS,
+		"modified": str(locked.modified or ""),
 		"message": "Cutting execution reopened for controlled editing.",
 	}
