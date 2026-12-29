@@ -2,6 +2,8 @@
 
 Milestone **OPT-2.5** establishes the minimum reliable **Planned vs. Actual Cutting Execution** workflow required before Eagle Glass go-live, while keeping the approved Glass Cutting Plan strictly immutable and preserving Manual, COP, and historical submitted records.
 
+> **OPT-2.5.1 Hotfix Note:** For the confirmed Desk submission datetime guard fix (`OPT25-LIVE-001`), Progress Report & Processing Job posted Cut WIP separation (`OPT25-LIVE-002`), Clear Plan area refresh/restoration, Sales Order duplication hygiene, and targeted post-deployment UAT gates, see [14_opt2_5_1_hotfix_and_uat_readiness.md](14_opt2_5_1_hotfix_and_uat_readiness.md).
+
 ## 1. Execution Lifecycle
 
 ```text
