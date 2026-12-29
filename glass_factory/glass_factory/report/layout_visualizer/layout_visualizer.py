@@ -145,6 +145,7 @@ def _render_opt2_plan(job, plan_name: str):
 		{"fieldname": "sheet", "label": "Sheet", "fieldtype": "Data", "width": 120},
 		{"fieldname": "callout", "label": "#", "fieldtype": "Int", "width": 50},
 		{"fieldname": "placement_id", "label": "Piece ID", "fieldtype": "Data", "width": 110},
+		{"fieldname": "deterministic_piece_uid", "label": "Trace UID", "fieldtype": "Data", "width": 200},
 		{"fieldname": "material", "label": "Material", "fieldtype": "Data", "width": 120},
 		{"fieldname": "item_code", "label": "Item Code", "fieldtype": "Data", "width": 210},
 		{"fieldname": "width_mm", "label": "Placed W (mm)", "fieldtype": "Float", "width": 100},
@@ -160,6 +161,7 @@ def _render_opt2_plan(job, plan_name: str):
 			"sheet": r["sheet"],
 			"callout": r["callout"],
 			"placement_id": r["placement_id"],
+			"deterministic_piece_uid": r.get("deterministic_piece_uid") or "",
 			"material": r["material"],
 			"item_code": r["item_code"],
 			"width_mm": r["width_mm"],
@@ -737,8 +739,23 @@ def _styles() -> str:
 .gf-lv-tabs { display:flex; flex-wrap:wrap; gap:6px; }
 .gf-lv-tab { padding:5px 10px; border:1px solid var(--border-color); background:var(--fg-color); border-radius:6px; font-size:12px; cursor:pointer; }
 .gf-lv-tab.is-active { background:var(--primary); color:#fff; border-color:var(--primary); }
-.gf-lv-zoom button { padding:4px 9px; border:1px solid var(--border-color); background:var(--fg-color); border-radius:4px; font-size:12px; margin-left:4px; cursor:pointer; }
-.gf-lv-viewport { overflow:auto; max-height:620px; border:1px solid var(--border-color); border-radius:6px; padding:8px; background:#f8fafc; }
+.gf-lv-zoom { display:inline-flex; align-items:center; gap:4px; }
+.gf-lv-zoom button { padding:4px 9px; border:1px solid var(--border-color); background:var(--fg-color); border-radius:4px; font-size:12px; cursor:pointer; }
+.gf-lv-zoom button:disabled { opacity:0.45; cursor:not-allowed; }
+.gf-lv-zoom-label { min-width:44px; text-align:center; font-size:12px; font-weight:600; color:var(--text-color); font-variant-numeric:tabular-nums; }
+.gf-lv-viewport { overflow:auto; max-height:600px; min-height:240px; border:1px solid var(--border-color); border-radius:6px; padding:12px; background:#f8fafc; cursor:grab; }
+.gf-lv-viewport.is-panning { cursor:grabbing; user-select:none; }
+.gf-lv-canvas-stage { display:flex; justify-content:center; align-items:flex-start; min-width:100%; width:fit-content; margin:0 auto; }
+.gf-sheet-svg { display:block; max-width:none; height:auto; background:#ffffff; border-radius:4px; box-shadow:0 1px 3px rgba(15,23,42,0.08); }
 .gf-piece { cursor:pointer; }
+.gf-cut { cursor:pointer; }
+.gf-cut.is-highlighted line { stroke-width:3.2; stroke-opacity:1; }
+.gf-cut.is-highlighted .gf-cut-parent-highlight { display:inline !important; }
+.gf-cut-table-wrap { margin-top:12px; overflow-x:auto; }
+.gf-cut-table-title { font-size:12px; font-weight:600; color:var(--text-muted); margin-bottom:4px; }
+.gf-cut-table { font-size:11.5px; margin-bottom:0; }
+.gf-cut-table tr.gf-cut-row { cursor:pointer; }
+.gf-cut-table tr.gf-cut-row:hover { background:rgba(245,158,11,0.1); }
+.gf-cut-table tr.gf-cut-row.is-selected { background:rgba(245,158,11,0.22); }
 </style>
 """

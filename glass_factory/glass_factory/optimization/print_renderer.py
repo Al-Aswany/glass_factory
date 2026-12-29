@@ -10,7 +10,10 @@ from collections import defaultdict
 from html import escape
 from typing import Any
 
-from glass_factory.glass_factory.optimization.svg_renderer import render_interactive_sheet_svg
+from glass_factory.glass_factory.optimization.svg_renderer import (
+	format_cut_instruction_row,
+	render_interactive_sheet_svg,
+)
 
 # ---------------------------------------------------------------------------
 # Pure-Python Code 128B Encoder & Round-Trip Verifier (zero external deps)
@@ -395,18 +398,23 @@ def render_cut_map_pack_html(
 			def _cuts_table(rows_slice: list[dict]) -> str:
 				if not rows_slice:
 					return '<div class="gf-meta">No guillotine cuts recorded.</div>'
-				rows = "".join(
-					f"<tr><td>C{int(c.get('sequence') or 0)}</td>"
-					f"<td>{int(c.get('stage') or 0)}</td>"
-					f"<td>{_esc(c.get('orientation'))}{' (trim)' if c.get('is_trailing_trim') else ''}</td>"
-					f"<td>{float(c.get('position_mm') or 0):g}</td>"
-					f"<td>{float(c.get('kerf_mm') or 0):g}</td></tr>"
-					for c in rows_slice
-				)
+				rows = []
+				for c in rows_slice:
+					info = format_cut_instruction_row(c)
+					rows.append(
+						f"<tr><td><b>{_esc(info['cut_id'])}</b></td>"
+						f"<td>{info['sequence']}</td>"
+						f"<td>{info['stage']}</td>"
+						f"<td>{_esc(info['orientation_label'])}</td>"
+						f"<td>{info['position_mm']:g}</td>"
+						f"<td>{info['kerf_mm']:g}</td>"
+						f"<td>{_esc(info['parent_rect_label'])}</td>"
+						f"<td>{_esc(info['subpanels_label'])}</td></tr>"
+					)
 				return (
-					'<div class="gf-subhead">Ordered Guillotine Cuts</div>'
-					'<table class="gf-tbl"><thead><tr><th>Cut</th><th>Stage</th><th>Orientation</th><th>Pos (mm)</th><th>Kerf (mm)</th></tr></thead>'
-					f"<tbody>{rows}</tbody></table>"
+					'<div class="gf-subhead">Ordered Guillotine Cuts (Origin Bottom-Left)</div>'
+					'<table class="gf-tbl"><thead><tr><th>Cut ID</th><th>Seq</th><th>Stage</th><th>Orientation</th><th>Pos (mm)</th><th>Kerf (mm)</th><th>Parent Section</th><th>Subpanels (mm)</th></tr></thead>'
+					f"<tbody>{''.join(rows)}</tbody></table>"
 				)
 
 			def _pieces_table(rows_slice: list[dict]) -> str:
@@ -415,6 +423,7 @@ def render_cut_map_pack_html(
 				rows = "".join(
 					f"<tr><td>#{r['callout']}</td>"
 					f"<td>{_esc(r['placement_id'])}</td>"
+					f"<td style='font-family:monospace;font-size:6.8pt'>{_esc(r.get('deterministic_piece_uid') or '—')}</td>"
 					f"<td>{r['width_mm']:g} x {r['height_mm']:g}{' [R]' if r['rotated'] else ''}</td>"
 					f"<td>({r['x_mm']:g}, {r['y_mm']:g})</td>"
 					f"<td>{_esc(r['sales_order'])}</td>"
@@ -425,7 +434,7 @@ def render_cut_map_pack_html(
 				cust_th = "<th>Customer</th>" if include_customer else ""
 				return (
 					'<div class="gf-subhead">Piece Checklist</div>'
-					f'<table class="gf-tbl"><thead><tr><th>#</th><th>Piece ID</th><th>Placed (mm)</th><th>Origin (mm)</th><th>Order</th>{cust_th}<th>Operations</th><th>Cut</th></tr></thead>'
+					f'<table class="gf-tbl"><thead><tr><th>#</th><th>Piece ID</th><th>Trace UID</th><th>Placed (mm)</th><th>Origin (mm)</th><th>Order</th>{cust_th}<th>Operations</th><th>Cut</th></tr></thead>'
 					f"<tbody>{rows}</tbody></table>"
 				)
 
@@ -498,7 +507,8 @@ def render_piece_labels_html(
 	labels: list[str] = []
 
 	for idx, (mat_key, pl) in enumerate(all_pieces, start=1):
-		trace_id = str(pl.get("deterministic_piece_uid") or pl.get("placement_id") or f"{job_name}-R{revision_number}-P{idx}")
+		placement_id = str(pl.get("placement_id") or pl.get("piece_id") or f"P{idx}")
+		trace_id = str(pl.get("deterministic_piece_uid") or placement_id or f"{job_name}-R{revision_number}-P{idx}")
 		barcode_svg = render_code128_svg(trace_id)
 		qr_svg = render_local_qr_svg(trace_id, scale=2) if include_qr_if_available else None
 		orig_w = float(pl.get("original_width_mm") or pl.get("width_mm") or 0.0)
@@ -510,10 +520,10 @@ def render_piece_labels_html(
 		)
 		qr_block = f'<div style="width:16mm;flex:0 0 16mm">{qr_svg}</div>' if qr_svg else ""
 		labels.append(
-			f'<div class="gf-label-page" data-piece-index="{idx}" data-piece-uid="{_esc(trace_id)}">'
+			f'<div class="gf-label-page" data-piece-index="{idx}" data-placement-id="{_esc(placement_id)}" data-piece-uid="{_esc(trace_id)}">'
 			f'{watermark}'
 			f'<div class="gf-label-top">'
-			f'<span class="gf-label-job">{_esc(job_name)} &bull; Rev {int(revision_number)}</span>'
+			f'<span class="gf-label-job">{_esc(job_name)} &bull; Rev {int(revision_number)} &bull; {_esc(placement_id)}</span>'
 			f'<span class="gf-label-idx">{idx} / {total}</span>'
 			f'</div>'
 			f'<div class="gf-label-dims">{orig_w:g} &times; {orig_h:g} mm</div>'

@@ -265,6 +265,48 @@ def _safe_pct(num: float, den: float) -> float:
 	return round((num / den) * 100.0, 2) if den > 0 else 0.0
 
 
+def format_cut_instruction_row(cut: dict) -> dict:
+	"""Format a guillotine cut instruction with unambiguous parent section and subpanels."""
+	seq = int(cut.get("sequence") or 0)
+	stage = int(cut.get("stage") or 0)
+	orient = str(cut.get("orientation") or "")
+	pos = float(cut.get("position_mm") or 0.0)
+	kerf = float(cut.get("kerf_mm") or 0.0)
+	is_trim = bool(cut.get("is_trailing_trim"))
+	pr = cut.get("parent_rect") or {}
+	pr_x = float(pr.get("x_mm") or 0.0)
+	pr_y = float(pr.get("y_mm") or 0.0)
+	pr_w = float(pr.get("width_mm") or 0.0)
+	pr_h = float(pr.get("height_mm") or 0.0)
+	parent_rect_label = (
+		f"{pr_w:g} × {pr_h:g} mm @ ({pr_x:g}, {pr_y:g})"  # noqa: RUF001
+		if pr_w > 0 and pr_h > 0
+		else "—"
+	)
+	child_rects = cut.get("child_rects") or []
+	subpanels_label = (
+		", ".join(
+			f"{float(r.get('width_mm') or 0):g} × {float(r.get('height_mm') or 0):g}"  # noqa: RUF001
+			for r in child_rects
+			if float(r.get("width_mm") or 0) > 0 and float(r.get("height_mm") or 0) > 0
+		)
+		or "—"
+	)
+	return {
+		"cut_id": f"C{seq}" if seq else "—",
+		"sequence": seq,
+		"stage": stage,
+		"orientation": orient,
+		"orientation_label": f"{orient}{' (trim)' if is_trim else ''}",
+		"position_mm": pos,
+		"kerf_mm": kerf,
+		"parent_node_id": cut.get("parent_node_id"),
+		"parent_rect_label": parent_rect_label,
+		"subpanels_label": subpanels_label,
+		"is_trailing_trim": is_trim,
+	}
+
+
 def render_interactive_sheet_svg(
 	*,
 	sheet: dict,
@@ -315,8 +357,9 @@ def render_interactive_sheet_svg(
 
 	parts = [
 		f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {canvas_w:.1f} {canvas_h:.1f}" '
-		f'width="{canvas_w:.0f}" height="{canvas_h:.0f}" class="gf-sheet-svg" '
-		f'data-sheet-id="{_esc(sid)}" role="img" aria-label="Cut map for {_esc(sid)}">',
+		f'width="{canvas_w:.0f}" height="{canvas_h:.0f}" '
+		f'data-base-width="{canvas_w:.1f}" data-base-height="{canvas_h:.1f}" '
+		f'class="gf-sheet-svg" data-sheet-id="{_esc(sid)}" role="img" aria-label="Cut map for {_esc(sid)}">',
 		"<defs>",
 		f'<pattern id="{hatch_id}" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">',
 		'<rect width="8" height="8" fill="#e2e8f0"/>',
@@ -433,7 +476,7 @@ def render_interactive_sheet_svg(
 		)
 
 		parts.append(
-			f'<g class="gf-piece" data-placement-id="{_esc(pid)}" data-callout="{idx}" '
+			f'<g class="gf-piece" data-placement-id="{_esc(pid)}" data-piece-uid="{_esc(det_uid)}" data-callout="{idx}" '
 			f'data-sheet-id="{_esc(sid)}">'
 			f"<title>{tooltip}</title>"
 			f'<rect x="{px:.2f}" y="{py:.2f}" width="{pw:.2f}" height="{ph:.2f}" '
@@ -441,10 +484,11 @@ def render_interactive_sheet_svg(
 			f'stroke="#0f172a" stroke-width="{"1.2" if print_mode else "1.0"}"/>'
 		)
 		if not dense_sheet and pw >= 60 and ph >= 32:
+			piece_heading = f"#{idx} {pid}{rot_tag}"
 			parts.append(
 				f'<text x="{px + pw / 2:.2f}" y="{py + ph / 2 - 2:.2f}" text-anchor="middle" '
 				f'font-family="Inter, Arial, sans-serif" font-size="9.5" font-weight="700" fill="{text_color}">'
-				f'{_esc(f"#{idx} {pl.get("piece_id") or pid}{rot_tag}")}</text>'
+				f'{_esc(piece_heading)}</text>'
 				f'<text x="{px + pw / 2:.2f}" y="{py + ph / 2 + 10:.2f}" text-anchor="middle" '
 				f'font-family="Inter, Arial, sans-serif" font-size="8.2" fill="{sub_color}">'
 				f'{p_w_mm:g}x{p_h_mm:g}</text>'
@@ -461,13 +505,16 @@ def render_interactive_sheet_svg(
 
 	# Verified guillotine cuts by stage (never invented from placement order)
 	stage_colors = {1: "#dc2626", 2: "#2563eb", 3: "#7c3aed", 4: "#0f766e"}
+	placed_badges: list[tuple[float, float]] = []
 	for cut in cuts:
+		cut_info = format_cut_instruction_row(cut)
 		pr = cut.get("parent_rect") or {}
-		stage = int(cut.get("stage") or 1)
-		seq = int(cut.get("sequence") or 0)
-		pos = float(cut.get("position_mm") or 0.0)
-		orient = str(cut.get("orientation") or "vertical")
-		is_trim = bool(cut.get("is_trailing_trim"))
+		stage = cut_info["stage"] or 1
+		seq = cut_info["sequence"]
+		pos = cut_info["position_mm"]
+		orient = cut_info["orientation"] or "vertical"
+		is_trim = cut_info["is_trailing_trim"]
+		parent_node_id = cut.get("parent_node_id")
 		stroke = stage_colors.get(stage, "#475569")
 		dash = "2,2" if is_trim else ("none" if stage == 1 else "5,2")
 		pr_x = float(pr.get("x_mm") or 0.0)
@@ -484,18 +531,41 @@ def render_interactive_sheet_svg(
 			x1 = ox + pr_x * scale
 			x2 = ox + (pr_x + pr_w) * scale
 			lx, ly = (x1 + x2) / 2, y1 - 3
+
+		# Stagger overlapping C-labels slightly so two cuts at the same line stay readable.
+		for bx, by in placed_badges:
+			if abs(lx - bx) < 14 and abs(ly - by) < 14:
+				if orient == "vertical":
+					ly = by + 16
+				else:
+					lx = bx + 16
+		placed_badges.append((lx, ly))
+
+		parent_highlight_rect = ""
+		if pr_w > 0 and pr_h > 0:
+			parent_highlight_rect = (
+				f'<rect class="gf-cut-parent-highlight" '
+				f'x="{ox + pr_x * scale:.2f}" y="{to_svg_y(pr_y, pr_h):.2f}" '
+				f'width="{pr_w * scale:.2f}" height="{pr_h * scale:.2f}" '
+				'fill="rgba(245,158,11,0.16)" stroke="#d97706" stroke-width="1.8" '
+				'stroke-dasharray="6,3" pointer-events="none" style="display:none"/>'
+			)
+
 		parts.append(
-			f'<g class="gf-cut" data-cut-seq="{seq}" data-cut-stage="{stage}" '
-			f'data-sheet-id="{_esc(sid)}">'
-			f'<title>Cut #{seq} | Stage {stage} | {_esc(orient)} @ {pos:g} mm'
+			f'<g class="gf-cut" data-cut-id="{_esc(cut_info["cut_id"])}" data-cut-seq="{seq}" '
+			f'data-cut-stage="{stage}" data-parent-node-id="{_esc(parent_node_id)}" '
+			f'data-parent-rect="{pr_x:g},{pr_y:g},{pr_w:g},{pr_h:g}" data-sheet-id="{_esc(sid)}">'
+			f'<title>{_esc(cut_info["cut_id"])} | Stage {stage} | {_esc(orient)} @ {pos:g} mm | '
+			f'Kerf {cut_info["kerf_mm"]:g} mm | Parent: {_esc(cut_info["parent_rect_label"])}'
 			f'{" [trailing trim]" if is_trim else ""}</title>'
+			f'{parent_highlight_rect}'
 			f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" '
 			f'stroke="{stroke}" stroke-width="{"1.5" if stage == 1 else "1.1"}" '
 			f'stroke-dasharray="{dash}" stroke-opacity="0.88"/>'
 		)
 		if seq and ((abs(y2 - y1) > 36) or (abs(x2 - x1) > 36)):
 			parts.append(
-				f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="7" fill="#ffffff" stroke="{stroke}" stroke-width="0.9"/>'
+				f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="7.5" fill="#ffffff" stroke="{stroke}" stroke-width="1.0"/>'
 				f'<text x="{lx:.1f}" y="{ly + 2.5:.1f}" text-anchor="middle" '
 				f'font-family="Inter, Arial, sans-serif" font-size="6.8" font-weight="700" fill="{stroke}">'
 				f"C{seq}</text>"
@@ -547,15 +617,42 @@ def render_plan_sheets_html(
 		for us in res.get("used_sheets") or []:
 			sheet_global_idx += 1
 			sid = str(us.get("sheet_instance_id") or f"SHEET-{sheet_global_idx}")
+			ordered_cuts = sorted(cuts_by_sheet.get(sid, []), key=lambda c: int(c.get("sequence") or 0))
 			svg, callouts = render_interactive_sheet_svg(
 				sheet=us,
 				placements=pls_by_sheet.get(sid, []),
 				remaining_rectangles=rems_by_sheet.get(sid, []),
-				cuts=sorted(cuts_by_sheet.get(sid, []), key=lambda c: int(c.get("sequence") or 0)),
+				cuts=ordered_cuts,
 				include_customer=include_customer,
 			)
 			for c_row in callouts:
 				all_table_rows.append({"sheet": sid, "material": mat_key, **c_row})
+
+			cut_rows_html = ""
+			if ordered_cuts:
+				tr_items = []
+				for cut in ordered_cuts:
+					info = format_cut_instruction_row(cut)
+					tr_items.append(
+						f'<tr class="gf-cut-row" data-cut-id="{_esc(info["cut_id"])}" '
+						f'data-cut-seq="{info["sequence"]}" data-sheet-id="{_esc(sid)}">'
+						f'<td><b>{_esc(info["cut_id"])}</b></td>'
+						f'<td>{info["sequence"]}</td>'
+						f'<td>{info["stage"]}</td>'
+						f'<td>{_esc(info["orientation_label"])}</td>'
+						f'<td>{info["position_mm"]:g}</td>'
+						f'<td>{info["kerf_mm"]:g}</td>'
+						f'<td>{_esc(info["parent_rect_label"])}</td>'
+						f'<td>{_esc(info["subpanels_label"])}</td>'
+						"</tr>"
+					)
+				cut_rows_html = (
+					'<div class="gf-cut-table-wrap">'
+					'<div class="gf-cut-table-title">Ordered Guillotine Cut Sequence (click a cut to highlight its parent section)</div>'
+					f'<table class="table table-bordered table-condensed gf-cut-table" data-cut-table="{_esc(sid)}">'
+					'<thead><tr><th>Cut ID</th><th>Seq</th><th>Stage</th><th>Orientation</th><th>Pos (mm)</th><th>Kerf (mm)</th><th>Parent Section</th><th>Subpanels (mm)</th></tr></thead>'
+					f'<tbody>{"".join(tr_items)}</tbody></table></div>'
+				)
 
 			s_gross = float(us.get("original_area_m2") or 0.0)
 			s_piece = float(us.get("used_piece_area_m2") or 0.0)
@@ -564,8 +661,9 @@ def render_plan_sheets_html(
 				f'<button type="button" class="gf-lv-tab{" is-active" if sheet_global_idx == 1 else ""}" '
 				f'data-target-sheet="{_esc(sid)}">{_esc(sid)} ({_esc(mat_key)})</button>'
 			)
+			card_style = "" if sheet_global_idx == 1 else ' style="display:none"'
 			cards.append(
-				f'<div class="lv-card gf-lv-sheet-card" data-sheet-card="{_esc(sid)}">'
+				f'<div class="lv-card gf-lv-sheet-card" data-sheet-card="{_esc(sid)}"{card_style}>'
 				f'<div class="lv-card-head">'
 				f'<div><span class="lv-sheet-tag">{_esc(sid)}</span>'
 				f'<span class="lv-sheet-dim">{_esc(us.get("item_code") or "")} • '
@@ -578,7 +676,10 @@ def render_plan_sheets_html(
 				f'<span class="lv-metric lv-util"><b>{_safe_pct(s_piece + s_rem, s_gross):.1f}%</b> util</span>'
 				f'<span class="lv-metric"><b>{int(us.get("guillotine_stages_used") or 0)}</b> stages</span>'
 				f'</div></div>'
-				f'<div class="gf-lv-viewport" data-sheet-viewport="{_esc(sid)}">{svg}</div>'
+				f'<div class="gf-lv-viewport" data-sheet-viewport="{_esc(sid)}">'
+				f'<div class="gf-lv-canvas-stage">{svg}</div>'
+				f'</div>'
+				f'{cut_rows_html}'
 				f'</div>'
 			)
 
@@ -600,9 +701,11 @@ def render_plan_sheets_html(
 		'<div class="gf-lv-toolbar">'
 		'<div class="gf-lv-tabs">' + "".join(tabs) + '</div>'
 		'<div class="gf-lv-zoom">'
-		'<button type="button" data-zoom-action="in">+</button>'
-		'<button type="button" data-zoom-action="out">-</button>'
-		'<button type="button" data-zoom-action="fit">Fit</button>'
+		'<button type="button" data-zoom-action="out" title="Zoom out">-</button>'
+		'<span class="gf-lv-zoom-label" data-zoom-label>100%</span>'
+		'<button type="button" data-zoom-action="in" title="Zoom in">+</button>'
+		'<button type="button" data-zoom-action="fit" title="Fit sheet to container">Fit</button>'
+		'<button type="button" data-zoom-action="reset" title="Reset view to 100%">Reset</button>'
 		'</div></div>'
 	)
 	legend = (

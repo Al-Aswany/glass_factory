@@ -169,6 +169,14 @@
 					const body = rows
 						.map((c) => {
 							const disabled = c.eligible ? "" : "disabled";
+							const unsuitable = c.physically_suitable === false;
+							const rowStyle = unsuitable ? ' style="background:#f8fafc;color:#64748b"' : "";
+							const defaultQty = c.eligible && !unsuitable ? Math.min(1, Math.floor(c.available_qty)) : 0;
+							const suitBadge = unsuitable
+								? `<span class="text-warning" style="font-weight:600">${esc(c.suitability_note || __("Cannot fit any required piece."))}</span>`
+								: c.suitability_status === "fits_partial"
+									? `<span class="text-info">${esc(c.suitability_note || __("Partial fit"))}</span>`
+									: `<span class="text-success">${__("Suitable")}</span>`;
 							const conflictTxt = (c.conflicts || [])
 								.map((cf) => `${esc(cf.conflict_level)}: ${esc(cf.reference_label)} (${cf.qty_committed})`)
 								.join("<br>");
@@ -178,7 +186,7 @@
 									: c.valuation
 										? __("Restricted")
 										: "—";
-							return `<tr>
+							return `<tr data-candidate-id="${esc(c.candidate_id)}" data-suitable="${unsuitable ? "0" : "1"}"${rowStyle}>
 								<td><input type="checkbox" class="gf-src-pick" ${disabled}
 									data-cid="${esc(c.candidate_id)}"
 									data-item="${esc(c.item_code)}"
@@ -191,10 +199,10 @@
 								<td>${c.length_mm}x${c.width_mm}</td>
 								<td>${c.physical_qty}</td>
 								<td>${c.available_qty}</td>
-								<td><input type="number" min="1" max="${Math.floor(c.available_qty)}" step="1"
+								<td><input type="number" min="0" max="${Math.floor(c.available_qty)}" step="1"
 									class="form-control input-xs gf-src-qty" style="width:70px"
-									data-cid="${esc(c.candidate_id)}" value="${c.eligible ? Math.min(1, Math.floor(c.available_qty)) : 0}" ${disabled}></td>
-								<td>${conflictTxt || esc(c.ineligible_reason || "—")}</td>
+									data-cid="${esc(c.candidate_id)}" value="${defaultQty}" ${disabled}></td>
+								<td>${suitBadge}${conflictTxt || c.ineligible_reason ? `<br>${conflictTxt || esc(c.ineligible_reason)}` : ""}</td>
 								<td>${valTxt}</td>
 							</tr>`;
 						})
@@ -202,7 +210,7 @@
 					dlg.fields_dict.candidates_html.$wrapper.html(`
 						<div style="max-height:360px;overflow:auto">
 						<table class="table table-bordered table-condensed" style="font-size:12px">
-							<thead><tr><th></th><th>${__("Item")}</th><th>${__("Batch")}</th><th>${__("Type")}</th><th>${__("Dims (mm)")}</th><th>${__("Phys")}</th><th>${__("Avail")}</th><th>${__("Use")}</th><th>${__("Conflicts / Status")}</th><th>${__("Valuation")}</th></tr></thead>
+							<thead><tr><th></th><th>${__("Item")}</th><th>${__("Batch")}</th><th>${__("Type")}</th><th>${__("Dims (mm)")}</th><th>${__("Phys")}</th><th>${__("Avail")}</th><th>${__("Use")}</th><th>${__("Suitability / Status")}</th><th>${__("Valuation")}</th></tr></thead>
 							<tbody>${body}</tbody>
 						</table></div>
 					`);
@@ -299,6 +307,103 @@
 		dlg.show();
 	}
 
+	function buildApplyPreviewHtml(message, planName) {
+		const summary = message.summary || {};
+		const recRows = message.reconciliation_rows || [];
+		const hardBlockers = (message.can_apply_with_reconciliation ? [] : message.blockers || [])
+			.map((b) => `<li class="text-danger">${esc(b)}</li>`)
+			.join("");
+		const warnings = (message.warnings || [])
+			.map((w) => `<li class="text-warning">${esc(w)}</li>`)
+			.join("");
+		const replacementCount = Number(summary.sources_requiring_replacement || 0);
+		const summaryHtml = `
+			<div class="gf-apply-summary" style="display:flex;flex-wrap:wrap;gap:10px;padding:10px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:6px;margin-bottom:10px;font-size:12px">
+				<span><strong>${__("Approved Plan")}:</strong> ${esc(planName)}</span>
+				<span><strong>${__("Required Sources")}:</strong> ${esc(summary.required_sources ?? 0)}</span>
+				<span><strong>${__("Existing Sources")}:</strong> ${esc(summary.existing_sources ?? 0)}</span>
+				<span><strong>${__("Exact Matches")}:</strong> ${esc(summary.exact_matches ?? 0)}</span>
+				<span><strong>${__("New Sources")}:</strong> ${esc(summary.new_sources ?? 0)}</span>
+				<span><strong>${__("Sources Requiring Replacement")}:</strong> ${esc(replacementCount)}</span>
+				<span><strong>${__("Unresolved Conflicts")}:</strong> ${esc(summary.unresolved_conflicts ?? 0)}</span>
+			</div>
+		`;
+		const replaceWarnHtml = replacementCount > 0
+			? `<div class="alert alert-warning" style="font-size:12px;padding:8px 10px;margin-bottom:10px">
+				<strong>${__("Replacement Notice")}:</strong>
+				${__("One or more existing manual source rows differ from the approved plan and will be replaced. Their original details are backed up and will be restored if you Clear Plan.")}
+			</div>`
+			: "";
+		const tableRows = recRows.length
+			? recRows
+				.map((r) => {
+					const actionLabel = r.proposed_action_label || r.proposed_action || "";
+					const rowCls = r.proposed_action === "block_conflict"
+						? "danger"
+						: r.is_replacement
+							? "warning"
+							: r.proposed_action === "adopt_manual"
+								? "info"
+								: "";
+					const dims = r.dimensions_mm || r.planned_dimensions_mm || "—";
+					const qty = r.qty ?? r.planned_qty ?? "—";
+					const item = r.item_code || r.planned_item_code || "—";
+					const batch = r.batch_no || r.planned_batch_no || "—";
+					return `<tr class="${rowCls}">
+						<td>${esc(r.existing_row || "—")}</td>
+						<td>${esc(item)}</td>
+						<td>${esc(batch)}</td>
+						<td>${esc(dims)}</td>
+						<td>${esc(qty)}</td>
+						<td>${esc(r.planned_sheet || "—")}</td>
+						<td><strong>${esc(actionLabel)}</strong>${r.reason ? `<div class="text-muted" style="font-size:11px">${esc(r.reason)}</div>` : ""}</td>
+					</tr>`;
+				})
+				.join("")
+			: (message.changes || [])
+				.map((c) => `<tr><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>${esc(c.row_key)}</td><td>${esc(c.action)}: ${esc(c.reason)}</td></tr>`)
+				.join("");
+		return `
+			${summaryHtml}
+			${hardBlockers ? `<div class="alert alert-danger" style="font-size:12px;padding:8px 10px"><ul style="margin:0;padding-left:18px">${hardBlockers}</ul></div>` : ""}
+			${replaceWarnHtml}
+			${warnings && !replacementCount ? `<ul style="font-size:12px">${warnings}</ul>` : ""}
+			<div style="max-height:320px;overflow:auto">
+			<table class="table table-bordered table-condensed" style="font-size:12px">
+				<thead><tr>
+					<th>${__("Existing Row")}</th>
+					<th>${__("Item")}</th>
+					<th>${__("Batch")}</th>
+					<th>${__("Dimensions")}</th>
+					<th>${__("Qty")}</th>
+					<th>${__("Planned Sheet")}</th>
+					<th>${__("Proposed Action")}</th>
+				</tr></thead>
+				<tbody>${tableRows}</tbody>
+			</table></div>
+		`;
+	}
+
+	function buildReconciliationPayload(message, frm, planName) {
+		const confirmedActions = (message.reconciliation_rows || [])
+			.filter((r) => r.requires_confirmation)
+			.map((r) => ({
+				existing_row: r.existing_row || "",
+				planned_sheet: r.planned_sheet || "",
+				proposed_action: r.proposed_action || "",
+			}));
+		return {
+			cutting_job: frm.doc.name,
+			plan_name: planName,
+			revision_number: message.revision_number,
+			plan_digest: message.plan_digest || "",
+			doc_modified: message.doc_modified || frm.doc.modified || "",
+			source_sheets_fingerprint: message.source_sheets_fingerprint || "",
+			preview_fingerprint: message.preview_fingerprint || "",
+			confirmed_actions: confirmedActions,
+		};
+	}
+
 	function openApplyPreview(frm, planName) {
 		if (!ensureSaved(frm, __("applying a plan"))) return;
 		frappe.call({
@@ -307,35 +412,79 @@
 			freeze: true,
 			callback({ message }) {
 				if (!message) return;
-				const blockers = (message.blockers || []).map((b) => `<li class="text-danger">${esc(b)}</li>`).join("");
-				const rows = (message.changes || [])
-					.map((c) => `<tr><td>${esc(c.action)}</td><td>${esc(c.row_key)}</td><td>${esc(c.reason)}</td></tr>`)
-					.join("");
+				const canProceed = Boolean(message.can_apply_directly || message.can_apply_with_reconciliation);
+				const needsConfirm = Boolean(message.requires_confirmation && message.can_apply_with_reconciliation);
+				const fields = [{ fieldname: "html", fieldtype: "HTML" }];
+				if (needsConfirm) {
+					fields.push({
+						fieldname: "confirm_reconciliation",
+						fieldtype: "Check",
+						default: 0,
+						label: __("I confirm the listed source-sheet changes and want to apply the approved cutting plan."),
+					});
+				}
+				let applyInFlight = false;
 				const dlg = new frappe.ui.Dialog({
 					title: __("Apply Plan Preview — {0}", [planName]),
 					size: "large",
-					fields: [{ fieldname: "html", fieldtype: "HTML" }],
-					primary_action_label: message.can_apply ? __("Apply Plan") : __("Close"),
+					fields,
+					primary_action_label: canProceed ? __("Apply Plan") : __("Close"),
 					primary_action() {
-						if (!message.can_apply) {
+						if (!canProceed) {
 							dlg.hide();
 							return;
 						}
+						if (applyInFlight) return;
+						if (needsConfirm && !dlg.get_value("confirm_reconciliation")) {
+							frappe.msgprint(__("Please confirm the listed source-sheet changes before applying."));
+							return;
+						}
+						applyInFlight = true;
+						if (typeof dlg.get_primary_btn === "function") {
+							dlg.get_primary_btn().prop("disabled", true);
+						}
+						const args = {
+							cutting_job_name: frm.doc.name,
+							plan_name: planName,
+							expected_modified: message.doc_modified || frm.doc.modified,
+						};
+						if (needsConfirm) {
+							args.reconcile_manual_sources = 1;
+							args.reconciliation = JSON.stringify(buildReconciliationPayload(message, frm, planName));
+						}
 						frappe.call({
 							method: `${API_PREFIX}.apply_cutting_plan`,
-							args: { cutting_job_name: frm.doc.name, plan_name: planName, expected_modified: frm.doc.modified },
+							args,
 							freeze: true,
 							callback({ message: res }) {
-								frappe.show_alert({ message: res.message, indicator: "green" });
-								dlg.hide();
-								frm.reload_doc();
+								applyInFlight = false;
+								if (res && res.ok) {
+									frappe.show_alert({ message: res.message, indicator: "green" });
+									dlg.hide();
+									frm.reload_doc();
+								}
+							},
+							error() {
+								applyInFlight = false;
+								if (typeof dlg.get_primary_btn === "function") {
+									dlg.get_primary_btn().prop("disabled", false);
+								}
 							},
 						});
 					},
 				});
-				dlg.fields_dict.html.$wrapper.html(
-					`${blockers ? `<ul>${blockers}</ul>` : ""}<table class="table table-bordered" style="font-size:12px"><thead><tr><th>Action</th><th>Row</th><th>Detail</th></tr></thead><tbody>${rows}</tbody></table>`
-				);
+				dlg.fields_dict.html.$wrapper.html(buildApplyPreviewHtml(message, planName));
+				if (needsConfirm && typeof dlg.get_primary_btn === "function") {
+					const syncApplyBtn = () => {
+						const checked = Boolean(dlg.get_value("confirm_reconciliation"));
+						dlg.get_primary_btn().prop("disabled", !checked);
+					};
+					syncApplyBtn();
+					const chk = dlg.fields_dict.confirm_reconciliation;
+					if (chk && chk.$input && typeof chk.$input.on === "function") {
+						chk.$input.on("change", syncApplyBtn);
+					}
+				}
 				dlg.show();
 			},
 		});
@@ -349,9 +498,10 @@
 			callback({ message }) {
 				if (!message) return;
 				const rm = (message.rows_to_remove || []).map((r) => `<li>Remove ${esc(r.row_key)} (${esc(r.reason)})</li>`).join("");
+				const rs = (message.rows_to_restore || []).map((r) => `<li>Restore ${esc(r.row_key)} (${esc(r.reason)})</li>`).join("");
 				const kp = (message.rows_preserved || []).map((r) => `<li>Preserve ${esc(r.row_key)} (${esc(r.reason)})</li>`).join("");
 				frappe.confirm(
-					`<div><p>${__("Clear optimization plan and release this job's soft allocations?")}</p><ul>${rm}${kp}</ul></div>`,
+					`<div><p>${__("Clear optimization plan and release this job's soft allocations?")}</p><ul>${rm}${rs}${kp}</ul></div>`,
 					() => {
 						frappe.call({
 							method: `${API_PREFIX}.clear_cutting_plan`,
@@ -401,6 +551,11 @@
 	}
 
 	window.glass_factory.cutting_optimization = {
+		openApplyPreview,
+		openSourceSelector,
+		openClearDialog,
+		buildApplyPreviewHtml,
+		buildReconciliationPayload,
 		render(frm) {
 			if (!frm.doc || frm.is_new() || frm.doc.docstatus !== 0) return;
 			subscribeRealtime(frm);

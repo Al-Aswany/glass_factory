@@ -826,11 +826,135 @@ def determine_group_cost_basis(candidates: Sequence[StockCandidate]) -> tuple[st
 	return "valuation", f"Using batch-specific ERPNext valuation in {curr}."
 
 
+def evaluate_source_piece_fit(
+	length_mm: float,
+	width_mm: float,
+	material_key: str,
+	required_pieces: Sequence[Mapping[str, Any]],
+	*,
+	edge_trim_mm: float = 0.0,
+	allow_rotation: bool = True,
+) -> dict[str, Any]:
+	"""Evaluate whether a source sheet/remnant can physically fit at least one required piece.
+
+	Distinguishes material compatibility from physical cutting suitability after edge trim
+	and per-piece / grain / global rotation constraints.
+	"""
+	trim = max(0.0, _to_float(edge_trim_mm))
+	usable_l = max(0.0, round(_to_float(length_mm) - 2.0 * trim, 3))
+	usable_w = max(0.0, round(_to_float(width_mm) - 2.0 * trim, 3))
+	matching = [p for p in required_pieces if str(p.get("material_key") or "") == material_key]
+	if not matching:
+		return {
+			"material_compatible": False,
+			"physically_suitable": False,
+			"suitability_status": "no_matching_material",
+			"suitability_note": "No required piece uses this material.",
+			"usable_length_mm": usable_l,
+			"usable_width_mm": usable_w,
+		}
+
+	if usable_l <= 0 or usable_w <= 0:
+		return {
+			"material_compatible": True,
+			"physically_suitable": False,
+			"suitability_status": "cannot_fit_any",
+			"suitability_note": "Cannot fit any required piece.",
+			"usable_length_mm": usable_l,
+			"usable_width_mm": usable_w,
+		}
+
+	fitting_count = 0
+	for p in matching:
+		p_l = _to_float(p.get("length_mm"))
+		p_w = _to_float(p.get("width_mm"))
+		if p_l <= 0 or p_w <= 0:
+			continue
+		grain = str(p.get("grain_or_coating_direction") or "").strip()
+		piece_rot = p.get("allow_rotation")
+		if grain:
+			can_rotate = False
+		elif piece_rot in (None, ""):
+			can_rotate = bool(allow_rotation)
+		else:
+			can_rotate = (
+				bool(int(piece_rot))
+				if str(piece_rot).isdigit()
+				else str(piece_rot).strip().lower() in ("1", "true", "yes")
+			)
+		fits_direct = (p_l <= usable_l + 1e-6) and (p_w <= usable_w + 1e-6)
+		fits_rotated = can_rotate and (p_w <= usable_l + 1e-6) and (p_l <= usable_w + 1e-6)
+		if fits_direct or fits_rotated:
+			fitting_count += 1
+
+	if fitting_count == 0:
+		return {
+			"material_compatible": True,
+			"physically_suitable": False,
+			"suitability_status": "cannot_fit_any",
+			"suitability_note": "Cannot fit any required piece.",
+			"usable_length_mm": usable_l,
+			"usable_width_mm": usable_w,
+		}
+	if fitting_count < len(matching):
+		return {
+			"material_compatible": True,
+			"physically_suitable": True,
+			"suitability_status": "fits_partial",
+			"suitability_note": f"Fits {fitting_count}/{len(matching)} required piece line(s).",
+			"usable_length_mm": usable_l,
+			"usable_width_mm": usable_w,
+		}
+	return {
+		"material_compatible": True,
+		"physically_suitable": True,
+		"suitability_status": "fits_all",
+		"suitability_note": "Fits all required piece line(s).",
+		"usable_length_mm": usable_l,
+		"usable_width_mm": usable_w,
+	}
+
+
+def _extract_required_piece_specs(cutting_job: Any, backend: StockBackend) -> list[dict[str, Any]]:
+	specs: list[dict[str, Any]] = []
+	for row in _get(cutting_job, "pieces") or []:
+		p_l = _to_float(_get(row, "length_mm"))
+		p_w = _to_float(_get(row, "width_mm"))
+		if p_l <= 0 or p_w <= 0:
+			continue
+		ref_item = str(_get(row, "raw_sheet_item") or _get(row, "final_item") or "").strip()
+		base_info: dict[str, Any] = dict(backend.get_item_info(ref_item) or {}) if ref_item else {}
+		if ref_item and not base_info.get("item_code"):
+			base_info["item_code"] = ref_item
+		if _get(row, "glass_type"):
+			base_info["gf_base_glass_type"] = _get(row, "glass_type")
+		if _to_float(_get(row, "thickness_mm")) > 0:
+			base_info["gf_thickness_mm"] = _to_float(_get(row, "thickness_mm"))
+		if _get(row, "color_or_tint"):
+			base_info["gf_color_or_tint"] = _get(row, "color_or_tint")
+		if _get(row, "coating"):
+			base_info["gf_coating"] = _get(row, "coating")
+		mat, mat_err = _resolve_material_spec(base_info)
+		if mat_err or mat is None:
+			continue
+		specs.append(
+			{
+				"material_key": mat.material_key,
+				"length_mm": p_l,
+				"width_mm": p_w,
+				"allow_rotation": _get(row, "allow_rotation"),
+				"grain_or_coating_direction": _get(row, "grain_or_coating_direction") or "",
+			}
+		)
+	return specs
+
+
 def _sort_candidates_fifo_expiry(candidates: list[StockCandidate]) -> list[StockCandidate]:
-	"""Deterministic ordering: remnants first only as metadata rank; raw sheets by expiry then FIFO batch."""
+	"""Deterministic ordering: physically suitable material matches first, then remnants, expiry, FIFO batch."""
 	def _key(c: StockCandidate) -> tuple:
 		exp = _parse_date(c.expiry_date) or datetime.date(9999, 12, 31)
 		return (
+			0 if (c.material_compatible and c.physically_suitable) else (1 if c.material_compatible else 2),
 			0 if c.source_type == "Remnant" else 1,
 			c.material.material_key,
 			exp.isoformat(),
@@ -871,6 +995,8 @@ def suggest_available_sources(
 	posting_date: Any = None,
 	posting_time: Any = None,
 	include_costs: bool | None = None,
+	edge_trim_mm: float = 0.0,
+	allow_rotation: bool = True,
 ) -> StockSelectionResult:
 	"""List eligible physical sheets and remnants in configured warehouses for confirmation.
 
@@ -882,6 +1008,7 @@ def suggest_available_sources(
 	currency = backend.get_company_currency(company)
 	p_date_iso, p_time_str, _p_dt = get_stock_snapshot_datetime(posting_date or backend.today(), posting_time)
 	today_date = _parse_date(p_date_iso) or datetime.date.today()
+	required_pieces = _extract_required_piece_specs(cutting_job, backend)
 
 	warnings: list[str] = []
 	errors: list[str] = []
@@ -997,6 +1124,27 @@ def suggest_available_sources(
 			elif valuation.source == "missing":
 				cand_warnings.append("No positive valuation rate found; group will fall back to area objective.")
 
+			if required_pieces:
+				fit = evaluate_source_piece_fit(
+					dim_len,
+					dim_wid,
+					mat.material_key,
+					required_pieces,
+					edge_trim_mm=edge_trim_mm,
+					allow_rotation=allow_rotation,
+				)
+			else:
+				fit = {
+					"material_compatible": True,
+					"physically_suitable": True,
+					"suitability_status": "fits_all",
+					"suitability_note": "",
+					"usable_length_mm": max(0.0, dim_len - 2.0 * max(0.0, _to_float(edge_trim_mm))),
+					"usable_width_mm": max(0.0, dim_wid - 2.0 * max(0.0, _to_float(edge_trim_mm))),
+				}
+			if fit["suitability_status"] == "cannot_fit_any":
+				cand_warnings.append(fit["suitability_note"])
+
 			candidates.append(
 				StockCandidate(
 					candidate_id=f"{item_code}::{wh}::{batch_no}",
@@ -1022,6 +1170,12 @@ def suggest_available_sources(
 					eligible=eligible,
 					ineligible_reason=ineligible_reason,
 					warnings=cand_warnings,
+					material_compatible=bool(fit["material_compatible"]),
+					physically_suitable=bool(fit["physically_suitable"]),
+					suitability_status=str(fit["suitability_status"]),
+					suitability_note=str(fit["suitability_note"]),
+					usable_length_mm=float(fit["usable_length_mm"]),
+					usable_width_mm=float(fit["usable_width_mm"]),
 				)
 			)
 
