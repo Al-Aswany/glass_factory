@@ -68,6 +68,7 @@ SERVER_MANAGED_CJ_FIELDS = (
 	"cutting_plan_status",
 	"cutting_plan_fingerprint",
 	"applied_rows_digest",
+	"gf_reconciled_sources_snapshot_json",
 	"cutting_plan_yield_pct",
 	"cutting_plan_utilization_pct",
 )
@@ -75,7 +76,37 @@ SERVER_MANAGED_CJ_FIELDS = (
 SERVER_MANAGED_SOURCE_ROW_FIELDS = (
 	"gf_generated_by_plan",
 	"gf_plan_row_digest",
+	"gf_source_ownership",
+	"gf_original_row_snapshot",
 )
+
+MANUAL_ROW_SNAPSHOT_FIELDS = (
+	"name",
+	"idx",
+	"item_code",
+	"source_role",
+	"warehouse",
+	"batch_no",
+	"length_mm",
+	"width_mm",
+	"qty_consumed",
+	"remnant_item",
+	"remnant_length_mm",
+	"remnant_width_mm",
+	"remnant_qty",
+	"calculated_waste_area_m2",
+	"scrap_qty",
+)
+
+ACTION_LABELS = {
+	"reuse_existing": "Reuse existing source",
+	"adopt_manual": "Adopt matching manual source",
+	"add_new": "Add new source",
+	"replace_generated": "Replace previous optimizer-generated source",
+	"replace_manual": "Explicitly replace eligible manual source",
+	"preserve_manual": "Preserve manual information",
+	"block_conflict": "Block due to unresolved conflict",
+}
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -221,6 +252,7 @@ def compute_applied_rows_digest(cutting_job: Any) -> str:
 			"qty_consumed": round(_to_float(_get(r, "qty_consumed")), 6),
 			"gf_generated_by_plan": str(_get(r, "gf_generated_by_plan") or ""),
 			"gf_plan_row_digest": str(_get(r, "gf_plan_row_digest") or ""),
+			"gf_source_ownership": str(_get(r, "gf_source_ownership") or ""),
 		}
 		for r in (_get(cutting_job, "source_sheets") or [])
 	]
@@ -668,9 +700,172 @@ def check_repack_contract_compatibility(
 	return len(gaps) == 0, gaps
 
 
+def _snapshot_source_row(row: Any, fallback_idx: int) -> dict[str, Any]:
+	"""Capture a cost-free snapshot of a manual source row for safe restoration on Clear."""
+	snap: dict[str, Any] = {}
+	for f in MANUAL_ROW_SNAPSHOT_FIELDS:
+		if f == "idx":
+			val = _get(row, "idx")
+			snap[f] = int(val) if val not in (None, "") else fallback_idx
+		elif f in ("length_mm", "width_mm", "qty_consumed", "remnant_length_mm", "remnant_width_mm", "remnant_qty", "calculated_waste_area_m2", "scrap_qty"):
+			snap[f] = _to_float(_get(row, f))
+		else:
+			val = _get(row, f)
+			snap[f] = "" if val is None else str(val)
+	return snap
+
+
+def compute_source_sheets_fingerprint(cutting_job: Any) -> str:
+	"""Deterministic fingerprint of all current source_sheets rows and ownership markers."""
+	rows = []
+	for idx, r in enumerate(_get(cutting_job, "source_sheets") or [], start=1):
+		snap = _snapshot_source_row(r, idx)
+		snap["gf_generated_by_plan"] = str(_get(r, "gf_generated_by_plan") or "")
+		snap["gf_plan_row_digest"] = str(_get(r, "gf_plan_row_digest") or "")
+		snap["gf_source_ownership"] = str(_get(r, "gf_source_ownership") or "")
+		rows.append(snap)
+	return _sha256(rows)
+
+
+def is_cop_controlled_job(cutting_job: Any) -> bool:
+	"""Return True when a Cutting Job is controlled by a legacy COP/external optimizer flow."""
+	if _get(cutting_job, "cop_files"):
+		return True
+	applied_plan = str(_get(cutting_job, "applied_cutting_plan") or "")
+	opt_status = str(_get(cutting_job, "optimization_status") or "Not Exported")
+	opt_provider = str(_get(cutting_job, "optimization_provider") or "")
+	if not applied_plan and opt_status in ("Exported", "Imported") and opt_provider in ("", "COP"):
+		return True
+	if not applied_plan and (_get(cutting_job, "optimization_job_file") or _get(cutting_job, "optimization_result_file")):
+		return True
+	return False
+
+
+def _has_incompatible_manual_production_data(row: Any) -> tuple[bool, str]:
+	"""Detect physical remnant/manual scrap declarations that block automatic source replacement."""
+	if _to_float(_get(row, "remnant_qty")) > 0 or str(_get(row, "remnant_item") or "").strip():
+		return True, "Row declares physical remnant output; remove or settle remnant data first."
+	scrap = _to_float(_get(row, "scrap_qty"))
+	calc_waste = _to_float(_get(row, "calculated_waste_area_m2"))
+	if scrap > 0 and (calc_waste <= 0 or abs(scrap - calc_waste) > 1e-4):
+		return True, "Row contains a manual scrap quantity override that differs from calculated waste."
+	return False, ""
+
+
+def _source_row_matches_projected(
+	existing_row: Any,
+	projected_row: Mapping[str, Any],
+	*,
+	job_company: str,
+	plan_company: str,
+	backend: StockBackend | None = None,
+) -> tuple[bool, str]:
+	"""Check deterministic, unambiguous identity match (never dimensions alone)."""
+	if job_company and plan_company and job_company != plan_company:
+		return False, f"Company mismatch ({job_company} vs {plan_company})."
+
+	e_item = str(_get(existing_row, "item_code") or "").strip()
+	p_item = str(projected_row.get("item_code") or "").strip()
+	if e_item != p_item:
+		return False, f"Item mismatch ({e_item or 'blank'} vs {p_item})."
+
+	e_wh = str(_get(existing_row, "warehouse") or "").strip()
+	p_wh = str(projected_row.get("warehouse") or "").strip()
+	if e_wh != p_wh:
+		return False, f"Warehouse mismatch ({e_wh or 'blank'} vs {p_wh})."
+
+	e_batch = str(_get(existing_row, "batch_no") or "").strip()
+	p_batch = str(projected_row.get("batch_no") or "").strip()
+	if e_batch != p_batch:
+		return False, f"Batch mismatch ({e_batch or 'blank'} vs {p_batch})."
+
+	e_role = str(_get(existing_row, "source_role") or "").strip()
+	p_role = str(projected_row.get("source_role") or "").strip()
+	if e_role != p_role:
+		return False, f"Source role mismatch ({e_role or 'blank'} vs {p_role})."
+
+	e_len = _to_float(_get(existing_row, "length_mm"))
+	p_len = _to_float(projected_row.get("length_mm"))
+	e_wid = _to_float(_get(existing_row, "width_mm"))
+	p_wid = _to_float(projected_row.get("width_mm"))
+	if abs(e_len - p_len) > 1e-3 or abs(e_wid - p_wid) > 1e-3:
+		return False, f"Dimensions mismatch ({e_len:g}x{e_wid:g} vs {p_len:g}x{p_wid:g} mm)."
+
+	e_qty = _to_float(_get(existing_row, "qty_consumed"))
+	p_qty = _to_float(projected_row.get("qty_consumed"))
+	if abs(e_qty - p_qty) > 1e-6:
+		return False, f"Quantity mismatch ({e_qty:g} vs {p_qty:g})."
+
+	# Optional UOM / conversion consistency when metadata is available on row or backend
+	p_uom = str(projected_row.get("_stock_uom") or "").strip()
+	e_uom = str(_get(existing_row, "stock_uom") or _get(existing_row, "uom") or "").strip()
+	if not e_uom and backend is not None and e_item:
+		info = backend.get_item_info(e_item)
+		if info:
+			e_uom = str(info.get("stock_uom") or "").strip()
+	if p_uom and e_uom and e_uom != p_uom:
+		return False, f"Stock UOM mismatch ({e_uom} vs {p_uom})."
+
+	p_cf = _to_float(projected_row.get("_conversion_factor"), 1.0)
+	e_cf_raw = _get(existing_row, "conversion_factor")
+	if e_cf_raw not in (None, "") and abs(_to_float(e_cf_raw, 1.0) - p_cf) > 1e-6:
+		return False, f"UOM conversion mismatch ({e_cf_raw} vs {p_cf})."
+
+	if backend is not None and e_wh:
+		wh_comp = backend.get_warehouse_company(e_wh)
+		if wh_comp and plan_company and wh_comp != plan_company:
+			return False, f"Warehouse {e_wh} belongs to company {wh_comp}, not {plan_company}."
+
+	return True, "Exact match on company, item, warehouse, batch, role, dimensions, UOM, and quantity."
+
+
+def _compute_preview_fingerprint(
+	*,
+	job_name: str,
+	plan_name: str,
+	revision_number: int,
+	plan_digest: str,
+	doc_modified: str,
+	source_sheets_fingerprint: str,
+	reconciliation_rows: Sequence[Mapping[str, Any]],
+) -> str:
+	canonical = {
+		"job": job_name,
+		"plan": plan_name,
+		"rev": int(revision_number),
+		"plan_digest": plan_digest,
+		"doc_modified": doc_modified,
+		"source_sheets_fingerprint": source_sheets_fingerprint,
+		"actions": [
+			{
+				"existing_row": str(r.get("existing_row") or ""),
+				"planned_sheet": str(r.get("planned_sheet") or ""),
+				"proposed_action": str(r.get("proposed_action") or ""),
+				"classification": str(r.get("classification") or ""),
+			}
+			for r in reconciliation_rows
+		],
+	}
+	return _sha256(canonical)
+
+
+def _strip_projected_meta(row: Mapping[str, Any]) -> dict[str, Any]:
+	return {k: v for k, v in row.items() if not str(k).startswith("_")}
+
+
 def _build_projected_rows(plan_name: str, plan_payload: Mapping[str, Any]) -> dict[str, Any]:
 	"""Build deterministic positional SHEET-001..NNN rows matching stock_posting.py."""
 	allocs = _aggregate_plan_allocations(plan_payload)
+	sheet_meta_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+	for grp in plan_payload.get("groups") or []:
+		for s in (grp.get("input") or {}).get("sheets") or []:
+			k = (str(s.get("item_code") or ""), str(s.get("warehouse") or ""), str(s.get("batch_no") or ""))
+			sheet_meta_by_key[k] = {
+				"_stock_uom": str(s.get("stock_uom") or s.get("uom") or "Nos"),
+				"_conversion_factor": _to_float(s.get("conversion_factor"), 1.0),
+				"_material_key": str((s.get("material") or {}).get("material_key") or grp.get("material_key") or ""),
+			}
+
 	sheet_id_map: dict[tuple[str, str, str], str] = {}
 	source_rows: list[dict[str, Any]] = []
 	used_sheet_rows: list[dict[str, Any]] = []
@@ -679,6 +874,7 @@ def _build_projected_rows(plan_name: str, plan_payload: Mapping[str, Any]) -> di
 		sid = f"SHEET-{idx:03d}"
 		key = (alloc["item_code"], alloc["warehouse"], alloc["batch_no"])
 		sheet_id_map[key] = sid
+		meta = sheet_meta_by_key.get(key) or {}
 		row = {
 			"item_code": alloc["item_code"],
 			"source_role": alloc["source_type"],
@@ -688,6 +884,8 @@ def _build_projected_rows(plan_name: str, plan_payload: Mapping[str, Any]) -> di
 			"width_mm": alloc["width_mm"],
 			"qty_consumed": float(alloc["qty_allocated"]),
 			"gf_generated_by_plan": plan_name,
+			"gf_source_ownership": "generated",
+			**meta,
 		}
 		row["gf_plan_row_digest"] = compute_source_row_digest(row)
 		source_rows.append(row)
@@ -750,6 +948,390 @@ def _build_projected_rows(plan_name: str, plan_payload: Mapping[str, Any]) -> di
 	}
 
 
+def classify_and_reconcile_sources(
+	cutting_job: Any,
+	*,
+	plan_name: str,
+	plan_company: str,
+	projected_sources: Sequence[Mapping[str, Any]],
+	prior_applied_plan_name: str | None = None,
+	backend: StockBackend | None = None,
+) -> dict[str, Any]:
+	"""Classify every existing source row against projected SHEET-001..NNN rows.
+
+	Categories:
+	1. manual_exact_match
+	2. manual_replace_eligible
+	3. generated_same_plan
+	4. generated_earlier_plan
+	5. adopted_manual_previous
+	6. cop_controlled
+	7. conflict_or_ambiguous
+	"""
+	existing_sources = list(_get(cutting_job, "source_sheets") or [])
+	job_company = str(_get(cutting_job, "company") or "")
+	allowed_owners = {p for p in (plan_name, prior_applied_plan_name) if p}
+	cop_job = is_cop_controlled_job(cutting_job)
+
+	reconciliation_rows: list[dict[str, Any]] = []
+	changes: list[ApplyRowChange] = []
+	hard_blockers: list[str] = []
+	confirmation_blockers: list[str] = []
+	warnings: list[str] = []
+
+	matched_existing_for_sheet: dict[int, list[int]] = {i: [] for i in range(len(projected_sources))}
+	row_matches: dict[int, list[int]] = {}
+	row_match_reasons: dict[int, list[str]] = {}
+	row_meta: dict[int, dict[str, Any]] = {}
+
+	# Pass 1: inspect ownership, COP/production locks, and candidate exact matches
+	for idx, row in enumerate(existing_sources, start=1):
+		src_key = f"SRC-{idx:03d}"
+		row_name = str(_get(row, "name") or src_key)
+		owner = str(_get(row, "gf_generated_by_plan") or "").strip()
+		digest = str(_get(row, "gf_plan_row_digest") or "").strip()
+		ownership = str(_get(row, "gf_source_ownership") or "").strip()
+		if owner and not ownership:
+			ownership = "generated"
+		elif not owner and not ownership:
+			ownership = "manual"
+
+		# Detect candidate exact matches across all projected sheets
+		candidates: list[int] = []
+		reasons: list[str] = []
+		for p_idx, p_row in enumerate(projected_sources):
+			ok, rsn = _source_row_matches_projected(
+				row, p_row, job_company=job_company, plan_company=plan_company, backend=backend
+			)
+			if ok:
+				candidates.append(p_idx)
+				matched_existing_for_sheet[p_idx].append(idx)
+			else:
+				reasons.append(f"SHEET-{p_idx + 1:03d}: {rsn}")
+		row_matches[idx] = candidates
+		row_match_reasons[idx] = reasons
+
+		is_tampered = bool(owner and digest and compute_source_row_digest(row) != digest)
+		incomp, incomp_reason = _has_incompatible_manual_production_data(row) if not owner else (False, "")
+		row_meta[idx] = {
+			"src_key": src_key,
+			"row_name": row_name,
+			"owner": owner,
+			"digest": digest,
+			"ownership": ownership,
+			"is_tampered": is_tampered,
+			"incompatible": incomp,
+			"incompatible_reason": incomp_reason,
+		}
+
+	# Check ambiguous duplicate matches (multiple existing rows claiming the exact same planned sheet)
+	ambiguous_existing: set[int] = set()
+	for p_idx, e_list in matched_existing_for_sheet.items():
+		if len(e_list) > 1:
+			sid = f"SHEET-{p_idx + 1:03d}"
+			hard_blockers.append(
+				f"Ambiguous source match for {sid}: multiple existing rows "
+				f"({', '.join(f'SRC-{i:03d}' for i in e_list)}) match identically."
+			)
+			for i in e_list:
+				ambiguous_existing.add(i)
+
+	claimed_projected: set[int] = set()
+	adoption_map: dict[str, int] = {}  # sheet_id -> 1-based existing row idx
+	replaced_manual_indices: list[int] = []
+	summary = {
+		"required_sources": len(projected_sources),
+		"existing_sources": len(existing_sources),
+		"exact_matches": 0,
+		"new_sources": 0,
+		"sources_requiring_replacement": 0,
+		"reused_generated_sources": 0,
+		"replaced_generated_sources": 0,
+		"unresolved_conflicts": 0,
+	}
+
+	# Pass 2: finalize classification & proposed action for every existing row
+	for idx, row in enumerate(existing_sources, start=1):
+		meta = row_meta[idx]
+		src_key = meta["src_key"]
+		owner = meta["owner"]
+		ownership = meta["ownership"]
+		candidates = row_matches[idx]
+		dims_str = f"{_to_float(_get(row, 'length_mm')):g} × {_to_float(_get(row, 'width_mm')):g} mm"  # noqa: RUF001
+		base_rec = {
+			"existing_row": src_key,
+			"existing_row_name": meta["row_name"],
+			"item_code": str(_get(row, "item_code") or ""),
+			"warehouse": str(_get(row, "warehouse") or ""),
+			"batch_no": str(_get(row, "batch_no") or ""),
+			"source_role": str(_get(row, "source_role") or ""),
+			"dimensions_mm": dims_str,
+			"qty": _to_float(_get(row, "qty_consumed")),
+			"planned_sheet": "",
+			"planned_item_code": "",
+			"planned_batch_no": "",
+			"planned_warehouse": "",
+			"planned_dimensions_mm": "",
+			"planned_qty": None,
+			"requires_confirmation": False,
+			"is_replacement": False,
+		}
+
+		if cop_job and not owner:
+			summary["unresolved_conflicts"] += 1
+			msg = (
+				f"Existing source sheet row {idx} ({base_rec['item_code']}) belongs to a protected COP workflow "
+				"and cannot be replaced or adopted by OPT-2."
+			)
+			hard_blockers.append(msg)
+			reconciliation_rows.append({**base_rec, "classification": "cop_controlled", "proposed_action": "block_conflict", "proposed_action_label": ACTION_LABELS["block_conflict"], "reason": msg})
+			changes.append(ApplyRowChange(action="conflict", table_name="source_sheets", row_key=src_key, before=_snapshot_source_row(row, idx), reason=msg))
+			continue
+
+		if idx in ambiguous_existing:
+			summary["unresolved_conflicts"] += 1
+			msg = f"Existing source sheet row {idx} ({base_rec['item_code']}) matches more than one candidate ambiguously."
+			reconciliation_rows.append({**base_rec, "classification": "conflict_or_ambiguous", "proposed_action": "block_conflict", "proposed_action_label": ACTION_LABELS["block_conflict"], "reason": msg})
+			changes.append(ApplyRowChange(action="conflict", table_name="source_sheets", row_key=src_key, before=_snapshot_source_row(row, idx), reason=msg))
+			continue
+
+		if owner and owner not in allowed_owners:
+			summary["unresolved_conflicts"] += 1
+			msg = f"Existing source sheet row {idx} belongs to unexpected plan {owner}."
+			hard_blockers.append(msg)
+			reconciliation_rows.append({**base_rec, "classification": "conflict_or_ambiguous", "proposed_action": "block_conflict", "proposed_action_label": ACTION_LABELS["block_conflict"], "reason": msg})
+			changes.append(ApplyRowChange(action="conflict", table_name="source_sheets", row_key=src_key, before=_snapshot_source_row(row, idx), reason=msg))
+			continue
+
+		if meta["is_tampered"]:
+			summary["unresolved_conflicts"] += 1
+			msg = f"Existing generated source sheet row {idx} was modified after Apply; reconcile before re-applying."
+			hard_blockers.append(msg)
+			reconciliation_rows.append({**base_rec, "classification": "conflict_or_ambiguous", "proposed_action": "block_conflict", "proposed_action_label": ACTION_LABELS["block_conflict"], "reason": msg})
+			changes.append(ApplyRowChange(action="conflict", table_name="source_sheets", row_key=src_key, before=_snapshot_source_row(row, idx), reason=msg))
+			continue
+
+		if meta["incompatible"]:
+			summary["unresolved_conflicts"] += 1
+			msg = f"Existing source sheet row {idx} ({base_rec['item_code']}): {meta['incompatible_reason']}"
+			hard_blockers.append(msg)
+			reconciliation_rows.append({**base_rec, "classification": "conflict_or_ambiguous", "proposed_action": "block_conflict", "proposed_action_label": ACTION_LABELS["block_conflict"], "reason": msg})
+			changes.append(ApplyRowChange(action="conflict", table_name="source_sheets", row_key=src_key, before=_snapshot_source_row(row, idx), reason=msg))
+			continue
+
+		if owner == plan_name and ownership == "generated":
+			if len(candidates) == 1:
+				p_idx = candidates[0]
+				sid = f"SHEET-{p_idx + 1:03d}"
+				p_row = projected_sources[p_idx]
+				claimed_projected.add(p_idx)
+				summary["reused_generated_sources"] += 1
+				reconciliation_rows.append({
+					**base_rec,
+					"classification": "generated_same_plan",
+					"planned_sheet": sid,
+					"planned_item_code": p_row["item_code"],
+					"planned_batch_no": p_row["batch_no"],
+					"planned_warehouse": p_row["warehouse"],
+					"planned_dimensions_mm": f"{_to_float(p_row['length_mm']):g} × {_to_float(p_row['width_mm']):g} mm",  # noqa: RUF001
+					"planned_qty": _to_float(p_row["qty_consumed"]),
+					"proposed_action": "reuse_existing",
+					"proposed_action_label": ACTION_LABELS["reuse_existing"],
+					"reason": f"Already generated by {plan_name}.",
+				})
+				changes.append(ApplyRowChange(action="keep", table_name="source_sheets", row_key=sid, before=_snapshot_source_row(row, idx), after=_strip_projected_meta(p_row), reason=f"Reused unchanged row from {plan_name}."))
+			else:
+				summary["replaced_generated_sources"] += 1
+				reconciliation_rows.append({
+					**base_rec,
+					"classification": "generated_earlier_plan",
+					"proposed_action": "replace_generated",
+					"proposed_action_label": ACTION_LABELS["replace_generated"],
+					"reason": f"Generated row from {owner} no longer needed in projected layout.",
+				})
+				changes.append(ApplyRowChange(action="remove", table_name="source_sheets", row_key=src_key, before=_snapshot_source_row(row, idx), reason=f"Removed unused generated row from {owner}."))
+			continue
+
+		if owner and ownership == "generated" and owner != plan_name:
+			summary["replaced_generated_sources"] += 1
+			reconciliation_rows.append({
+				**base_rec,
+				"classification": "generated_earlier_plan",
+				"proposed_action": "replace_generated",
+				"proposed_action_label": ACTION_LABELS["replace_generated"],
+				"reason": f"Superseded optimizer-generated row from {owner}.",
+			})
+			changes.append(ApplyRowChange(action="replace", table_name="source_sheets", row_key=src_key, before=_snapshot_source_row(row, idx), reason=f"Replaced generated row from earlier plan {owner}."))
+			continue
+
+		# Manual row OR previously adopted manual row
+		is_prev_adopted = bool(owner and ownership == "adopted_manual")
+		if len(candidates) == 1:
+			p_idx = candidates[0]
+			sid = f"SHEET-{p_idx + 1:03d}"
+			p_row = projected_sources[p_idx]
+			claimed_projected.add(p_idx)
+			adoption_map[sid] = idx
+			summary["exact_matches"] += 1
+			cls_name = "adopted_manual_previous" if is_prev_adopted else "manual_exact_match"
+			req_confirm = not (is_prev_adopted and owner == plan_name)
+			if req_confirm:
+				confirmation_blockers.append(
+					f"Existing source sheet row {idx} ({base_rec['item_code']}) is manual/unmapped "
+					f"but matches {sid} exactly. Confirm explicit reconciliation to adopt it."
+				)
+			reason = (
+				f"Previously adopted manual row reused for {sid} (original snapshot preserved)."
+				if is_prev_adopted
+				else f"Exact match with {sid}; manual row identity preserved and restorable on Clear Plan."
+			)
+			reconciliation_rows.append({
+				**base_rec,
+				"classification": cls_name,
+				"planned_sheet": sid,
+				"planned_item_code": p_row["item_code"],
+				"planned_batch_no": p_row["batch_no"],
+				"planned_warehouse": p_row["warehouse"],
+				"planned_dimensions_mm": f"{_to_float(p_row['length_mm']):g} × {_to_float(p_row['width_mm']):g} mm",  # noqa: RUF001
+				"planned_qty": _to_float(p_row["qty_consumed"]),
+				"proposed_action": "adopt_manual",
+				"proposed_action_label": ACTION_LABELS["adopt_manual"],
+				"requires_confirmation": req_confirm,
+				"is_replacement": False,
+				"reason": reason,
+			})
+			changes.append(ApplyRowChange(action="keep" if (is_prev_adopted and owner == plan_name) else "replace", table_name="source_sheets", row_key=sid, before=_snapshot_source_row(row, idx), after=_strip_projected_meta(p_row), reason=reason))
+		else:
+			replaced_manual_indices.append(idx)
+			summary["sources_requiring_replacement"] += 1
+			cls_name = "adopted_manual_previous" if is_prev_adopted else "manual_replace_eligible"
+			mismatch_detail = "; ".join(row_match_reasons[idx][:2]) if row_match_reasons[idx] else "Not required by the approved plan."
+			msg = (
+				f"Existing source sheet row {idx} ({base_rec['item_code']}) is manual/unmapped "
+				f"and differs from the approved plan ({mismatch_detail}). "
+				"Explicit confirmation is required to replace it (snapshot preserved for Clear Plan)."
+			)
+			confirmation_blockers.append(msg)
+			warnings.append(
+				f"Manual source row {src_key} ({base_rec['item_code']} / {base_rec['batch_no'] or 'no batch'}) "
+				"will be replaced and backed up for Clear Plan restoration."
+			)
+			reconciliation_rows.append({
+				**base_rec,
+				"classification": cls_name,
+				"proposed_action": "replace_manual",
+				"proposed_action_label": ACTION_LABELS["replace_manual"],
+				"requires_confirmation": True,
+				"is_replacement": True,
+				"reason": mismatch_detail,
+			})
+			changes.append(ApplyRowChange(action="replace", table_name="source_sheets", row_key=src_key, before=_snapshot_source_row(row, idx), reason=msg))
+
+	# Pass 3: unmatched projected sheets will be added
+	for p_idx, p_row in enumerate(projected_sources):
+		if p_idx in claimed_projected:
+			continue
+		sid = f"SHEET-{p_idx + 1:03d}"
+		summary["new_sources"] += 1
+		reconciliation_rows.append({
+			"existing_row": "—",
+			"existing_row_name": "",
+			"classification": "new_source",
+			"item_code": "",
+			"warehouse": "",
+			"batch_no": "",
+			"source_role": "",
+			"dimensions_mm": "",
+			"qty": None,
+			"planned_sheet": sid,
+			"planned_item_code": p_row["item_code"],
+			"planned_batch_no": p_row["batch_no"],
+			"planned_warehouse": p_row["warehouse"],
+			"planned_dimensions_mm": f"{_to_float(p_row['length_mm']):g} × {_to_float(p_row['width_mm']):g} mm",  # noqa: RUF001
+			"planned_qty": _to_float(p_row["qty_consumed"]),
+			"proposed_action": "add_new",
+			"proposed_action_label": ACTION_LABELS["add_new"],
+			"requires_confirmation": False,
+			"is_replacement": False,
+			"reason": "Mapped positionally for Repack #1 compatibility.",
+		})
+		changes.append(ApplyRowChange(action="add", table_name="source_sheets", row_key=sid, before=None, after=_strip_projected_meta(p_row), reason="Mapped positionally for Repack #1 compatibility."))
+
+	return {
+		"reconciliation_rows": reconciliation_rows,
+		"changes": changes,
+		"summary": summary,
+		"adoption_map": adoption_map,
+		"replaced_manual_indices": replaced_manual_indices,
+		"hard_blockers": hard_blockers,
+		"confirmation_blockers": confirmation_blockers,
+		"warnings": warnings,
+		"requires_confirmation": any(bool(r.get("requires_confirmation")) for r in reconciliation_rows),
+	}
+
+
+def validate_reconciliation_confirmation(
+	preview: ApplyPreview,
+	cutting_job: Any,
+	plan: Any,
+	reconciliation: Mapping[str, Any] | None,
+) -> None:
+	"""Independently validate a structured reconciliation confirmation on the server."""
+	if not preview.requires_confirmation:
+		return
+	if not isinstance(reconciliation, Mapping):
+		raise OptimizationConflictError(
+			"Explicit reconciliation confirmation payload is required before modifying manual source sheets."
+		)
+	if str(reconciliation.get("cutting_job") or "") != str(_get(cutting_job, "name") or ""):
+		raise OptimizationStaleError("Reconciliation payload Cutting Job does not match the target document.")
+	if str(reconciliation.get("plan_name") or "") != str(_get(plan, "name") or ""):
+		raise OptimizationStaleError("Reconciliation payload plan does not match the target plan.")
+	if int(reconciliation.get("revision_number") or 0) != int(_get(plan, "revision_number") or 0):
+		raise OptimizationStaleError("Reconciliation payload revision does not match the target plan revision.")
+	if str(reconciliation.get("plan_digest") or "") != preview.plan_digest:
+		raise OptimizationStaleError("Plan digest changed since preview; reopen Apply Plan Preview and confirm again.")
+
+	current_mod = str(_get(cutting_job, "modified") or "")
+	expected_mod = str(reconciliation.get("doc_modified") or "")
+	if current_mod and expected_mod != current_mod:
+		raise OptimizationStaleError("Cutting Job was modified after Apply Plan Preview; reopen Preview and confirm again.")
+	if current_mod and not expected_mod:
+		raise OptimizationStaleError("Missing document version in reconciliation payload; reopen Apply Plan Preview.")
+
+	if str(reconciliation.get("source_sheets_fingerprint") or "") != preview.source_sheets_fingerprint:
+		raise OptimizationStaleError("Source sheet rows changed after Apply Plan Preview; reopen Preview and confirm again.")
+	if str(reconciliation.get("preview_fingerprint") or "") != preview.preview_fingerprint:
+		raise OptimizationStaleError("Apply Plan Preview is stale; reopen Preview and confirm again.")
+
+	expected_actions = {
+		(
+			str(r.get("existing_row") or ""),
+			str(r.get("planned_sheet") or ""),
+			str(r.get("proposed_action") or ""),
+		)
+		for r in preview.reconciliation_rows
+		if r.get("requires_confirmation")
+	}
+	supplied_raw = reconciliation.get("confirmed_actions")
+	if not isinstance(supplied_raw, Sequence) or isinstance(supplied_raw, (str, bytes)):
+		raise OptimizationConflictError("Reconciliation payload must list the exact confirmed row actions.")
+	supplied_actions = {
+		(
+			str(item.get("existing_row") or ""),
+			str(item.get("planned_sheet") or ""),
+			str(item.get("proposed_action") or ""),
+		)
+		for item in supplied_raw
+		if isinstance(item, Mapping)
+	}
+	if supplied_actions != expected_actions:
+		raise OptimizationConflictError(
+			"Confirmed source-sheet reconciliation actions do not match the server-computed preview. "
+			"Reopen Apply Plan Preview and confirm the updated actions."
+		)
+
+
 def preview_apply_plan(
 	cutting_job: Any,
 	plan: Any,
@@ -758,46 +1340,51 @@ def preview_apply_plan(
 	prior_applied_plan_name: str | None = None,
 	posting_date: Any = None,
 	posting_time: Any = None,
+	reconcile_manual_sources: bool = False,
 ) -> ApplyPreview:
 	"""Build a row-level diff preview and check every Apply precondition without mutating state."""
 	job_name, _company = require_saved_draft_job(cutting_job)
 	plan_name = str(_get(plan, "name") or "")
 	rev = int(_get(plan, "revision_number") or 0)
-	blockers: list[str] = []
+	plan_company = str(_get(plan, "company") or _company or "")
+	doc_modified = str(_get(cutting_job, "modified") or "")
+	src_fp = compute_source_sheets_fingerprint(cutting_job)
+	hard_blockers: list[str] = []
 	warnings: list[str] = []
-	changes: list[ApplyRowChange] = []
 
 	if str(_get(plan, "cutting_job") or "") != job_name:
-		blockers.append(f"Plan {plan_name} belongs to a different Cutting Job.")
+		hard_blockers.append(f"Plan {plan_name} belongs to a different Cutting Job.")
 	status = str(_get(plan, "plan_status") or "")
 	if status not in (PlanStatus.APPROVED.value, PlanStatus.APPLIED.value):
-		blockers.append(f"Plan {plan_name} must be Approved before Apply (current status: {status}).")
+		hard_blockers.append(f"Plan {plan_name} must be Approved before Apply (current status: {status}).")
 	if not int(_get(plan, "shop_floor_ready") or 0) or not int(_get(plan, "is_valid") or 0) or not int(_get(plan, "is_complete") or 0):
-		blockers.append(f"Plan {plan_name} is not complete, valid, and shop-floor ready.")
+		hard_blockers.append(f"Plan {plan_name} is not complete, valid, and shop-floor ready.")
 
 	raw_payload = _get(plan, "plan_payload_json")
 	payload = json.loads(raw_payload) if isinstance(raw_payload, str) else dict(raw_payload or {})
 	if not payload:
-		blockers.append("Plan payload is missing.")
+		hard_blockers.append("Plan payload is missing.")
 		return ApplyPreview(
 			cutting_job=job_name,
 			plan_name=plan_name,
 			revision_number=rev,
 			can_apply=False,
-			blockers=blockers,
+			blockers=hard_blockers,
+			doc_modified=doc_modified,
+			source_sheets_fingerprint=src_fp,
 		)
 
 	# Verify immutable digest.
 	expected_digest = str(_get(plan, "plan_digest") or "")
 	actual_digest = compute_plan_digest(payload)
 	if not expected_digest or expected_digest != actual_digest:
-		blockers.append("Plan digest mismatch: immutable plan payload appears altered.")
+		hard_blockers.append("Plan digest mismatch: immutable plan payload appears altered.")
 
 	# Verify independent geometry & stage validation.
 	inputs, results = deserialize_plan_groups(payload)
 	val = validate_multi_group_results(inputs, results)
 	if not val["shop_floor_ready"]:
-		blockers.append(f"Independent revalidation failed: {'; '.join(val['blocking_groups']) or val['status']}.")
+		hard_blockers.append(f"Independent revalidation failed: {'; '.join(val['blocking_groups']) or val['status']}.")
 
 	# Verify demand fingerprint freshness (excluding generated output rows).
 	first_constraints = inputs[0].constraints if inputs else CuttingConstraints()
@@ -820,7 +1407,7 @@ def preview_apply_plan(
 	)
 	stored_fp = str(_get(plan, "input_fingerprint") or "")
 	if stored_fp and current_fp != stored_fp:
-		blockers.append("Cutting Job demand or configuration changed after this plan was generated (stale fingerprint).")
+		hard_blockers.append("Cutting Job demand or configuration changed after this plan was generated (stale fingerprint).")
 
 	# Verify live stock & competing allocations.
 	allocs = _aggregate_plan_allocations(payload)
@@ -841,94 +1428,184 @@ def preview_apply_plan(
 		posting_date=posting_date,
 		posting_time=posting_time,
 	)
-	blockers.extend(stock_errs)
+	hard_blockers.extend(stock_errs)
 	warnings.extend(stock_warns)
 
-	# Check existing source_sheets ownership (never clear human/unmapped rows blindly).
-	existing_sources = list(_get(cutting_job, "source_sheets") or [])
-	allowed_owners = {p for p in (plan_name, prior_applied_plan_name) if p}
-	for idx, row in enumerate(existing_sources, start=1):
-		owner = str(_get(row, "gf_generated_by_plan") or "")
-		digest = str(_get(row, "gf_plan_row_digest") or "")
-		if not owner:
-			blockers.append(
-				f"Existing source sheet row {idx} ({_get(row, 'item_code')}) is manual/unmapped. "
-				"Remove or reconcile it explicitly before applying an optimization plan "
-				"(protected stock_posting.py maps SHEET-001..NNN positionally and would consume unmapped rows)."
-			)
-			changes.append(
-				ApplyRowChange(
-					action="conflict",
-					table_name="source_sheets",
-					row_key=f"SRC-{idx:03d}",
-					before={"item_code": _get(row, "item_code"), "batch_no": _get(row, "batch_no")},
-					reason="Unmapped/manual row blocks positional Repack #1 SHEET-001..NNN mapping.",
-				)
-			)
-		elif owner not in allowed_owners:
-			blockers.append(
-				f"Existing source sheet row {idx} belongs to unexpected plan {owner}."
-			)
-		elif digest and compute_source_row_digest(row) != digest:
-			blockers.append(
-				f"Existing generated source sheet row {idx} was modified after Apply; reconcile before re-applying."
-			)
-			changes.append(
-				ApplyRowChange(
-					action="conflict",
-					table_name="source_sheets",
-					row_key=f"SRC-{idx:03d}",
-					before={"item_code": _get(row, "item_code"), "batch_no": _get(row, "batch_no")},
-					reason="Generated row was manually edited.",
-				)
-			)
+	projected = _build_projected_rows(plan_name, payload)
+	rec = classify_and_reconcile_sources(
+		cutting_job,
+		plan_name=plan_name,
+		plan_company=plan_company,
+		projected_sources=projected["source_sheets"],
+		prior_applied_plan_name=prior_applied_plan_name,
+		backend=backend,
+	)
+	hard_blockers.extend(rec["hard_blockers"])
+	warnings.extend(rec["warnings"])
 
 	repack_ok, repack_gaps = check_repack_contract_compatibility(cutting_job, payload)
 	if not repack_ok:
-		blockers.extend(repack_gaps)
+		hard_blockers.extend(repack_gaps)
 
-	projected = _build_projected_rows(plan_name, payload)
-	for idx, row in enumerate(projected["source_sheets"], start=1):
-		action = "replace" if idx <= len(existing_sources) and str(_get(existing_sources[idx - 1], "gf_generated_by_plan") or "") in allowed_owners else "add"
-		changes.append(
-			ApplyRowChange(
-				action=action,
-				table_name="source_sheets",
-				row_key=f"SHEET-{idx:03d}",
-				before=(
-					{
-						"item_code": _get(existing_sources[idx - 1], "item_code"),
-						"batch_no": _get(existing_sources[idx - 1], "batch_no"),
-						"qty_consumed": _get(existing_sources[idx - 1], "qty_consumed"),
-					}
-					if action == "replace"
-					else None
-				),
-				after=row,
-				reason="Mapped positionally for Repack #1 compatibility.",
-			)
-		)
+	requires_confirmation = bool(rec["requires_confirmation"])
+	can_apply_directly = len(hard_blockers) == 0 and not requires_confirmation
+	can_apply_with_reconciliation = len(hard_blockers) == 0
+	can_apply = can_apply_directly or (bool(reconcile_manual_sources) and can_apply_with_reconciliation)
+	all_blockers = list(hard_blockers)
+	if not reconcile_manual_sources:
+		all_blockers.extend(rec["confirmation_blockers"])
+
+	preview_fp = _compute_preview_fingerprint(
+		job_name=job_name,
+		plan_name=plan_name,
+		revision_number=rev,
+		plan_digest=actual_digest,
+		doc_modified=doc_modified,
+		source_sheets_fingerprint=src_fp,
+		reconciliation_rows=rec["reconciliation_rows"],
+	)
 
 	return ApplyPreview(
 		cutting_job=job_name,
 		plan_name=plan_name,
 		revision_number=rev,
-		can_apply=len(blockers) == 0,
-		changes=changes,
-		blockers=blockers,
+		can_apply=can_apply,
+		changes=rec["changes"],
+		blockers=all_blockers,
 		warnings=warnings,
 		repack_compatible=repack_ok,
 		repack_gaps=repack_gaps,
+		can_apply_directly=can_apply_directly,
+		can_apply_with_reconciliation=can_apply_with_reconciliation,
+		requires_confirmation=requires_confirmation,
+		plan_digest=actual_digest,
+		doc_modified=doc_modified,
+		source_sheets_fingerprint=src_fp,
+		preview_fingerprint=preview_fp,
+		summary=rec["summary"],
+		reconciliation_rows=rec["reconciliation_rows"],
 	)
 
 
-def apply_plan_to_job_object(cutting_job: Any, plan: Any, *, projected: dict[str, Any]) -> str:
+def _load_reconciled_snapshot(cutting_job: Any) -> dict[str, Any]:
+	raw = _get(cutting_job, "gf_reconciled_sources_snapshot_json")
+	if not raw:
+		return {"replaced_manual_rows": [], "piece_qty_assigned_before_apply": {}}
+	if isinstance(raw, Mapping):
+		return {
+			"replaced_manual_rows": list(raw.get("replaced_manual_rows") or []),
+			"piece_qty_assigned_before_apply": dict(raw.get("piece_qty_assigned_before_apply") or {}),
+		}
+	try:
+		parsed = json.loads(str(raw))
+		if isinstance(parsed, dict):
+			return {
+				"replaced_manual_rows": list(parsed.get("replaced_manual_rows") or []),
+				"piece_qty_assigned_before_apply": dict(parsed.get("piece_qty_assigned_before_apply") or {}),
+			}
+	except (TypeError, ValueError):
+		pass
+	return {"replaced_manual_rows": [], "piece_qty_assigned_before_apply": {}}
+
+
+def apply_plan_to_job_object(
+	cutting_job: Any,
+	plan: Any,
+	*,
+	projected: dict[str, Any],
+	preview: ApplyPreview | None = None,
+) -> str:
 	"""Apply verified projected rows onto a Cutting Job doc/dict in place (keeps docstatus=0).
 
+	Preserves adopted manual row identity/snapshots and backs up explicitly replaced manual
+	rows into ``gf_reconciled_sources_snapshot_json`` so Clear Plan restores them safely.
 	Returns the new ``applied_rows_digest``.
 	"""
 	plan_name = str(_get(plan, "name") or "")
 	rev = int(_get(plan, "revision_number") or 0)
+	existing_sources = list(_get(cutting_job, "source_sheets") or [])
+	prior_snap = _load_reconciled_snapshot(cutting_job)
+
+	adoption_map: dict[str, int] = {}
+	replaced_indices: list[int] = []
+	if preview is not None:
+		for r in preview.reconciliation_rows:
+			action = r.get("proposed_action")
+			ex_key = str(r.get("existing_row") or "")
+			if not ex_key.startswith("SRC-"):
+				continue
+			try:
+				ex_idx = int(ex_key.split("-", 1)[1])
+			except (IndexError, ValueError):
+				continue
+			if action == "adopt_manual" and r.get("planned_sheet"):
+				adoption_map[str(r["planned_sheet"])] = ex_idx
+			elif action == "replace_manual":
+				replaced_indices.append(ex_idx)
+
+	# Preserve snapshots of any explicitly replaced manual (or previously adopted) rows.
+	replaced_snaps = list(prior_snap["replaced_manual_rows"])
+	seen_snap_sigs = {_sha256(s) for s in replaced_snaps}
+	for ex_idx in replaced_indices:
+		if 1 <= ex_idx <= len(existing_sources):
+			row = existing_sources[ex_idx - 1]
+			orig_raw = _get(row, "gf_original_row_snapshot")
+			if orig_raw and str(_get(row, "gf_source_ownership") or "") == "adopted_manual":
+				try:
+					snap = json.loads(str(orig_raw))
+				except (TypeError, ValueError):
+					snap = _snapshot_source_row(row, ex_idx)
+			else:
+				snap = _snapshot_source_row(row, ex_idx)
+			sig = _sha256(snap)
+			if sig not in seen_snap_sigs:
+				replaced_snaps.append(snap)
+				seen_snap_sigs.add(sig)
+
+	# Build final positional SHEET-001..NNN rows with zero leftover unmapped rows.
+	final_source_rows: list[dict[str, Any]] = []
+	for p_idx, p_row in enumerate(projected["source_sheets"], start=1):
+		sid = f"SHEET-{p_idx:03d}"
+		row_data = _strip_projected_meta(p_row)
+		row_data["gf_generated_by_plan"] = plan_name
+		row_data["remnant_item"] = None
+		row_data["remnant_length_mm"] = 0.0
+		row_data["remnant_width_mm"] = 0.0
+		row_data["remnant_qty"] = 0.0
+		row_data["scrap_qty"] = 0.0
+		row_data["calculated_waste_area_m2"] = 0.0
+
+		if sid in adoption_map and 1 <= adoption_map[sid] <= len(existing_sources):
+			ex_idx = adoption_map[sid]
+			ex_row = existing_sources[ex_idx - 1]
+			prev_orig_raw = _get(ex_row, "gf_original_row_snapshot")
+			if prev_orig_raw and str(_get(ex_row, "gf_source_ownership") or "") == "adopted_manual":
+				orig_snap_json = str(prev_orig_raw)
+			else:
+				orig_snap_json = json.dumps(_snapshot_source_row(ex_row, ex_idx), sort_keys=True)
+			# Preserve original child row identity when safe on Frappe doc
+			ex_name = _get(ex_row, "name")
+			if ex_name:
+				row_data["name"] = ex_name
+			row_data["gf_source_ownership"] = "adopted_manual"
+			row_data["gf_original_row_snapshot"] = orig_snap_json
+		else:
+			row_data["gf_source_ownership"] = "generated"
+			row_data["gf_original_row_snapshot"] = ""
+
+		row_data["gf_plan_row_digest"] = compute_source_row_digest(row_data)
+		final_source_rows.append(row_data)
+
+	# Demand-only draft pieces with explicit qty_assigned == 0 get assigned to planned qty
+	# while preserving original qty_assigned so Clear Plan restores demand-only draft cleanly.
+	piece_qty_snap = dict(prior_snap["piece_qty_assigned_before_apply"])
+	for idx, piece in enumerate(_get(cutting_job, "pieces") or [], start=1):
+		pkey = str(_get(piece, "name") or f"PIECE-{idx}")
+		raw_assigned = _get(piece, "qty_assigned")
+		raw_req = _to_float(_get(piece, "qty_required"))
+		if raw_assigned not in (None, "") and _to_float(raw_assigned) == 0.0 and raw_req > 0:
+			piece_qty_snap.setdefault(pkey, 0.0)
+			_set(piece, "qty_assigned", raw_req)
 
 	def _replace_table(field: str, rows: list[dict[str, Any]]) -> None:
 		if hasattr(cutting_job, "set") and callable(cutting_job.set) and not isinstance(cutting_job, dict):
@@ -938,10 +1615,25 @@ def apply_plan_to_job_object(cutting_job: Any, plan: Any, *, projected: dict[str
 		else:
 			cutting_job[field] = [dict(r) for r in rows]
 
-	_replace_table("source_sheets", projected["source_sheets"])
+	_replace_table("source_sheets", final_source_rows)
 	_replace_table("optimization_used_sheets", projected["optimization_used_sheets"])
 	_replace_table("optimization_placed_pieces", projected["optimization_placed_pieces"])
 	_replace_table("optimization_remnants", projected["optimization_remnants"])
+
+	if replaced_snaps or piece_qty_snap:
+		_set(
+			cutting_job,
+			"gf_reconciled_sources_snapshot_json",
+			json.dumps(
+				{
+					"replaced_manual_rows": replaced_snaps,
+					"piece_qty_assigned_before_apply": piece_qty_snap,
+				},
+				sort_keys=True,
+			),
+		)
+	else:
+		_set(cutting_job, "gf_reconciled_sources_snapshot_json", "")
 
 	_set(cutting_job, "optimization_waste_area_m2", projected["optimization_waste_area_m2"])
 	_set(cutting_job, "optimization_status", "Imported")
@@ -960,28 +1652,78 @@ def apply_plan_to_job_object(cutting_job: Any, plan: Any, *, projected: dict[str
 	return digest
 
 
+def build_apply_audit_comment(
+	cutting_job: Any,
+	plan: Any,
+	preview: ApplyPreview,
+	*,
+	user: str,
+	timestamp: str,
+) -> str:
+	"""Build a cost-free audit comment recording an Apply Plan reconciliation."""
+	adopted = [r for r in preview.reconciliation_rows if r.get("proposed_action") == "adopt_manual"]
+	replaced = [r for r in preview.reconciliation_rows if r.get("proposed_action") == "replace_manual"]
+	added = [r for r in preview.reconciliation_rows if r.get("proposed_action") == "add_new"]
+	lines = [
+		f"Applied Cutting Plan {preview.plan_name} (Rev {preview.revision_number}) by {user} at {timestamp}.",
+		f"Cutting Job: {preview.cutting_job} | Required Sources: {preview.summary.get('required_sources', 0)} | "
+		f"Adopted: {len(adopted)} | Replaced: {len(replaced)} | Added: {len(added)}.",
+	]
+	if adopted:
+		lines.append(
+			"Adopted manual rows: "
+			+ "; ".join(
+				f"{r.get('existing_row_name') or r.get('existing_row')} -> {r.get('planned_sheet')} "
+				f"({r.get('item_code')}, WH={r.get('warehouse')}, Batch={r.get('batch_no')}, Qty={r.get('qty')})"
+				for r in adopted
+			)
+		)
+	if replaced:
+		lines.append(
+			"Replaced manual rows (snapshots preserved): "
+			+ "; ".join(
+				f"{r.get('existing_row_name') or r.get('existing_row')} "
+				f"({r.get('item_code')}, WH={r.get('warehouse')}, Batch={r.get('batch_no')}, Qty={r.get('qty')})"
+				for r in replaced
+			)
+		)
+	if added:
+		lines.append(
+			"Added generated rows: "
+			+ "; ".join(
+				f"{r.get('planned_sheet')} ({r.get('planned_item_code')}, "
+				f"WH={r.get('planned_warehouse')}, Batch={r.get('planned_batch_no')}, Qty={r.get('planned_qty')})"
+				for r in added
+			)
+		)
+	return "\n".join(lines)
+
+
 def preview_clear_plan(
 	cutting_job: Any,
 	*,
 	pending_runs: Sequence[str] = (),
 	allocations_count: int = 0,
 ) -> ClearPreview:
-	"""Preview what Clear will remove vs preserve without altering human edits."""
+	"""Preview what Clear will remove, restore, or preserve without altering human edits."""
 	job_name, _company = require_saved_draft_job(cutting_job)
 	plan_name = _get(cutting_job, "applied_cutting_plan") or _get(cutting_job, "active_cutting_plan")
 	to_remove: list[ApplyRowChange] = []
+	to_restore: list[ApplyRowChange] = []
 	preserved: list[ApplyRowChange] = []
 	conflicts: list[str] = []
 
 	for idx, row in enumerate(_get(cutting_job, "source_sheets") or [], start=1):
 		owner = str(_get(row, "gf_generated_by_plan") or "")
 		digest = str(_get(row, "gf_plan_row_digest") or "")
+		ownership = str(_get(row, "gf_source_ownership") or ("generated" if owner else "manual"))
+		row_key = f"SRC-{idx:03d}"
 		if not owner:
 			preserved.append(
 				ApplyRowChange(
 					action="keep",
 					table_name="source_sheets",
-					row_key=f"SRC-{idx:03d}",
+					row_key=row_key,
 					before={"item_code": _get(row, "item_code"), "batch_no": _get(row, "batch_no")},
 					reason="Manual row preserved.",
 				)
@@ -991,24 +1733,54 @@ def preview_clear_plan(
 				ApplyRowChange(
 					action="conflict",
 					table_name="source_sheets",
-					row_key=f"SRC-{idx:03d}",
+					row_key=row_key,
 					before={"item_code": _get(row, "item_code"), "batch_no": _get(row, "batch_no")},
-					reason="Generated row was manually edited; preserved for explicit reconciliation.",
+					reason="Generated/adopted row was manually edited; preserved for explicit reconciliation.",
 				)
 			)
 			conflicts.append(
 				f"Source sheet row {idx} ({_get(row, 'item_code')}) was edited after Apply and will be preserved."
+			)
+		elif ownership == "adopted_manual":
+			orig_raw = _get(row, "gf_original_row_snapshot")
+			orig_snap = None
+			if orig_raw:
+				try:
+					orig_snap = json.loads(str(orig_raw))
+				except (TypeError, ValueError):
+					orig_snap = None
+			to_restore.append(
+				ApplyRowChange(
+					action="restore",
+					table_name="source_sheets",
+					row_key=row_key,
+					before={"item_code": _get(row, "item_code"), "batch_no": _get(row, "batch_no")},
+					after=orig_snap,
+					reason=f"Restore original manual row adopted by {owner}.",
+				)
 			)
 		else:
 			to_remove.append(
 				ApplyRowChange(
 					action="remove",
 					table_name="source_sheets",
-					row_key=f"SRC-{idx:03d}",
+					row_key=row_key,
 					before={"item_code": _get(row, "item_code"), "batch_no": _get(row, "batch_no")},
 					reason=f"Unchanged row generated by {owner}.",
 				)
 			)
+
+	snap = _load_reconciled_snapshot(cutting_job)
+	for r_snap in snap["replaced_manual_rows"]:
+		to_restore.append(
+			ApplyRowChange(
+				action="restore",
+				table_name="source_sheets",
+				row_key=str(r_snap.get("name") or f"SRC-{int(r_snap.get('idx') or 1):03d}"),
+				after=dict(r_snap),
+				reason="Restore manual row previously replaced during reconciliation.",
+			)
+		)
 
 	return ClearPreview(
 		cutting_job=job_name,
@@ -1017,28 +1789,76 @@ def preview_clear_plan(
 		pending_runs_to_cancel=list(pending_runs),
 		allocations_to_release=int(allocations_count),
 		rows_to_remove=to_remove,
+		rows_to_restore=to_restore,
 		rows_preserved=preserved,
 		conflicts=conflicts,
 	)
 
 
+def _restore_manual_row_from_snapshot(snap: Mapping[str, Any]) -> dict[str, Any]:
+	restored = {
+		k: v
+		for k, v in snap.items()
+		if k in MANUAL_ROW_SNAPSHOT_FIELDS and k != "idx" and (k != "name" or v)
+	}
+	restored["gf_generated_by_plan"] = ""
+	restored["gf_plan_row_digest"] = ""
+	restored["gf_source_ownership"] = ""
+	restored["gf_original_row_snapshot"] = ""
+	return restored
+
+
 def clear_plan_from_job_object(cutting_job: Any) -> ClearPreview:
-	"""Detach OPT-2 plan and remove ONLY unchanged generated rows, preserving human edits."""
+	"""Detach OPT-2 plan, remove unchanged generated rows, and restore adopted/replaced manual rows."""
 	preview = preview_clear_plan(cutting_job)
-	kept_sources = []
-	for row in _get(cutting_job, "source_sheets") or []:
+	snap = _load_reconciled_snapshot(cutting_job)
+	kept_sources: list[Any] = []
+	restored_sigs: set[str] = set()
+
+	for idx, row in enumerate(_get(cutting_job, "source_sheets") or [], start=1):
 		owner = str(_get(row, "gf_generated_by_plan") or "")
 		digest = str(_get(row, "gf_plan_row_digest") or "")
+		ownership = str(_get(row, "gf_source_ownership") or ("generated" if owner else "manual"))
 		if not owner:
 			kept_sources.append(row)
+			restored_sigs.add(_sha256(_snapshot_source_row(row, idx)))
 		elif digest and compute_source_row_digest(row) != digest:
 			# Preserve edited row and clear ownership markers so user can reconcile manually.
 			_set(row, "gf_generated_by_plan", "")
 			_set(row, "gf_plan_row_digest", "")
+			_set(row, "gf_source_ownership", "")
+			_set(row, "gf_original_row_snapshot", "")
+			kept_sources.append(row)
+			restored_sigs.add(_sha256(_snapshot_source_row(row, idx)))
+		elif ownership == "adopted_manual":
+			orig_raw = _get(row, "gf_original_row_snapshot")
+			if orig_raw:
+				try:
+					orig_snap = json.loads(str(orig_raw))
+					restored = _restore_manual_row_from_snapshot(orig_snap)
+					kept_sources.append(restored)
+					restored_sigs.add(_sha256(orig_snap))
+					continue
+				except (TypeError, ValueError):
+					pass
+			# Safe fallback: keep row without OPT-2 ownership markers
+			_set(row, "gf_generated_by_plan", "")
+			_set(row, "gf_plan_row_digest", "")
+			_set(row, "gf_source_ownership", "")
+			_set(row, "gf_original_row_snapshot", "")
 			kept_sources.append(row)
 
+	for r_snap in sorted(snap["replaced_manual_rows"], key=lambda s: int(s.get("idx") or 9999)):
+		sig = _sha256(r_snap)
+		if sig in restored_sigs:
+			continue
+		kept_sources.append(_restore_manual_row_from_snapshot(r_snap))
+		restored_sigs.add(sig)
+
 	if hasattr(cutting_job, "set") and callable(cutting_job.set) and not isinstance(cutting_job, dict):
-		cutting_job.set("source_sheets", kept_sources)
+		cutting_job.set("source_sheets", [])
+		for r in kept_sources:
+			cutting_job.append("source_sheets", r if isinstance(r, dict) else _snapshot_source_row(r, 1))
 		cutting_job.set("optimization_used_sheets", [])
 		cutting_job.set("optimization_placed_pieces", [])
 		cutting_job.set("optimization_remnants", [])
@@ -1048,6 +1868,15 @@ def clear_plan_from_job_object(cutting_job: Any) -> ClearPreview:
 		cutting_job["optimization_placed_pieces"] = []
 		cutting_job["optimization_remnants"] = []
 
+	# Restore demand-only draft qty_assigned if no source sheets remain and no physical cut occurred.
+	qty_snap = snap["piece_qty_assigned_before_apply"]
+	if qty_snap and not kept_sources:
+		for idx, piece in enumerate(_get(cutting_job, "pieces") or [], start=1):
+			pkey = str(_get(piece, "name") or f"PIECE-{idx}")
+			if pkey in qty_snap and _to_float(_get(piece, "qty_cut")) <= 0:
+				_set(piece, "qty_assigned", _to_float(qty_snap[pkey]))
+
+	_set(cutting_job, "gf_reconciled_sources_snapshot_json", "")
 	_set(cutting_job, "optimization_waste_area_m2", 0.0)
 	_set(cutting_job, "optimization_status", "Not Exported")
 	_set(cutting_job, "optimization_message", "")
@@ -1126,7 +1955,7 @@ def validate_cutting_job_opt2_integrity(job: Any, *, for_handoff: bool = False) 
 			for r in curr_src:
 				prev = before_by_name.get(getattr(r, "name", None))
 				if prev is None:
-					if _get(r, "gf_generated_by_plan") or _get(r, "gf_plan_row_digest"):
+					if any(_get(r, f) for f in SERVER_MANAGED_SOURCE_ROW_FIELDS):
 						frappe.throw(
 							"Cannot manually set optimizer ownership metadata on new source sheet rows.",
 							frappe.PermissionError,
@@ -1255,6 +2084,7 @@ def check_print_eligibility(
 	*,
 	preview_draft: bool = False,
 	can_preview_draft: bool = False,
+	check_demand_freshness: bool = False,
 ) -> tuple[bool, bool, str]:
 	"""Return ``(allowed, is_draft_watermark, reason)`` for workshop printing."""
 	plan_name = str(_get(plan, "name") or "")
@@ -1267,6 +2097,35 @@ def check_print_eligibility(
 		expected_rows_digest = str(_get(cutting_job, "applied_rows_digest") or "")
 		if expected_rows_digest and compute_applied_rows_digest(cutting_job) != expected_rows_digest:
 			return False, False, "Applied rows were modified after Apply; operational printing is blocked."
+		if check_demand_freshness:
+			raw_payload = _get(plan, "plan_payload_json")
+			stored_fp = str(_get(plan, "input_fingerprint") or "")
+			if raw_payload and stored_fp:
+				try:
+					payload = json.loads(raw_payload) if isinstance(raw_payload, str) else dict(raw_payload)
+				except (TypeError, ValueError):
+					return False, False, f"Plan {plan_name} payload is corrupted; operational printing is blocked."
+				inputs, _results = deserialize_plan_groups(payload)
+				if inputs:
+					sources = [
+						{
+							"item_code": s.item_code,
+							"warehouse": s.warehouse,
+							"batch_no": s.batch_no,
+							"source_role": s.source_type,
+							"qty_consumed": s.available_qty,
+						}
+						for inp in inputs
+						for s in inp.sheets
+					]
+					current_fp = compute_job_demand_fingerprint(
+						cutting_job,
+						selected_sources=sources,
+						provider=str(_get(plan, "provider") or ""),
+						constraints=inputs[0].constraints,
+					)
+					if current_fp != stored_fp:
+						return False, False, f"Plan {plan_name} is stale because Cutting Job demand or configuration changed."
 		return True, False, ""
 
 	if status in (PlanStatus.STALE.value, PlanStatus.SUPERSEDED.value, PlanStatus.CLEARED.value, PlanStatus.INVALID.value, PlanStatus.INFEASIBLE.value, PlanStatus.REJECTED.value):

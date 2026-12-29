@@ -702,6 +702,12 @@ class StockCandidate:
 	eligible: bool = True
 	ineligible_reason: str = ""
 	warnings: list[str] = field(default_factory=list)
+	material_compatible: bool = True
+	physically_suitable: bool = True
+	suitability_status: str = "fits_all"  # "fits_all" | "fits_partial" | "cannot_fit_any" | "no_matching_material"
+	suitability_note: str = ""
+	usable_length_mm: float = 0.0
+	usable_width_mm: float = 0.0
 
 	def to_dict(self, *, include_costs: bool = False) -> dict[str, Any]:
 		return {
@@ -729,6 +735,12 @@ class StockCandidate:
 			"eligible": bool(self.eligible),
 			"ineligible_reason": self.ineligible_reason,
 			"warnings": list(self.warnings),
+			"material_compatible": bool(self.material_compatible),
+			"physically_suitable": bool(self.physically_suitable),
+			"suitability_status": self.suitability_status,
+			"suitability_note": self.suitability_note,
+			"usable_length_mm": float(self.usable_length_mm),
+			"usable_width_mm": float(self.usable_width_mm),
 		}
 
 	def to_public_dict(self, *, include_costs: bool = False) -> dict[str, Any]:
@@ -858,6 +870,15 @@ class ApplyPreview:
 	warnings: list[str] = field(default_factory=list)
 	repack_compatible: bool = False
 	repack_gaps: list[str] = field(default_factory=list)
+	can_apply_directly: bool = False
+	can_apply_with_reconciliation: bool = False
+	requires_confirmation: bool = False
+	plan_digest: str = ""
+	doc_modified: str = ""
+	source_sheets_fingerprint: str = ""
+	preview_fingerprint: str = ""
+	summary: dict[str, int] = field(default_factory=dict)
+	reconciliation_rows: list[dict[str, Any]] = field(default_factory=list)
 
 	def to_dict(self) -> dict[str, Any]:
 		return _serialize_value(asdict(self))
@@ -874,6 +895,7 @@ class ClearPreview:
 	pending_runs_to_cancel: list[str] = field(default_factory=list)
 	allocations_to_release: int = 0
 	rows_to_remove: list[ApplyRowChange] = field(default_factory=list)
+	rows_to_restore: list[ApplyRowChange] = field(default_factory=list)
 	rows_preserved: list[ApplyRowChange] = field(default_factory=list)
 	conflicts: list[str] = field(default_factory=list)
 
