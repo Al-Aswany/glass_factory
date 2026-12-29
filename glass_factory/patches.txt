@@ -35,4 +35,5 @@ glass_factory.patches.v0_0.backfill_historical_cutting_job_area_reconciliation
 glass_factory.patches.v0_0.sync_workshop_print_formats
 glass_factory.patches.v0_0.sanitize_cutting_plan_payloads
 glass_factory.patches.v0_0.reconcile_posted_scrap_transfer_qty
+glass_factory.patches.v0_0.backfill_cutting_job_execution_status
 # Patches added in this section will be executed after doctypes are migrated
