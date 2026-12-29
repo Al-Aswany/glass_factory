@@ -299,7 +299,7 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 			)
 			posted_scrap = flt(
 				sum(
-					flt(row.get("qty"))
+					flt(row.get("transfer_qty")) or flt(row.get("qty"))
 					for row in se_details
 					if row.get("gf_source_item_role") == "Scrap" and row.get("t_warehouse")
 				),

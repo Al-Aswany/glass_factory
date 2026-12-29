@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from enum import Enum, StrEnum
 from typing import Any
@@ -93,6 +94,93 @@ def _serialize_value(value: Any) -> Any:
 	if isinstance(value, (list, tuple)):
 		return [_serialize_value(v) for v in value]
 	return value
+
+
+SAFE_RAW_SOLVER_METADATA_KEYS: frozenset[str] = frozenset({
+	"objective",
+	"cut_type",
+	"geometry_scale",
+	"solution_label",
+	"is_proven_optimal",
+	"is_proven_infeasible",
+	"solver_time_sec",
+	"precheck_infeasible",
+	"reason",
+	"contract",
+	"sheet_count",
+})
+
+FORBIDDEN_COST_KEY_SUBSTRINGS: tuple[str, ...] = (
+	"cost",
+	"rate",
+	"valuation",
+	"price",
+	"profit",
+	"currency",
+	"cost_basis",
+	"bincost",
+	"netcost",
+	"bound",
+	"leftovervalue",
+)
+
+
+def _is_forbidden_cost_key(key: Any) -> bool:
+	key_lower = str(key).lower()
+	return any(sub in key_lower for sub in FORBIDDEN_COST_KEY_SUBSTRINGS)
+
+
+def _strip_forbidden_cost_keys(obj: Any) -> Any:
+	if isinstance(obj, Mapping):
+		return {
+			k: _strip_forbidden_cost_keys(v)
+			for k, v in obj.items()
+			if not _is_forbidden_cost_key(k)
+		}
+	if isinstance(obj, list):
+		return [_strip_forbidden_cost_keys(v) for v in obj]
+	if isinstance(obj, tuple):
+		return [_strip_forbidden_cost_keys(v) for v in obj]
+	return obj
+
+
+def _sanitize_raw_solver_metadata(meta: Any) -> dict[str, Any]:
+	if not isinstance(meta, Mapping):
+		return {}
+	return {
+		k: _strip_forbidden_cost_keys(v)
+		for k, v in meta.items()
+		if k in SAFE_RAW_SOLVER_METADATA_KEYS and not _is_forbidden_cost_key(k)
+	}
+
+
+def sanitize_plan_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+	"""Return a cost-stripped copy of a plan payload suitable for permlevel=0 storage."""
+	cleaned = _strip_forbidden_cost_keys(dict(payload))
+	groups = cleaned.get("groups")
+	if isinstance(groups, list):
+		sanitized_groups = []
+		for grp in groups:
+			if not isinstance(grp, Mapping):
+				sanitized_groups.append(grp)
+				continue
+			grp_copy = dict(grp)
+			inp = grp_copy.get("input")
+			if isinstance(inp, Mapping):
+				inp_copy = dict(inp)
+				inp_copy.pop("remnant_preference_weight", None)
+				grp_copy["input"] = inp_copy
+			res = grp_copy.get("result")
+			if isinstance(res, Mapping):
+				res_copy = dict(res)
+				if "raw_solver_metadata" in res_copy:
+					res_copy["raw_solver_metadata"] = _sanitize_raw_solver_metadata(
+						res_copy.get("raw_solver_metadata")
+					)
+				grp_copy["result"] = res_copy
+			sanitized_groups.append(grp_copy)
+		cleaned["groups"] = sanitized_groups
+	return cleaned
 
 
 def _fmt_thick(value: float) -> str:
@@ -237,9 +325,9 @@ class SheetInput:
 			"uom": self.uom,
 			"stock_uom": self.stock_uom,
 			"conversion_factor": float(self.conversion_factor),
-			"cost_basis": self.cost_basis,
 		}
 		if include_costs:
+			data["cost_basis"] = self.cost_basis
 			data["material_cost"] = self.material_cost
 			data["valuation_rate"] = self.valuation_rate
 			data["valuation_currency"] = self.valuation_currency
@@ -339,12 +427,13 @@ class OptimizationInput:
 			"constraints": self.constraints.to_dict(),
 			"input_fingerprint": self.input_fingerprint,
 			"group_index": self.group_index,
-			"metadata": _serialize_value(self.metadata),
-			"cost_basis": self.cost_basis,
-			"cost_basis_notes": self.cost_basis_notes,
+			"metadata": _serialize_value(self.metadata) if include_costs else _strip_forbidden_cost_keys(_serialize_value(self.metadata)),
 			"remnant_preference_mode": self.remnant_preference_mode,
-			"remnant_preference_weight": self.remnant_preference_weight if include_costs else None,
 		}
+		if include_costs:
+			data["cost_basis"] = self.cost_basis
+			data["cost_basis_notes"] = self.cost_basis_notes
+			data["remnant_preference_weight"] = self.remnant_preference_weight
 		return data
 
 
@@ -438,10 +527,9 @@ class UsedSheet:
 	def to_dict(self, *, include_costs: bool = True) -> dict[str, Any]:
 		data = _serialize_value(asdict(self))
 		if not include_costs:
-			data.pop("material_cost", None)
-			data.pop("valuation_source", None)
-			data.pop("valuation_currency", None)
-			data.pop("valuation_is_estimate", None)
+			for key in ("material_cost", "valuation_source", "valuation_currency", "valuation_is_estimate", "cost_basis"):
+				data.pop(key, None)
+			return _strip_forbidden_cost_keys(data)
 		return data
 
 
@@ -631,12 +719,10 @@ class OptimizationResult:
 		data = _serialize_value(asdict(self))
 		if not include_costs:
 			for sheet in data.get("used_sheets") or []:
-				for key in ("material_cost", "valuation_source", "valuation_currency", "valuation_is_estimate"):
+				for key in ("material_cost", "valuation_source", "valuation_currency", "valuation_is_estimate", "cost_basis"):
 					sheet.pop(key, None)
-			meta = data.get("raw_solver_metadata")
-			if isinstance(meta, dict):
-				for key in ("cost_basis_details", "valuation_rates", "sheet_costs"):
-					meta.pop(key, None)
+			data["raw_solver_metadata"] = _sanitize_raw_solver_metadata(data.get("raw_solver_metadata"))
+			return _strip_forbidden_cost_keys(data)
 		return data
 
 
@@ -809,7 +895,7 @@ class MultiGroupOptimizationResult:
 	errors: list[str] = field(default_factory=list)
 
 	def to_dict(self, *, include_costs: bool = True) -> dict[str, Any]:
-		return {
+		data = {
 			"request_id": self.request_id,
 			"cutting_job": self.cutting_job,
 			"company": self.company,
@@ -828,6 +914,9 @@ class MultiGroupOptimizationResult:
 			"warnings": list(self.warnings),
 			"errors": list(self.errors),
 		}
+		if not include_costs:
+			return sanitize_plan_payload(data)
+		return data
 
 	def to_public_dict(self, *, include_costs: bool = False) -> dict[str, Any]:
 		return self.to_dict(include_costs=include_costs)

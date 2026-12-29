@@ -414,7 +414,7 @@ def compute_historical_cutting_job_area_balance(
 		)
 		posted_scrap = flt(
 			sum(
-				flt(row.get("qty"))
+				flt(row.get("transfer_qty")) or flt(row.get("qty"))
 				for row in se_details
 				if row.get("gf_source_item_role") == "Scrap" and row.get("t_warehouse")
 			),

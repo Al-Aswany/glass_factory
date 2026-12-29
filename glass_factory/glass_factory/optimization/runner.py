@@ -39,6 +39,7 @@ from glass_factory.glass_factory.optimization.models import (
 	OptimizationStatus,
 	PlanStatus,
 	RunStatus,
+	sanitize_plan_payload,
 )
 from glass_factory.glass_factory.optimization.registry import ProviderRegistry, get_default_registry
 from glass_factory.glass_factory.optimization.service import OptimizationService
@@ -664,7 +665,7 @@ def _execute_run_job(
 		limit=1,
 	)
 	next_rev = (int(prev_revs[0].revision_number) + 1) if prev_revs else 1
-	cost_stripped_payload = multi.to_dict(include_costs=False)
+	cost_stripped_payload = sanitize_plan_payload(multi.to_dict(include_costs=False))
 	cost_valuation_payload = {
 		g.material_key: {
 			"cost_basis": g.opt_input.cost_basis,
@@ -720,7 +721,7 @@ def _execute_run_job(
 			"input_fingerprint": input_fingerprint,
 			"plan_digest": compute_plan_digest(cost_stripped_payload),
 			"status_note": "; ".join(multi.errors or multi.warnings)[:500],
-			"plan_payload_json": json.dumps(cost_stripped_payload),
+			"plan_payload_json": json.dumps(cost_stripped_payload, allow_nan=False),
 			"normalized_input_json": json.dumps(serialized_inputs),
 			"cost_valuation_json": json.dumps(cost_valuation_payload),
 			"allocations": [
