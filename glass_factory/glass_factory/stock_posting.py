@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 import frappe
+from erpnext.stock.utils import get_incoming_rate
 from frappe.utils import cint, flt, nowdate, nowtime
 
-from erpnext.stock.utils import get_incoming_rate
-
-from glass_factory.glass_factory.batch_utils import batch_row_fields, ensure_output_batch, ensure_remnant_batch
-from glass_factory.glass_factory.cutting_area import compute_cutting_job_area_balance, round_stock_area_m2
+from glass_factory.glass_factory.batch_utils import (
+	batch_row_fields,
+	ensure_output_batch,
+	ensure_remnant_batch,
+)
+from glass_factory.glass_factory.cutting_area import (
+	compute_cutting_job_area_balance,
+	is_missing_qty,
+	round_stock_area_m2,
+	stock_row_effective_qty,
+)
+from glass_factory.glass_factory.cutting_execution import (
+	INVENTORY_PRODUCING_REMNANT_STATUSES,
+	assert_execution_confirmed_for_posting,
+	is_whole_mm,
+)
 from glass_factory.glass_factory.glass_stock_entry_types import (
 	GLASS_CUTTING_REPACK_STOCK_ENTRY_TYPE,
 	GLASS_PROCESSING_REPACK_STOCK_ENTRY_TYPE,
 )
-from glass_factory.glass_factory.spec_production import stock_entry_trace_fields
 from glass_factory.glass_factory.item_resolver import (
 	ensure_remnant_item,
 	get_scrap_item,
@@ -29,6 +41,7 @@ from glass_factory.glass_factory.settings_validation import (
 	get_operating_company,
 	get_validated_stock_settings,
 )
+from glass_factory.glass_factory.spec_production import stock_entry_trace_fields
 from glass_factory.glass_factory.stock_valuation import (
 	PROCESSING_COST_FIELD,
 	allocate_cutting_rates,
@@ -46,6 +59,9 @@ def build_cutting_repack(cutting_job):
 	the manually-entered source sheet fields.
 	"""
 	_validate_cutting_job(cutting_job)
+	exec_gate = assert_execution_confirmed_for_posting(cutting_job)
+	exec_mode = exec_gate["mode"]
+	exec_reconciled = exec_gate["reconciled"]
 	settings = _settings()
 	company = _company_from_job(cutting_job)
 
@@ -92,7 +108,15 @@ def build_cutting_repack(cutting_job):
 		se.append("items", row_data)
 
 	for piece in cutting_job.get("pieces") or []:
-		qty = flt(piece.get("qty_cut") or piece.get("qty_required") or piece.get("qty") or 0)
+		raw_cut = piece.get("qty_cut")
+		if exec_mode == "confirmed":
+			# OPT-2.5: NEVER fall back to planned/assigned/required for confirmed actual output.
+			qty = 0.0 if is_missing_qty(raw_cut) else flt(raw_cut)
+		elif not is_missing_qty(raw_cut):
+			# Preserve explicit zero even on legacy rows.
+			qty = flt(raw_cut)
+		else:
+			qty = flt(piece.get("qty_required") or piece.get("qty") or 0)
 		if qty <= 0:
 			continue
 		if not piece.get("cut_wip_item"):
@@ -124,7 +148,9 @@ def build_cutting_repack(cutting_job):
 		row_data.update(batch_row_fields(piece.cut_wip_item, batch_no))
 		se.append("items", row_data)
 
-	if use_optimization:
+	if exec_mode == "confirmed":
+		_append_confirmed_execution_outputs(se, cutting_job, settings, exec_reconciled)
+	elif use_optimization:
 		_append_optimization_outputs(se, cutting_job, settings)
 	else:
 		for source in cutting_job.get("source_sheets") or []:
@@ -161,11 +187,27 @@ def build_cutting_repack(cutting_job):
 	if not se.items:
 		frappe.throw("Cutting stock movement has no rows to post.")
 
-	# Persist authoritative 6-decimal scrap reconciliation on the Cutting Job.
 	scrap_item_code = get_scrap_item()
+	non_scrap_finished = [
+		r
+		for r in se.items
+		if r.get("t_warehouse")
+		and not r.get("s_warehouse")
+		and r.get("gf_source_item_role") != "Scrap"
+		and r.get("item_code") != scrap_item_code
+	]
+	if exec_mode == "confirmed" and not non_scrap_finished:
+		frappe.throw(
+			"Total material loss (Scenario B): zero accepted pieces and zero usable remnants exist. "
+			"Zero-valued Glass Scrap cannot absorb raw sheet valuation. The confirmed physical loss "
+			"is preserved on the Cutting Job; post this loss only through a finance-approved "
+			"total-loss accounting workflow."
+		)
+
+	# Persist authoritative 6-decimal scrap reconciliation on the Cutting Job.
 	posted_scrap_total = flt(
 		sum(
-			flt(r.get("transfer_qty")) or flt(r.get("qty"))
+			stock_row_effective_qty(r)
 			for r in se.items
 			if r.t_warehouse and (r.get("gf_source_item_role") == "Scrap" or r.item_code == scrap_item_code)
 		),
@@ -174,17 +216,20 @@ def build_cutting_repack(cutting_job):
 	cj_meta = getattr(cutting_job, "meta", None)
 	if cutting_job.get("name") and cj_meta and cj_meta.has_field("posted_scrap_area_m2"):
 		bal = compute_cutting_job_area_balance(cutting_job, posted_scrap_area_m2=posted_scrap_total)
-		cutting_job.db_set(
-			{
-				"total_raw_area_m2": bal["total_raw_area_m2"],
-				"total_produced_area_m2": bal["total_produced_area_m2"],
-				"total_remnant_area_m2": bal["total_remnant_area_m2"],
-				"calculated_waste_area_m2": bal["calculated_waste_area_m2"],
-				"posted_scrap_area_m2": posted_scrap_total,
-				"area_reconciliation_diff_m2": bal["area_reconciliation_diff_m2"],
-			},
-			update_modified=False,
-		)
+		updates = {
+			"posted_scrap_area_m2": posted_scrap_total,
+			"area_reconciliation_diff_m2": bal["area_reconciliation_diff_m2"],
+		}
+		if exec_mode != "confirmed":
+			updates.update(
+				{
+					"total_raw_area_m2": bal["total_raw_area_m2"],
+					"total_produced_area_m2": bal["total_produced_area_m2"],
+					"total_remnant_area_m2": bal["total_remnant_area_m2"],
+					"calculated_waste_area_m2": bal["calculated_waste_area_m2"],
+				}
+			)
+		cutting_job.db_set(updates, update_modified=False)
 
 	se.set("additional_costs", [])
 	_allocate_cutting_repack_rates(se, cutting_job)
@@ -247,6 +292,77 @@ def _validate_optimization_sheets(cutting_job, used_qty_by_sheet_id: dict[str, f
 			f"Optimization result references sheet IDs {sorted(unknown)} that do not match the "
 			f"current {source_count} source sheet row(s). Re-export and re-import the optimization."
 		)
+
+
+def _append_confirmed_execution_outputs(se, cutting_job, settings, reconciled: dict) -> None:
+	"""Emit remnant and scrap rows exclusively from confirmed actual execution results.
+
+	Never falls back to ``optimization_remnants`` or ``source_sheets.remnant_qty``.
+	"""
+	sheet_item_by_ref: dict[str, str] = {}
+	for idx, source in enumerate(cutting_job.get("source_sheets") or [], start=1):
+		sheet_item_by_ref[_sheet_id(idx)] = source.item_code
+
+	seen_batch_keys: set[str] = set()
+	for idx, remnant in enumerate(cutting_job.get("actual_remnants") or [], start=1):
+		status = str(remnant.get("recovery_status") or "").strip()
+		if status not in INVENTORY_PRODUCING_REMNANT_STATUSES:
+			continue
+		raw_qty = remnant.get("qty")
+		qty = 0.0 if is_missing_qty(raw_qty) else flt(raw_qty)
+		if qty <= 0:
+			continue
+		length_mm = flt(remnant.get("length_mm"))
+		width_mm = flt(remnant.get("width_mm"))
+		if length_mm <= 0 or width_mm <= 0 or not is_whole_mm(length_mm) or not is_whole_mm(width_mm):
+			frappe.throw(
+				f"Actual remnant row {idx}: integer positive dimensions (mm) are required for inventory creation."
+			)
+		s_ref = str(remnant.get("source_sheet_ref") or "").strip()
+		base_item = remnant.get("source_item_code") or sheet_item_by_ref.get(s_ref)
+		if not base_item:
+			frappe.throw(f"Actual remnant row {idx}: unknown source sheet reference {s_ref!r}.")
+
+		row_key = (
+			remnant.get("name")
+			or remnant.get("planned_remnant_ref")
+			or f"{s_ref}-{int(length_mm)}x{int(width_mm)}-{idx}"
+		)
+		row_key_str = str(row_key).replace(":", "-")
+		if row_key_str in seen_batch_keys:
+			frappe.throw(f"Actual remnant row {idx}: duplicate physical remnant key {row_key_str!r}.")
+		seen_batch_keys.add(row_key_str)
+
+		remnant_item = ensure_remnant_item(base_item, length_mm, width_mm)
+		_append_remnant_row(
+			se,
+			cutting_job.name,
+			remnant_item,
+			settings.remnants_warehouse,
+			qty,
+			length_mm,
+			width_mm,
+			row_key=row_key_str,
+		)
+
+	total_waste_m2 = flt(reconciled.get("total_irrecoverable_waste_m2"))
+	if total_waste_m2 > 0:
+		scrap_item = get_scrap_item()
+		scrap_precision = cint(frappe.get_precision("Stock Entry Detail", "qty")) or 3
+		rounded_scrap_qty = round_stock_area_m2(total_waste_m2, scrap_precision)
+		if rounded_scrap_qty > 0:
+			se.append("items", {
+				"item_code": scrap_item,
+				"gf_cutting_job": cutting_job.name,
+				"t_warehouse": settings.scrap_warehouse,
+				"qty": rounded_scrap_qty,
+				"transfer_qty": rounded_scrap_qty,
+				"uom": _stock_uom(scrap_item),
+				"stock_uom": _stock_uom(scrap_item),
+				"conversion_factor": 1,
+				"is_finished_item": 1,
+				"gf_source_item_role": "Scrap",
+			})
 
 
 def _append_optimization_outputs(se, cutting_job, settings) -> None:

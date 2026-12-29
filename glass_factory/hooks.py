@@ -235,7 +235,10 @@ doc_events = {
 	"Stock Entry": {
 		"before_validate": "glass_factory.glass_factory.stock_entry_hooks.prepare_glass_stock_entry",
 		"validate": "glass_factory.glass_factory.selling_validations.validate_stock_entry",
-		"before_submit": "glass_factory.glass_factory.payment_controls.validate_cutting_stock_entry_payment_before_submit",
+		"before_submit": [
+			"glass_factory.glass_factory.stock_entry_hooks.before_submit_glass_stock_entry",
+			"glass_factory.glass_factory.payment_controls.validate_cutting_stock_entry_payment_before_submit",
+		],
 		"on_submit": "glass_factory.glass_factory.stock_entry_hooks.on_submit_glass_stock_entry",
 		"before_cancel": "glass_factory.glass_factory.stock_entry_hooks.before_cancel_glass_stock_entry",
 		"on_cancel": "glass_factory.glass_factory.stock_entry_hooks.on_cancel_glass_stock_entry",
