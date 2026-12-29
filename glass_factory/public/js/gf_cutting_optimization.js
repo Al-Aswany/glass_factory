@@ -538,9 +538,15 @@
 								},
 								freeze: true,
 								callback({ message: res }) {
-									frappe.show_alert({ message: res.message, indicator: "orange" });
-									dlg.hide();
-									frm.reload_doc();
+									const finish = () => {
+										dlg.hide();
+										frappe.show_alert({ message: res.message, indicator: "orange" });
+									};
+									if (typeof frm.reload_doc === "function") {
+										Promise.resolve(frm.reload_doc()).then(finish, finish);
+									} else {
+										finish();
+									}
 								},
 							});
 						},
@@ -557,8 +563,14 @@
 							args: { cutting_job_name: frm.doc.name, confirmed: 1, expected_modified: frm.doc.modified },
 							freeze: true,
 							callback({ message: res }) {
-								frappe.show_alert({ message: res.message, indicator: "orange" });
-								frm.reload_doc();
+								const finish = () => {
+									frappe.show_alert({ message: res.message, indicator: "orange" });
+								};
+								if (typeof frm.reload_doc === "function") {
+									Promise.resolve(frm.reload_doc()).then(finish, finish);
+								} else {
+									finish();
+								}
 							},
 						});
 					}

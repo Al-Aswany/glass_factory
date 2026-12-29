@@ -730,6 +730,8 @@ def clear_cutting_plan(
 			preview = clear_plan_from_job_object(locked_job)
 			locked_job.flags.gf_opt2_server_write = True
 			locked_job.save(ignore_permissions=True)
+			if hasattr(locked_job, "reload"):
+				locked_job.reload()
 		except Exception:
 			frappe.db.rollback(save_point=savepoint_name)
 			raise
@@ -739,6 +741,14 @@ def clear_cutting_plan(
 			"cleared_plans": active_plans,
 			"cancelled_runs": pending,
 			"preview": preview.to_public_dict(),
+			"area_summary": {
+				"total_raw_area_m2": float(locked_job.get("total_raw_area_m2") or 0.0),
+				"total_required_area_m2": float(locked_job.get("total_required_area_m2") or 0.0),
+				"total_produced_area_m2": float(locked_job.get("total_produced_area_m2") or 0.0),
+				"total_remnant_area_m2": float(locked_job.get("total_remnant_area_m2") or 0.0),
+				"calculated_waste_area_m2": float(locked_job.get("calculated_waste_area_m2") or 0.0),
+				"source_sheets_count": len(locked_job.get("source_sheets") or []),
+			},
 			"message": "Cutting plan detached; human edits, restored manual rows, and historical audit records preserved.",
 		}
 	except Exception as exc:

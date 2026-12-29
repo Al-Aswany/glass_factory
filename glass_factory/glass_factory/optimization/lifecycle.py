@@ -1829,11 +1829,11 @@ def preview_clear_plan(
 	)
 
 
-def _restore_manual_row_from_snapshot(snap: Mapping[str, Any]) -> dict[str, Any]:
+def _restore_manual_row_from_snapshot(snap: Mapping[str, Any], *, preserve_name: bool = True) -> dict[str, Any]:
 	restored = {
 		k: v
 		for k, v in snap.items()
-		if k in MANUAL_ROW_SNAPSHOT_FIELDS and k != "idx" and (k != "name" or v)
+		if k in MANUAL_ROW_SNAPSHOT_FIELDS and k != "idx" and (k != "name" or (preserve_name and v))
 	}
 	restored["gf_generated_by_plan"] = ""
 	restored["gf_plan_row_digest"] = ""
@@ -1842,10 +1842,70 @@ def _restore_manual_row_from_snapshot(snap: Mapping[str, Any]) -> dict[str, Any]
 	return restored
 
 
+def _sync_cleared_job_area_totals(cutting_job: Any) -> None:
+	"""Immediately refresh draft Cutting Job area reconciliation fields after clearing a plan."""
+	if int(_to_float(_get(cutting_job, "docstatus"))) != 0:
+		return
+
+	def _set_if_present(field: str, value: float) -> None:
+		if isinstance(cutting_job, dict):
+			cutting_job[field] = value
+		elif hasattr(cutting_job, "meta") and cutting_job.meta.has_field(field):
+			_set(cutting_job, field, value)
+
+	sources = list(_get(cutting_job, "source_sheets") or [])
+	pieces = list(_get(cutting_job, "pieces") or [])
+
+	try:
+		from glass_factory.glass_factory.cutting_area import compute_cutting_job_area_balance
+
+		bal = compute_cutting_job_area_balance(cutting_job)
+		_set_if_present("total_raw_area_m2", _to_float(bal.get("total_raw_area_m2")))
+		_set_if_present("total_required_area_m2", _to_float(bal.get("total_required_area_m2")))
+		_set_if_present("total_produced_area_m2", _to_float(bal.get("total_produced_area_m2")))
+		_set_if_present("total_remnant_area_m2", _to_float(bal.get("total_remnant_area_m2")))
+		_set_if_present("calculated_waste_area_m2", _to_float(bal.get("calculated_waste_area_m2")))
+		_set_if_present("area_reconciliation_diff_m2", _to_float(bal.get("area_reconciliation_diff_m2")))
+		return
+	except Exception:
+		pass
+
+	# Pure-Python fallback for isolated unit tests without Frappe installed.
+	raw_area = 0.0
+	for src in sources:
+		qty_raw = _get(src, "qty_consumed")
+		qty = 1.0 if qty_raw in (None, "") else _to_float(qty_raw)
+		length = _to_float(_get(src, "length_mm"))
+		width = _to_float(_get(src, "width_mm"))
+		if length > 0 and width > 0 and qty > 0:
+			raw_area += (length * width / 1_000_000.0) * qty
+	req_area = 0.0
+	for p in pieces:
+		p_qty = _to_float(_get(p, "qty_required"))
+		pl = _to_float(_get(p, "length_mm"))
+		pw = _to_float(_get(p, "width_mm"))
+		if pl > 0 and pw > 0 and p_qty > 0:
+			req_area += (pl * pw / 1_000_000.0) * p_qty
+
+	_set_if_present("total_raw_area_m2", round(raw_area, 6))
+	_set_if_present("total_required_area_m2", round(req_area, 6))
+	if not sources:
+		_set_if_present("total_produced_area_m2", 0.0)
+		_set_if_present("total_remnant_area_m2", 0.0)
+		_set_if_present("calculated_waste_area_m2", 0.0)
+		_set_if_present("area_reconciliation_diff_m2", 0.0)
+
+
 def clear_plan_from_job_object(cutting_job: Any) -> ClearPreview:
 	"""Detach OPT-2 plan, remove unchanged generated rows, and restore adopted/replaced manual rows."""
 	preview = preview_clear_plan(cutting_job)
 	snap = _load_reconciled_snapshot(cutting_job)
+	is_frappe_doc = hasattr(cutting_job, "set") and callable(cutting_job.set) and not isinstance(cutting_job, dict)
+	live_source_names = {
+		str(_get(r, "name") or "")
+		for r in (_get(cutting_job, "source_sheets") or [])
+		if _get(r, "name")
+	}
 	kept_sources: list[Any] = []
 	restored_sigs: set[str] = set()
 
@@ -1869,7 +1929,11 @@ def clear_plan_from_job_object(cutting_job: Any) -> ClearPreview:
 			if orig_raw:
 				try:
 					orig_snap = json.loads(str(orig_raw))
-					restored = _restore_manual_row_from_snapshot(orig_snap)
+					orig_name = str(orig_snap.get("name") or "")
+					restored = _restore_manual_row_from_snapshot(
+						orig_snap,
+						preserve_name=(not is_frappe_doc) or (orig_name in live_source_names),
+					)
 					kept_sources.append(restored)
 					restored_sigs.add(_sha256(orig_snap))
 					continue
@@ -1886,10 +1950,18 @@ def clear_plan_from_job_object(cutting_job: Any) -> ClearPreview:
 		sig = _sha256(r_snap)
 		if sig in restored_sigs:
 			continue
-		kept_sources.append(_restore_manual_row_from_snapshot(r_snap))
+		r_name = str(r_snap.get("name") or "")
+		# On a real Frappe Document, deleted replaced rows are absent from live_source_names;
+		# omitting `name` forces db_insert() instead of a silent 0-row UPDATE in update_child_table().
+		kept_sources.append(
+			_restore_manual_row_from_snapshot(
+				r_snap,
+				preserve_name=(not is_frappe_doc) or (r_name in live_source_names),
+			)
+		)
 		restored_sigs.add(sig)
 
-	if hasattr(cutting_job, "set") and callable(cutting_job.set) and not isinstance(cutting_job, dict):
+	if is_frappe_doc:
 		cutting_job.set("source_sheets", [])
 		for r in kept_sources:
 			cutting_job.append("source_sheets", r if isinstance(r, dict) else _snapshot_source_row(r, 1))
@@ -1923,6 +1995,7 @@ def clear_plan_from_job_object(cutting_job: Any) -> ClearPreview:
 	_set(cutting_job, "applied_rows_digest", "")
 	_set(cutting_job, "cutting_plan_yield_pct", 0.0)
 	_set(cutting_job, "cutting_plan_utilization_pct", 0.0)
+	_sync_cleared_job_area_totals(cutting_job)
 	return preview
 
 
@@ -1966,6 +2039,21 @@ def check_applied_job_integrity(
 	return len(issues) == 0, issues
 
 
+def _opt2_field_matches(curr: Any, prev: Any, fieldname: str) -> bool:
+	"""Field-aware comparison for server-managed OPT-2 fields across JSON/DB round-trips."""
+	if fieldname == "applied_plan_revision":
+		return int(_to_float(curr)) == int(_to_float(prev))
+	if fieldname in ("cutting_plan_yield_pct", "cutting_plan_utilization_pct"):
+		return abs(_to_float(curr) - _to_float(prev)) <= 1e-6
+	curr_empty = curr is None or (isinstance(curr, str) and not curr.strip())
+	prev_empty = prev is None or (isinstance(prev, str) and not prev.strip())
+	if curr_empty and prev_empty:
+		return True
+	if curr_empty or prev_empty:
+		return False
+	return str(curr) == str(prev)
+
+
 def validate_cutting_job_opt2_integrity(job: Any, *, for_handoff: bool = False) -> None:
 	"""Frappe controller hook guarding server-managed fields and OPT-2 handoff integrity.
 
@@ -1978,11 +2066,14 @@ def validate_cutting_job_opt2_integrity(job: Any, *, for_handoff: bool = False) 
 		before = job.get_doc_before_save() if hasattr(job, "get_doc_before_save") else None
 		if before:
 			for fieldname in SERVER_MANAGED_CJ_FIELDS:
-				if job.meta.has_field(fieldname) and _get(job, fieldname) != _get(before, fieldname):
-					frappe.throw(
-						f"Field '{fieldname}' is managed by the cutting optimization workflow and cannot be edited directly.",
-						frappe.PermissionError,
-					)
+				if job.meta.has_field(fieldname):
+					prev_val = _get(before, fieldname)
+					if not _opt2_field_matches(_get(job, fieldname), prev_val, fieldname):
+						frappe.throw(
+							f"Field '{fieldname}' is managed by the cutting optimization workflow and cannot be edited directly.",
+							frappe.PermissionError,
+						)
+					_set(job, fieldname, prev_val)
 			before_src = list(before.get("source_sheets") or [])
 			curr_src = list(job.get("source_sheets") or [])
 			before_by_name = {r.name: r for r in before_src if getattr(r, "name", None)}
@@ -1996,11 +2087,13 @@ def validate_cutting_job_opt2_integrity(job: Any, *, for_handoff: bool = False) 
 						)
 				else:
 					for f in SERVER_MANAGED_SOURCE_ROW_FIELDS:
-						if _get(r, f) != _get(prev, f):
+						prev_val = _get(prev, f)
+						if not _opt2_field_matches(_get(r, f), prev_val, f):
 							frappe.throw(
 								f"Source sheet field '{f}' is server-managed and cannot be edited directly.",
 								frappe.PermissionError,
 							)
+						_set(r, f, prev_val)
 
 	# 2. Purely Manual and COP jobs pass straight through untouched.
 	applied_plan = job.get("applied_cutting_plan")
