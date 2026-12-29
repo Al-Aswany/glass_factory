@@ -15,9 +15,14 @@ PRODUCTION_STAGES = (
 	"Spec Created",
 	"Quoted",
 	"Sales Order Created",
+	"Planned",
 	"Cutting Pending",
+	"Execution Confirmed — Awaiting Repack",
+	"Cutting Submitted — Awaiting Repack",
 	"Cut WIP",
 	"Processing Pending",
+	"Partially Processed",
+	"Processed",
 	"Finished Goods",
 	"Delivered",
 )
@@ -286,23 +291,69 @@ def derive_production_stage(
 	processing_job_status: str = "",
 	has_cutting_job: bool = False,
 	has_processing_job: bool = False,
+	accepted_qty: float | None = None,
+	posted_cut_wip_qty: float | None = None,
+	ready_for_processing_qty: float | None = None,
+	has_confirmed_execution: bool = False,
+	has_submitted_cutting_job: bool = False,
+	use_detailed_stages: bool = False,
 ) -> str:
-	"""Return the most advanced production stage for an order/spec line."""
+	"""Return the most advanced production stage for an order/spec line.
+
+	When ``use_detailed_stages=True``, separates confirmed physical acceptance from
+	submitted Repack #1 Cut WIP and distinguishes partial vs complete processing.
+	"""
 	ordered = flt(qty_ordered)
 	delivered = flt(delivered_qty)
 	processed = flt(processed_qty)
-	cut = flt(cut_qty)
+	posted_wip = flt(posted_cut_wip_qty) if posted_cut_wip_qty is not None else flt(cut_qty)
 
 	if ordered > 0 and delivered >= ordered:
 		return "Delivered"
+
+	if use_detailed_stages:
+		if processed > 0:
+			if ordered > 0 and processed >= ordered:
+				return "Processed"
+			return "Partially Processed"
+		if (
+			has_processing_job
+			and processing_job_status not in ("", "Draft", "Cancelled")
+			and posted_wip > 0
+		):
+			return "Processing Pending"
+		if posted_wip > 0 or (
+			posted_cut_wip_qty is None
+			and cutting_job_status in (
+				"Cut Stock Posted",
+				"Processing Started",
+				"Completed",
+			)
+		):
+			return "Cut WIP"
+		if has_submitted_cutting_job:
+			return "Cutting Submitted — Awaiting Repack"
+		if has_confirmed_execution:
+			return "Execution Confirmed — Awaiting Repack"
+		if has_cutting_job:
+			return "Planned"
+		if sales_order:
+			return "Sales Order Created"
+		if quotation:
+			return "Quoted"
+		return "Spec Created"
+
 	if processed > 0:
 		return "Finished Goods"
 	if has_processing_job and processing_job_status not in ("", "Draft", "Cancelled"):
 		return "Processing Pending"
-	if cut > 0 or cutting_job_status in (
-		"Cut Stock Posted",
-		"Processing Started",
-		"Completed",
+	if posted_wip > 0 or (
+		posted_cut_wip_qty is None
+		and cutting_job_status in (
+			"Cut Stock Posted",
+			"Processing Started",
+			"Completed",
+		)
 	):
 		return "Cut WIP"
 	if has_cutting_job:

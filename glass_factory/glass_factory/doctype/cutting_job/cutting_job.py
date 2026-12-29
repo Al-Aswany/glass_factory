@@ -68,6 +68,7 @@ from glass_factory.glass_factory.stock_movements import (
 	lock_job,
 	mark_posted_after_submit,
 	movement_docstatus,
+	output_qty_by_sales_order_item,
 )
 from glass_factory.glass_factory.stock_posting import build_cutting_repack
 
@@ -496,12 +497,15 @@ class CuttingJob(Document):
 			company=self.company,
 			message="You do not have permission to create a Glass Processing Job.",
 		)
-		# Compute remaining unprocessed ACCEPTED Cut WIP quantities (never broken/planned!)
+		# Compute remaining unprocessed ACCEPTED & POSTED Cut WIP quantities (never broken/planned/unposted!)
 		already_allocated = allocated_processing_qty_by_so_item(self.name)
+		posted_map = output_qty_by_sales_order_item(flow=CUTTING_FLOW, cutting_job=self.name, job=self)
 		remaining_rows: list[tuple] = []
 		total_eligible = 0.0
 		for piece in self.pieces:
 			accepted_qty = eligible_processing_qty_for_piece(self, piece)
+			if piece.sales_order_item:
+				accepted_qty = min(accepted_qty, flt(posted_map.get(piece.sales_order_item, 0.0)))
 			total_eligible += accepted_qty
 			if accepted_qty <= 0:
 				continue
@@ -513,7 +517,7 @@ class CuttingJob(Document):
 
 		if total_eligible <= 0:
 			frappe.throw(
-				f"Cannot create Glass Processing Job: Cutting Job {self.name} has zero accepted Cut WIP pieces."
+				f"Cannot create Glass Processing Job: Cutting Job {self.name} has zero accepted and posted Cut WIP pieces."
 			)
 
 		if not remaining_rows:

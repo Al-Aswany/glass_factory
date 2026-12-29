@@ -1781,8 +1781,10 @@ def get_sales_order_item_demand_summary(
 		known_broken_total = 0.0
 		has_known_broken = False
 		has_confirmed = False
+		has_submitted_cj = False
 		has_legacy = False
 		active_jobs: list[str] = []
+		cj_meta_by_name: dict[str, dict[str, Any]] = {}
 
 		for r in grouped.get(soi, []):
 			docstatus = cint(r.get("docstatus"))
@@ -1792,6 +1794,16 @@ def get_sales_order_item_demand_summary(
 			job_name = str(r.get("parent") or "")
 			if job_name and job_name not in active_jobs:
 				active_jobs.append(job_name)
+			if job_name and job_name not in cj_meta_by_name:
+				cj_meta_by_name[job_name] = {
+					"name": job_name,
+					"docstatus": docstatus,
+					"status": status,
+					"execution_status": str(r.get("execution_status") or ""),
+					"linked_stock_entry": str(r.get("linked_stock_entry") or ""),
+				}
+			if docstatus == 1:
+				has_submitted_cj = True
 			exec_status = str(r.get("execution_status") or "")
 			consumed += effective_piece_demand_consumption(r, r)
 
@@ -1809,7 +1821,7 @@ def get_sales_order_item_demand_summary(
 				total_accepted += 0.0 if is_missing_qty(r.get("qty_cut")) else flt(r.get("qty_cut"))
 				known_broken_total += 0.0 if is_missing_qty(r.get("qty_broken")) else flt(r.get("qty_broken"))
 				has_known_broken = True
-			elif exec_status == EXECUTION_STATUS_LEGACY or docstatus == 1:
+			elif exec_status == EXECUTION_STATUS_LEGACY or (docstatus == 1 and not exec_status):
 				has_legacy = True
 				raw_cut = r.get("qty_cut")
 				if not is_missing_qty(raw_cut):
@@ -1817,8 +1829,7 @@ def get_sales_order_item_demand_summary(
 				else:
 					total_accepted += _qty_or_zero(raw_assigned if not is_missing_qty(raw_assigned) else r.get("qty_required"))
 			else:
-				if not is_missing_qty(r.get("qty_cut")):
-					total_accepted += flt(r.get("qty_cut"))
+				# Draft / Not Started / In Progress: NEVER count unconfirmed physical entries as accepted
 				if not is_missing_qty(r.get("qty_broken")) and flt(r.get("qty_broken")) > 0:
 					known_broken_total += flt(r.get("qty_broken"))
 					has_known_broken = True
@@ -1834,7 +1845,9 @@ def get_sales_order_item_demand_summary(
 			"total_accepted_qty": flt(total_accepted, 6),
 			"total_broken_qty": flt(known_broken_total, 6) if has_known_broken else None,
 			"active_cutting_jobs": sorted(active_jobs),
+			"cutting_jobs_meta": [cj_meta_by_name[k] for k in sorted(cj_meta_by_name)],
 			"has_confirmed_execution": has_confirmed,
+			"has_submitted_cutting_job": has_submitted_cj,
 			"has_legacy_jobs": has_legacy,
 		}
 	return out
@@ -1849,7 +1862,7 @@ def _fetch_cutting_job_piece_demand_rows(so_item_names: Sequence[str], *, lock_r
 			"""
 			SELECT cjp.parent, cjp.sales_order_item, cjp.qty_required, cjp.qty_assigned,
 			       cjp.qty_planned, cjp.qty_cut, cjp.qty_broken,
-			       cj.docstatus, cj.status, cj.execution_status
+			       cj.docstatus, cj.status, cj.execution_status, cj.linked_stock_entry
 			FROM `tabCutting Job Piece` cjp
 			INNER JOIN `tabCutting Job` cj ON cj.name = cjp.parent
 			WHERE cjp.parenttype = 'Cutting Job'
@@ -1874,7 +1887,7 @@ def _fetch_cutting_job_piece_demand_rows(so_item_names: Sequence[str], *, lock_r
 		for cj in frappe.get_all(
 			"Cutting Job",
 			filters={"name": ["in", parent_names]},
-			fields=["name", "docstatus", "status", "execution_status"],
+			fields=["name", "docstatus", "status", "execution_status", "linked_stock_entry"],
 		):
 			parent_meta[cj["name"]] = cj
 	merged: list[dict[str, Any]] = []
@@ -1886,6 +1899,7 @@ def _fetch_cutting_job_piece_demand_rows(so_item_names: Sequence[str], *, lock_r
 				"docstatus": meta.get("docstatus", 0),
 				"status": meta.get("status", "Draft"),
 				"execution_status": meta.get("execution_status", ""),
+				"linked_stock_entry": meta.get("linked_stock_entry", ""),
 			}
 		)
 	return merged

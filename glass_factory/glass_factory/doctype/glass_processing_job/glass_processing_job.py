@@ -252,6 +252,10 @@ class GlassProcessingJob(Document):
 
 		if self.cutting_job and frappe.db.exists("Cutting Job", self.cutting_job):
 			cj = frappe.get_doc("Cutting Job", self.cutting_job)
+			if cint(cj.docstatus) != 1:
+				frappe.throw(
+					f"Cutting Job {self.cutting_job} must be submitted before creating or saving a Glass Processing Job."
+				)
 			accepted_map = accepted_cut_wip_qty_by_so_item(cj)
 			other_alloc_map = allocated_processing_qty_by_so_item(
 				self.cutting_job,
@@ -272,13 +276,17 @@ class GlassProcessingJob(Document):
 						f"Input quantity for Sales Order Item {so_item} ({other_used + cur_qty:g}) exceeds "
 						f"accepted Cut WIP quantity ({accepted_limit:g}) on Cutting Job {self.cutting_job}."
 					)
-				if posted_map and so_item in posted_map:
-					posted_limit = flt(posted_map.get(so_item, 0.0))
-					if other_used + cur_qty > posted_limit + 1e-6:
-						frappe.throw(
-							f"Input quantity for Sales Order Item {so_item} ({other_used + cur_qty:g}) exceeds "
-							f"posted Cut WIP quantity ({posted_limit:g}) from Repack #1."
-						)
+				posted_limit = flt(posted_map.get(so_item, 0.0))
+				if posted_limit <= 0:
+					frappe.throw(
+						f"Cannot process Cut WIP for Sales Order Item {so_item}: Cutting Job {self.cutting_job} "
+						"has no submitted cutting stock movement (Repack #1) posting Cut WIP yet."
+					)
+				if other_used + cur_qty > posted_limit + 1e-6:
+					frappe.throw(
+						f"Input quantity for Sales Order Item {so_item} ({other_used + cur_qty:g}) exceeds "
+						f"posted Cut WIP quantity ({posted_limit:g}) from Repack #1."
+					)
 
 	def _validate_operations_completed(self):
 		for row in self.operations:
