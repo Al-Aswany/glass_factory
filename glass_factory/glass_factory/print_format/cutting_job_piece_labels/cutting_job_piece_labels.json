@@ -5,7 +5,7 @@
  "doc_type": "Cutting Job",
  "doctype": "Print Format",
  "font_size": 10,
- "html": "{% set res = frappe.call('glass_factory.glass_factory.optimization.api.render_piece_labels', cutting_job_name=doc.name, plan_name=(doc.applied_cutting_plan or ''), preview_draft=0) %}{{ res.html }}",
+ "html": "{% set res = frappe.call('glass_factory.glass_factory.optimization.api.render_piece_labels_print_format', cutting_job_name=doc.name) %}{{ res.html }}",
  "idx": 0,
  "line_breaks": 0,
  "modified": "2026-12-28 23:25:00.000000",

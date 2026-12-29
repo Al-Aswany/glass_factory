@@ -72,6 +72,7 @@ test("shows only permitted actions for planner vs operator", () => {
 	const planner = makeSandbox({
 		statusResp: {
 			can_manage: true,
+			enable_builtin_optimization: 1,
 			active_plan: "GF-CPLAN-1",
 			applied_plan: null,
 			plan_status: "Candidate",
@@ -89,6 +90,7 @@ test("shows only permitted actions for planner vs operator", () => {
 	const operator = makeSandbox({
 		statusResp: {
 			can_manage: false,
+			enable_builtin_optimization: 1,
 			active_plan: "GF-CPLAN-1",
 			applied_plan: "GF-CPLAN-1",
 			plan_status: "Applied",
@@ -121,6 +123,7 @@ test("dirty form blocks Approve Plan with save prompt", () => {
 		dirty: true,
 		statusResp: {
 			can_manage: true,
+			enable_builtin_optimization: 1,
 			active_plan: "GF-CPLAN-1",
 			applied_plan: null,
 			plan_status: "Candidate",
@@ -133,4 +136,76 @@ test("dirty form blocks Approve Plan with save prompt", () => {
 	approveBtn.fn();
 	assert.equal(ctx.msgprints.length, 1);
 	assert.equal(ctx.msgprints[0].title, "Save Required");
+});
+
+test("live settings toggle on refresh hides/shows run actions and removes stale buttons", () => {
+	let currentResp = {
+		can_manage: true,
+		enable_builtin_optimization: 1,
+		active_plan: null,
+		applied_plan: null,
+		plan_status: "None",
+		current_run: null,
+		plans: [],
+	};
+	const removed = [];
+	const buttons = [];
+	const frm = {
+		doc: { name: "GF-CUT-2026-00006", docstatus: 0, modified: "2026-12-28 10:00:00", source_sheets: [] },
+		is_new: () => false,
+		is_dirty: () => false,
+		reload_doc: () => {},
+		add_custom_button: (label, fn, group) => buttons.push({ label, fn, group }),
+		remove_custom_button: (label, group) => {
+			removed.push({ label, group });
+			const idx = buttons.findIndex((b) => b.label === label && b.group === group);
+			if (idx >= 0) buttons.splice(idx, 1);
+		},
+	};
+	const sandbox = {
+		window: { glass_factory: {} },
+		__: (s, args) => (args ? s.replace(/\{0\}/g, args[0]) : s),
+		frappe: {
+			realtime: { on: () => {} },
+			call: (opts) => {
+				if (opts.method.endsWith(".get_optimization_status") && opts.callback) {
+					opts.callback({ message: currentResp });
+				}
+			},
+			show_alert: () => {},
+			msgprint: () => {},
+			confirm: () => {},
+			set_route: () => {},
+			route_options: {},
+			ui: { Dialog: function () {} },
+		},
+		setInterval: () => 1,
+		clearInterval: () => {},
+		console,
+	};
+	sandbox.window.frappe = sandbox.frappe;
+	vm.createContext(sandbox);
+	vm.runInContext(OPT_JS_SRC, sandbox);
+
+	sandbox.window.glass_factory.cutting_optimization.render(frm);
+	assert.ok(buttons.some((b) => b.label === "Select Sources"));
+	assert.ok(buttons.some((b) => b.label === "Run Optimization"));
+
+	// Disable built-in optimization live without page reload, keep an existing plan
+	currentResp = {
+		can_manage: true,
+		enable_builtin_optimization: 0,
+		active_plan: "GF-CPLAN-1",
+		applied_plan: null,
+		plan_status: "Candidate",
+		current_run: null,
+		plans: [{ name: "GF-CPLAN-1", plan_status: "Candidate", shop_floor_ready: 1, revision_number: 1 }],
+	};
+	sandbox.window.glass_factory.cutting_optimization.render(frm);
+	assert.ok(!buttons.some((b) => b.label === "Select Sources"));
+	assert.ok(!buttons.some((b) => b.label === "Run Optimization"));
+	assert.ok(!buttons.some((b) => b.label === "Re-optimize"));
+	assert.ok(buttons.some((b) => b.label === "View Layout"));
+	assert.ok(buttons.some((b) => b.label === "Clear Plan"));
+	assert.ok(removed.some((r) => r.label === "Select Sources"));
 });

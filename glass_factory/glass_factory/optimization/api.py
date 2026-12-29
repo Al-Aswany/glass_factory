@@ -46,6 +46,7 @@ from glass_factory.glass_factory.optimization.models import (
 from glass_factory.glass_factory.optimization.runner import start_optimization_run
 from glass_factory.glass_factory.optimization.stock_selector import (
 	FrappeStockBackend,
+	get_stock_snapshot_datetime,
 	require_saved_draft_job,
 	suggest_available_sources,
 	validate_selected_sources,
@@ -117,17 +118,27 @@ def suggest_sources(
 	job = frappe.get_doc("Cutting Job", cutting_job_name)
 	require_optimization_planner_access(job, ptype="write")
 	backend = FrappeStockBackend()
+	p_date, p_time, _p_dt = get_stock_snapshot_datetime()
 	try:
 		res = suggest_available_sources(
 			job,
 			backend=backend,
 			include_remnants=bool(cint(include_remnants)),
+			posting_date=p_date,
+			posting_time=p_time,
 			include_costs=can_view_costs(),
 		)
 	except Exception as exc:
 		raise_for_opt_error(exc)
 		raise
-	return res.to_public_dict(include_costs=can_view_costs())
+	out = res.to_public_dict(include_costs=can_view_costs())
+	if not res.candidates and not res.errors:
+		out["status"] = "no_eligible_sources"
+	elif res.errors:
+		out["status"] = "error"
+	else:
+		out["status"] = "ok"
+	return out
 
 
 @frappe.whitelist()
@@ -219,12 +230,32 @@ def get_optimization_status(cutting_job_name: str) -> dict[str, Any]:
 		],
 		order_by="revision_number desc",
 	)
+	settings_info = {
+		"enable_builtin_optimization": 0,
+		"default_optimization_provider": "Manual",
+		"allow_provider_override": 0,
+		"enable_cop": 0,
+	}
+	if frappe.db.exists("DocType", "Glass Factory Settings"):
+		for field, default in (
+			("enable_builtin_optimization", 0),
+			("default_optimization_provider", "Manual"),
+			("allow_provider_override", 0),
+			("enable_cop", 0),
+		):
+			val = frappe.db.get_single_value("Glass Factory Settings", field)
+			settings_info[field] = default if val in (None, "") else val
+
 	return {
 		"cutting_job": job.name,
 		"docstatus": cint(job.docstatus),
 		"modified": str(job.modified),
 		"can_manage": can_manage_optimization(),
 		"can_view_costs": include_costs,
+		"enable_builtin_optimization": cint(settings_info["enable_builtin_optimization"]),
+		"default_optimization_provider": str(settings_info["default_optimization_provider"]),
+		"allow_provider_override": cint(settings_info["allow_provider_override"]),
+		"enable_cop": cint(settings_info["enable_cop"]),
 		"current_run": run_info,
 		"active_plan": job.get("active_cutting_plan"),
 		"applied_plan": job.get("applied_cutting_plan"),
@@ -345,6 +376,7 @@ def approve_cutting_plan(
 
 		# Live stock & competing allocation recheck inside transaction.
 		backend = FrappeStockBackend()
+		p_date, p_time, _p_dt = get_stock_snapshot_datetime()
 		_, stock_errs, stock_warns = validate_selected_sources(
 			locked_job,
 			[
@@ -359,6 +391,8 @@ def approve_cutting_plan(
 			],
 			backend=backend,
 			include_remnants=first_constraints.include_remnants,
+			posting_date=p_date,
+			posting_time=p_time,
 		)
 		if stock_errs:
 			frappe.throw("Live stock check failed: " + " ".join(stock_errs))
@@ -420,12 +454,15 @@ def preview_apply_cutting_plan(cutting_job_name: str, plan_name: str) -> dict[st
 	job = frappe.get_doc("Cutting Job", cutting_job_name)
 	require_optimization_planner_access(job, ptype="write")
 	plan = frappe.get_doc("Glass Cutting Plan", plan_name)
+	p_date, p_time, _p_dt = get_stock_snapshot_datetime()
 	try:
 		preview = preview_apply_plan(
 			job,
 			plan,
 			backend=FrappeStockBackend(),
 			prior_applied_plan_name=job.get("applied_cutting_plan"),
+			posting_date=p_date,
+			posting_time=p_time,
 		)
 	except Exception as exc:
 		raise_for_opt_error(exc)
@@ -471,6 +508,7 @@ def apply_cutting_plan(
 		alloc_rows = _aggregate_plan_allocations(payload)
 		resource_keys = [(a["item_code"], a["warehouse"], a["batch_no"]) for a in alloc_rows]
 
+		p_date, p_time, _p_dt = get_stock_snapshot_datetime()
 		locked_job = lock_cutting_job_and_competing_plans(cutting_job_name, resource_keys)
 		plan = frappe.get_doc("Glass Cutting Plan", plan_name, for_update=True)
 		preview = preview_apply_plan(
@@ -478,6 +516,8 @@ def apply_cutting_plan(
 			plan,
 			backend=FrappeStockBackend(),
 			prior_applied_plan_name=locked_job.get("applied_cutting_plan"),
+			posting_date=p_date,
+			posting_time=p_time,
 		)
 		if not preview.can_apply:
 			frappe.throw("Cannot apply plan: " + " | ".join(preview.blockers))
@@ -617,6 +657,163 @@ def clear_cutting_plan(
 		raise
 
 
+def _render_workshop_print_format_safe(
+	*,
+	cutting_job_name: str,
+	document_title: str,
+	renderer,
+) -> dict[str, Any]:
+	"""Render a Print Format safely, returning a clean blocked notice instead of throwing."""
+	from glass_factory.glass_factory.optimization.print_renderer import (
+		render_workshop_print_blocked_html,
+	)
+
+	job = frappe.get_doc("Cutting Job", cutting_job_name)
+	require_doc_permission(job, "print")
+	applied_plan_name = str(job.get("applied_cutting_plan") or "").strip()
+
+	if not applied_plan_name or not frappe.db.exists("Glass Cutting Plan", applied_plan_name):
+		return {
+			"ok": False,
+			"blocked": True,
+			"reason_code": "no_plan",
+			"html": render_workshop_print_blocked_html(
+				job_name=job.name,
+				document_title=document_title,
+				heading="Workshop Printing Unavailable — No Eligible Cutting Plan",
+				reason=(
+					f"Cutting Job {job.name} does not have an approved and applied "
+					"Glass Cutting Plan ready for workshop issue."
+				),
+				guidance=(
+					"Select eligible physical sheets, run Optimization, review and approve "
+					"a valid candidate revision, and apply it to this draft Cutting Job before printing."
+				),
+				status_badge="NO ELIGIBLE PLAN",
+			),
+		}
+
+	plan = frappe.get_doc("Glass Cutting Plan", applied_plan_name)
+	if plan.cutting_job != job.name:
+		return {
+			"ok": False,
+			"blocked": True,
+			"reason_code": "ineligible_plan",
+			"html": render_workshop_print_blocked_html(
+				job_name=job.name,
+				document_title=document_title,
+				heading="Workshop Printing Unavailable — Plan Mismatch",
+				reason=f"Linked plan {plan.name} does not belong to Cutting Job {job.name}.",
+				guidance="Clear the invalid plan link and re-run optimization on this Cutting Job.",
+				status_badge="PRINTING BLOCKED",
+			),
+		}
+
+	allowed, is_draft, reason = check_print_eligibility(
+		job,
+		plan,
+		preview_draft=False,
+		can_preview_draft=False,
+	)
+	if not allowed:
+		is_stale = (
+			str(plan.plan_status or "") == PlanStatus.STALE.value
+			or "stale" in reason.lower()
+			or "modified after apply" in reason.lower()
+		)
+		return {
+			"ok": False,
+			"blocked": True,
+			"reason_code": "stale_plan" if is_stale else "ineligible_plan",
+			"html": render_workshop_print_blocked_html(
+				job_name=job.name,
+				document_title=document_title,
+				heading=(
+					"Plan Stale — Re-optimize Required"
+					if is_stale
+					else "Workshop Printing Unavailable — Plan Not Eligible"
+				),
+				reason=reason,
+				guidance=(
+					"Re-optimize, approve, and re-apply a fresh revision before issuing "
+					"cut maps or piece labels to the workshop."
+					if is_stale
+					else "Approve and apply a valid, complete, shop-floor-ready cutting plan revision."
+				),
+				status_badge="PLAN STALE" if is_stale else "PRINTING BLOCKED",
+			),
+		}
+
+	payload = json.loads(plan.plan_payload_json or "{}")
+	if not plan.plan_digest or compute_plan_digest(payload) != plan.plan_digest:
+		return {
+			"ok": False,
+			"blocked": True,
+			"reason_code": "ineligible_plan",
+			"html": render_workshop_print_blocked_html(
+				job_name=job.name,
+				document_title=document_title,
+				heading="Workshop Printing Unavailable — Plan Integrity Check Failed",
+				reason=f"Plan {plan.name} failed immutable digest verification.",
+				guidance="Do not cut from this plan. Re-run optimization, approve, and re-apply a new revision.",
+				status_badge="INTEGRITY BLOCKED",
+			),
+		}
+
+	html = renderer(job, plan, payload, is_draft)
+	return {
+		"ok": True,
+		"blocked": False,
+		"html": html,
+		"draft_watermark": is_draft,
+		"plan": plan.name,
+	}
+
+
+@frappe.whitelist()
+def render_cut_map_pack_print_format(cutting_job_name: str) -> dict[str, Any]:
+	"""Print Format entrypoint for Cutting Job Cut Map Pack (never raises on missing/stale plan)."""
+	from glass_factory.glass_factory.optimization.print_renderer import render_cut_map_pack_html
+
+	return _render_workshop_print_format_safe(
+		cutting_job_name=cutting_job_name,
+		document_title="Cut Map Pack",
+		renderer=lambda job, plan, payload, is_draft: render_cut_map_pack_html(
+			job_name=job.name,
+			revision_number=cint(plan.revision_number),
+			plan_name=plan.name,
+			plan_payload=payload,
+			draft_watermark=is_draft,
+			include_customer=True,
+		),
+	)
+
+
+@frappe.whitelist()
+def render_piece_labels_print_format(
+	cutting_job_name: str,
+	label_width_mm: float = 100.0,
+	label_height_mm: float = 60.0,
+) -> dict[str, Any]:
+	"""Print Format entrypoint for Cutting Job Piece Labels (never raises on missing/stale plan)."""
+	from glass_factory.glass_factory.optimization.print_renderer import render_piece_labels_html
+
+	return _render_workshop_print_format_safe(
+		cutting_job_name=cutting_job_name,
+		document_title="Piece Labels",
+		renderer=lambda job, plan, payload, is_draft: render_piece_labels_html(
+			job_name=job.name,
+			revision_number=cint(plan.revision_number),
+			plan_name=plan.name,
+			plan_payload=payload,
+			draft_watermark=is_draft,
+			include_customer=True,
+			label_width_mm=float(label_width_mm),
+			label_height_mm=float(label_height_mm),
+		),
+	)
+
+
 @frappe.whitelist()
 def render_cut_map_pack(
 	cutting_job_name: str,
@@ -628,6 +825,11 @@ def render_cut_map_pack(
 
 	job = frappe.get_doc("Cutting Job", cutting_job_name)
 	require_doc_permission(job, "print")
+	if not plan_name or not frappe.db.exists("Glass Cutting Plan", plan_name):
+		frappe.throw(
+			"No eligible Glass Cutting Plan is linked to this Cutting Job.",
+			frappe.PermissionError,
+		)
 	plan = frappe.get_doc("Glass Cutting Plan", plan_name)
 	if plan.cutting_job != job.name:
 		frappe.throw("Plan does not belong to this Cutting Job.", frappe.PermissionError)
@@ -666,6 +868,11 @@ def render_piece_labels(
 
 	job = frappe.get_doc("Cutting Job", cutting_job_name)
 	require_doc_permission(job, "print")
+	if not plan_name or not frappe.db.exists("Glass Cutting Plan", plan_name):
+		frappe.throw(
+			"No eligible Glass Cutting Plan is linked to this Cutting Job.",
+			frappe.PermissionError,
+		)
 	plan = frappe.get_doc("Glass Cutting Plan", plan_name)
 	if plan.cutting_job != job.name:
 		frappe.throw("Plan does not belong to this Cutting Job.", frappe.PermissionError)

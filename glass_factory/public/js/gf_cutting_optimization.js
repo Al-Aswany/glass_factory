@@ -150,10 +150,19 @@
 				},
 				freeze: true,
 				callback({ message }) {
-					const rows = (message && message.candidates) || [];
-					if (!rows.length) {
+					if (!message || message.status === "error" || ((message.errors || []).length > 0)) {
+						const errs = (message && message.errors && message.errors.length)
+							? message.errors.map(esc).join("<br>")
+							: __("Stock lookup failed. Check ERPNext stock logs or retry.");
 						dlg.fields_dict.candidates_html.$wrapper.html(
-							`<div class="text-muted">${__("No eligible physical batches found in configured warehouses.")}</div>`
+							`<div class="alert alert-danger" style="margin:8px 0"><strong>${__("Stock Lookup Failed")}:</strong><br>${errs}</div>`
+						);
+						return;
+					}
+					const rows = message.candidates || [];
+					if (!rows.length || message.status === "no_eligible_sources") {
+						dlg.fields_dict.candidates_html.$wrapper.html(
+							`<div class="text-muted">${__("No eligible sources found in configured warehouses.")}</div>`
 						);
 						return;
 					}
@@ -197,6 +206,11 @@
 							<tbody>${body}</tbody>
 						</table></div>
 					`);
+				},
+				error() {
+					dlg.fields_dict.candidates_html.$wrapper.html(
+						`<div class="alert alert-danger" style="margin:8px 0"><strong>${__("Stock Lookup Failed")}:</strong> ${__("Could not retrieve eligible stock from server.")}</div>`
+					);
 				},
 			});
 		};
@@ -376,6 +390,16 @@
 		});
 	}
 
+	function clearOptimizationButtons(frm, group) {
+		const prev = frm._gf_opt_buttons || [];
+		if (typeof frm.remove_custom_button === "function") {
+			for (const label of prev) {
+				frm.remove_custom_button(label, group);
+			}
+		}
+		frm._gf_opt_buttons = [];
+	}
+
 	window.glass_factory.cutting_optimization = {
 		render(frm) {
 			if (!frm.doc || frm.is_new() || frm.doc.docstatus !== 0) return;
@@ -386,22 +410,27 @@
 				callback({ message }) {
 					if (!message || frm.doc.docstatus !== 0) return;
 					const group = __("Optimization");
+					clearOptimizationButtons(frm, group);
+					const trackBtn = (label, fn) => {
+						frm.add_custom_button(label, fn, group);
+						frm._gf_opt_buttons.push(label);
+					};
 					const canManage = Boolean(message.can_manage);
+					const builtinEnabled = Boolean(message.enable_builtin_optimization);
 					const activeRun = message.current_run;
 					const activePlan = message.active_plan;
 					const appliedPlan = message.applied_plan;
 					const plans = message.plans || [];
 
-					if (canManage) {
-						frm.add_custom_button(__("Select Sources"), () => openSourceSelector(frm), group);
-						frm.add_custom_button(
+					if (canManage && builtinEnabled) {
+						trackBtn(__("Select Sources"), () => openSourceSelector(frm));
+						trackBtn(
 							plans.length ? __("Re-optimize") : __("Run Optimization"),
-							() => runOptimization(frm),
-							group
+							() => runOptimization(frm)
 						);
 					}
 					if (activeRun && ["Queued", "Running"].includes(activeRun.run_status) && canManage) {
-						frm.add_custom_button(__("Cancel Run"), () => {
+						trackBtn(__("Cancel Run"), () => {
 							frappe.call({
 								method: `${API_PREFIX}.cancel_optimization_run`,
 								args: { run_name: activeRun.name },
@@ -409,21 +438,21 @@
 									frm.reload_doc();
 								},
 							});
-						}, group);
+						});
 						startPolling(frm, activeRun.name);
 					}
 					if (activePlan || appliedPlan) {
-						frm.add_custom_button(__("View Layout"), () => {
+						trackBtn(__("View Layout"), () => {
 							frappe.route_options = { cutting_job: frm.doc.name, cutting_plan: appliedPlan || activePlan };
 							frappe.set_route("query-report", "Layout Visualizer");
-						}, group);
+						});
 					}
 					if (plans.length >= 2) {
-						frm.add_custom_button(__("Compare Plans"), () => openCompareDialog(frm, plans), group);
+						trackBtn(__("Compare Plans"), () => openCompareDialog(frm, plans));
 					}
 					const activeObj = plans.find((p) => p.name === activePlan);
 					if (canManage && activeObj && activeObj.plan_status === "Candidate" && activeObj.shop_floor_ready) {
-						frm.add_custom_button(__("Approve Plan"), () => {
+						trackBtn(__("Approve Plan"), () => {
 							if (!ensureSaved(frm, __("approving"))) return;
 							frappe.call({
 								method: `${API_PREFIX}.approve_cutting_plan`,
@@ -434,19 +463,19 @@
 									frm.reload_doc();
 								},
 							});
-						}, group);
+						});
 					}
 					if (canManage && activeObj && activeObj.plan_status === "Approved") {
-						frm.add_custom_button(__("Apply Plan"), () => openApplyPreview(frm, activeObj.name), group);
+						trackBtn(__("Apply Plan"), () => openApplyPreview(frm, activeObj.name));
 					}
 					if (appliedPlan && message.plan_status === "Applied") {
-						frm.add_custom_button(__("Print Cut Maps"), () => openPrintWindow(frm, "render_cut_map_pack", appliedPlan, false), group);
-						frm.add_custom_button(__("Print Piece Labels"), () => openPrintWindow(frm, "render_piece_labels", appliedPlan, false), group);
+						trackBtn(__("Print Cut Maps"), () => openPrintWindow(frm, "render_cut_map_pack", appliedPlan, false));
+						trackBtn(__("Print Piece Labels"), () => openPrintWindow(frm, "render_piece_labels", appliedPlan, false));
 					} else if (canManage && activeObj && activeObj.shop_floor_ready) {
-						frm.add_custom_button(__("Preview Draft Cut Maps"), () => openPrintWindow(frm, "render_cut_map_pack", activeObj.name, true), group);
+						trackBtn(__("Preview Draft Cut Maps"), () => openPrintWindow(frm, "render_cut_map_pack", activeObj.name, true));
 					}
 					if (canManage && (activePlan || appliedPlan)) {
-						frm.add_custom_button(__("Clear Plan"), () => openClearDialog(frm), group);
+						trackBtn(__("Clear Plan"), () => openClearDialog(frm));
 					}
 				},
 			});

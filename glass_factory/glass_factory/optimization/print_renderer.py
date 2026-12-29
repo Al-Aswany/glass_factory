@@ -158,6 +158,109 @@ def _watermark_html(enabled: bool) -> str:
 	return '<div class="gf-watermark">DRAFT &mdash; DO NOT CUT</div>'
 
 
+def render_workshop_print_blocked_html(
+	*,
+	job_name: str,
+	document_title: str,
+	heading: str,
+	reason: str,
+	guidance: str,
+	status_badge: str = "PRINTING BLOCKED",
+) -> str:
+	"""Render a self-contained blocked workshop print state page.
+
+	Contains zero cutting instructions, zero SVGs, zero barcodes/QR codes,
+	zero piece labels, and zero cost fields so Frappe Print Preview cleanly
+	replaces any previous standard draft preview.
+	"""
+	return f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>{_esc(job_name)} — {_esc(document_title)} Unavailable</title>
+<style>
+@page {{ size: A4 portrait; margin: 16mm; }}
+* {{ box-sizing: border-box; }}
+body {{
+	font-family: Inter, Arial, sans-serif;
+	color: #0f172a;
+	background: #f8fafc;
+	margin: 0;
+	padding: 24mm 16mm;
+}}
+.gf-blocked-card {{
+	max-width: 170mm;
+	margin: 0 auto;
+	background: #ffffff;
+	border: 2px solid #b91c1c;
+	border-radius: 6px;
+	padding: 12mm 14mm;
+}}
+.gf-blocked-badge {{
+	display: inline-block;
+	background: #fef2f2;
+	color: #b91c1c;
+	border: 1px solid #fecaca;
+	font-weight: 700;
+	font-size: 9pt;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+	padding: 2mm 4mm;
+	border-radius: 4px;
+	margin-bottom: 6mm;
+}}
+.gf-blocked-card h1 {{
+	font-size: 16pt;
+	margin: 0 0 3mm;
+	color: #7f1d1d;
+}}
+.gf-blocked-meta {{
+	font-size: 9.5pt;
+	color: #475569;
+	border-bottom: 1px solid #e2e8f0;
+	padding-bottom: 4mm;
+	margin-bottom: 5mm;
+}}
+.gf-blocked-reason {{
+	font-size: 10.5pt;
+	line-height: 1.45;
+	margin: 0 0 5mm;
+	color: #0f172a;
+}}
+.gf-blocked-guidance {{
+	font-size: 9.5pt;
+	line-height: 1.45;
+	background: #fff7ed;
+	border-left: 3px solid #c2410c;
+	padding: 3.5mm 4.5mm;
+	color: #7c2d12;
+}}
+.gf-blocked-footer {{
+	margin-top: 6mm;
+	font-size: 8.5pt;
+	color: #64748b;
+}}
+</style>
+</head>
+<body>
+<div class="gf-blocked-card" data-gf-print-blocked="1">
+	<div class="gf-blocked-badge">{_esc(status_badge)}</div>
+	<h1>{_esc(heading)}</h1>
+	<div class="gf-blocked-meta">
+		<strong>Cutting Job:</strong> {_esc(job_name)} &nbsp;|&nbsp;
+		<strong>Document:</strong> {_esc(document_title)}
+	</div>
+	<p class="gf-blocked-reason">{_esc(reason)}</p>
+	<div class="gf-blocked-guidance"><strong>Next Step:</strong> {_esc(guidance)}</div>
+	<div class="gf-blocked-footer">
+		No cutting instructions, diagrams, piece labels, or barcodes are issued for this state.
+		Do not cut glass from this notice.
+	</div>
+</div>
+</body>
+</html>"""
+
+
 def _print_styles(*, page_size: str = "A4 landscape", label_w_mm: float = 100.0, label_h_mm: float = 60.0) -> str:
 	return f"""
 <style>
