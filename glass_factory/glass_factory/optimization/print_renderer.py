@@ -6,6 +6,7 @@ workshop document (Cut Map Pack or Piece Labels).
 
 from __future__ import annotations
 
+import io
 from collections import defaultdict
 from html import escape
 from typing import Any
@@ -144,7 +145,21 @@ def render_local_qr_svg(text: str, *, scale: int = 2) -> str | None:
 	except ImportError:
 		return None
 	qr = pyqrcode.create(str(text or "PIECE"), error="M")
-	return qr.svg_inline(scale=scale, quiet_zone=2)
+	svg_method = getattr(qr, "svg", None)
+	if callable(svg_method):
+		buf = io.BytesIO()
+		try:
+			svg_method(buf, scale=scale, quiet_zone=2, xmldecl=False, omithw=True)
+		except TypeError:
+			buf = io.BytesIO()
+			svg_method(buf, scale=scale, quiet_zone=2, xmldecl=False)
+		svg_text = buf.getvalue().decode("utf-8").strip()
+		return svg_text or None
+	svg_inline = getattr(qr, "svg_inline", None)
+	if callable(svg_inline):
+		svg_text = str(svg_inline(scale=scale, quiet_zone=2) or "").strip()
+		return svg_text or None
+	return None
 
 
 def _esc(val: Any) -> str:
@@ -300,6 +315,8 @@ table.gf-tbl th {{ background: #e2e8f0; font-weight: 700; }}
 .gf-label-body {{ font-size: 7.2pt; line-height: 1.28; overflow-wrap: anywhere; }}
 .gf-label-codes {{ display: flex; align-items: center; justify-content: space-between; gap: 2mm; margin-top: 1.5mm; }}
 .gf-barcode-svg {{ width: 100%; max-height: 13mm; display: block; }}
+.gf-label-qr {{ width: 13mm; height: 13mm; flex: 0 0 13mm; display: flex; align-items: center; justify-content: center; overflow: hidden; }}
+.gf-label-qr svg {{ width: 100%; height: 100%; max-width: 13mm; max-height: 13mm; display: block; }}
 .gf-label-uid {{ font-family: monospace; font-size: 6.5pt; text-align: center; margin-top: 0.5mm; word-break: break-all; }}
 @media print {{
 	.gf-page, .gf-label-page {{ border: none; }}
@@ -518,7 +535,7 @@ def render_piece_labels_html(
 			if include_customer
 			else ""
 		)
-		qr_block = f'<div style="width:16mm;flex:0 0 16mm">{qr_svg}</div>' if qr_svg else ""
+		qr_block = f'<div class="gf-label-qr">{qr_svg}</div>' if qr_svg else ""
 		labels.append(
 			f'<div class="gf-label-page" data-piece-index="{idx}" data-placement-id="{_esc(placement_id)}" data-piece-uid="{_esc(trace_id)}">'
 			f'{watermark}'

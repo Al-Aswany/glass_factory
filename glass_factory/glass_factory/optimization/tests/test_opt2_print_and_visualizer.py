@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+import types
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -12,6 +14,7 @@ from glass_factory.glass_factory.optimization.print_renderer import (
 	encode_code128_modules,
 	render_code128_svg,
 	render_cut_map_pack_html,
+	render_local_qr_svg,
 	render_piece_labels_html,
 )
 from glass_factory.glass_factory.optimization.svg_renderer import (
@@ -230,3 +233,79 @@ def test_legacy_layout_visualizer_manual_piece_qty_logic_preserved():
 	assert "raw_cut is not None" in src
 	assert "def _render_manual_plan" in src
 	assert "def _render_opt2_plan" in src
+
+
+def test_render_local_qr_svg_supports_pyqrcode_stream_api(monkeypatch):
+	calls: list[dict] = []
+
+	class _PyQRCodeOnly:
+		def __init__(self, text: str, error: str):
+			self.text = text
+			self.error = error
+
+		def svg(self, buf, *, scale=1, quiet_zone=4, xmldecl=True, omithw=False):
+			calls.append({"scale": scale, "quiet_zone": quiet_zone, "xmldecl": xmldecl, "omithw": omithw})
+			assert not xmldecl
+			assert omithw is True
+			buf.write(
+				b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 58 58" class="pyqrcode">'
+				b'<path transform="scale(2)" stroke="#000" d="M2 2.5h7"/></svg>'
+			)
+
+	fake_mod = types.ModuleType("pyqrcode")
+	fake_mod.create = lambda text, error="M": _PyQRCodeOnly(text, error)
+	monkeypatch.setitem(sys.modules, "pyqrcode", fake_mod)
+
+	svg = render_local_qr_svg("GF-CUT-2026-00006:S1:P1#1", scale=2)
+	assert svg is not None
+	assert svg.startswith("<svg")
+	assert "<?xml" not in svg
+	assert 'viewBox="0 0 58 58"' in svg
+	ET.fromstring(svg)
+	assert calls == [{"scale": 2, "quiet_zone": 2, "xmldecl": False, "omithw": True}]
+
+	payload = _dense_plan_payload(2)
+	html_labels = render_piece_labels_html(
+		job_name="GF-CUT-2026-00006",
+		revision_number=3,
+		plan_name="GF-CPLAN-2026-00003",
+		plan_payload=payload,
+		draft_watermark=False,
+		include_qr_if_available=True,
+	)
+	assert html_labels.count('class="gf-label-page"') == 2
+	assert html_labels.count('class="gf-barcode-svg"') == 2
+	assert html_labels.count('class="gf-label-qr"') == 2
+	assert "100mm 60mm" in html_labels
+	assert "99999.99" not in html_labels
+	assert "<script>" not in html_labels
+
+
+def test_render_local_qr_svg_fallbacks_and_missing_backend(monkeypatch):
+	# 1. Legacy .svg() signature without omithw
+	class _LegacySvgQR:
+		def svg(self, buf, *, scale=1, quiet_zone=4, xmldecl=True):
+			buf.write(b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"></svg>')
+
+	mod_legacy = types.ModuleType("pyqrcode")
+	mod_legacy.create = lambda text, error="M": _LegacySvgQR()
+	monkeypatch.setitem(sys.modules, "pyqrcode", mod_legacy)
+	svg_legacy = render_local_qr_svg("GF-CUT-2026-00006:S1:P1#1")
+	assert svg_legacy is not None and svg_legacy.startswith("<svg")
+	ET.fromstring(svg_legacy)
+
+	# 2. segno-like object exposing only .svg_inline()
+	class _SegnoLikeQR:
+		def svg_inline(self, *, scale=1, quiet_zone=2):
+			return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"></svg>'
+
+	mod_inline = types.ModuleType("pyqrcode")
+	mod_inline.create = lambda text, error="M": _SegnoLikeQR()
+	monkeypatch.setitem(sys.modules, "pyqrcode", mod_inline)
+	svg_inline = render_local_qr_svg("GF-CUT-2026-00006:S1:P1#1")
+	assert svg_inline is not None and svg_inline.startswith("<svg")
+	ET.fromstring(svg_inline)
+
+	# 3. Missing backend returns None gracefully
+	monkeypatch.setitem(sys.modules, "pyqrcode", None)
+	assert render_local_qr_svg("GF-CUT-2026-00006:S1:P1#1") is None
