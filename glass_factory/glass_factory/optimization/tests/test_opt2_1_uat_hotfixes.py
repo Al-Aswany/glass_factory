@@ -535,6 +535,31 @@ class TestSettingsDefaultsAndBackfill:
 		second = backfill_optimization_defaults(_get, _set)
 		assert second == {} and writes == []
 
+	def test_backfill_execute_uses_get_singles_dict_uncast_and_update_modified_false(self, monkeypatch):
+		import glass_factory.patches.v0_0.backfill_optimization_settings_defaults as patch_mod
+
+		calls: list[tuple] = []
+		fake_frappe = _install_fake_frappe_and_erpnext(monkeypatch, batch_qty_fn=lambda **kw: 0.0)
+		fake_frappe.db.exists = lambda dt, name=None: dt == "DocType" and name == "Glass Factory Settings"
+
+		def _get_singles_dict(doctype, debug=False, *, for_update=False, cast=False):
+			calls.append(("get_singles_dict", doctype, cast))
+			return {"default_edge_trim_mm": "0", "optimization_time_limit_sec": ""}
+
+		def _set_single_value(doctype, fieldname, value, *, update_modified=True):
+			calls.append(("set_single_value", doctype, fieldname, value, update_modified))
+
+		fake_frappe.db.get_singles_dict = _get_singles_dict
+		fake_frappe.db.set_single_value = _set_single_value
+
+		patch_mod.execute()
+		assert ("get_singles_dict", "Glass Factory Settings", False) in calls
+		set_calls = {c[2]: (c[3], c[4]) for c in calls if c[0] == "set_single_value"}
+		assert "default_edge_trim_mm" not in set_calls
+		assert set_calls["optimization_time_limit_sec"] == (5, False)
+		assert set_calls["default_optimization_provider"] == ("Manual", False)
+		assert set_calls["enable_builtin_optimization"] == (0, False)
+
 	def test_settings_validation_bounds_and_disabled_zero_or_five(self):
 		assert validate_optimization_settings_values({"enable_builtin_optimization": 0, "optimization_time_limit_sec": 0}) == []
 		assert validate_optimization_settings_values({"enable_builtin_optimization": 0, "optimization_time_limit_sec": 5}) == []

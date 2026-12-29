@@ -243,7 +243,7 @@ def get_optimization_status(cutting_job_name: str) -> dict[str, Any]:
 			("allow_provider_override", 0),
 			("enable_cop", 0),
 		):
-			val = frappe.db.get_single_value("Glass Factory Settings", field)
+			val = frappe.db.get_single_value("Glass Factory Settings", field, cache=False)
 			settings_info[field] = default if val in (None, "") else val
 
 	return {

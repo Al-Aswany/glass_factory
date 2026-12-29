@@ -41,12 +41,7 @@ def execute():
 	if not frappe.db.exists("DocType", "Glass Factory Settings"):
 		return
 
-	def _get_raw(fieldname: str) -> Any:
-		return frappe.db.get_value(
-			"Singles",
-			{"doctype": "Glass Factory Settings", "field": fieldname},
-			"value",
-		)
+	raw_singles = frappe.db.get_singles_dict("Glass Factory Settings", cast=False)
 
 	def _set_val(fieldname: str, value: Any) -> None:
 		frappe.db.set_single_value(
@@ -56,4 +51,4 @@ def execute():
 			update_modified=False,
 		)
 
-	backfill_optimization_defaults(_get_raw, _set_val)
+	backfill_optimization_defaults(raw_singles.get, _set_val)
