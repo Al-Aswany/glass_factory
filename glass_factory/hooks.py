@@ -174,6 +174,7 @@ doc_events = {
 		"on_update": "glass_factory.glass_factory.design_attachments.on_document_update_sync_design_attachments",
 	},
 	"Sales Order": {
+		"before_insert": "glass_factory.glass_factory.selling_validations.reset_new_sales_order_production_fields",
 		"before_validate": [
 			"glass_factory.glass_factory.selling_validations.resolve_glass_items",
 			"glass_factory.glass_factory.selling_uom.snap_area_quantities",

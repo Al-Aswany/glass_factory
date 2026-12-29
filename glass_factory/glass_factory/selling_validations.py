@@ -30,6 +30,31 @@ GLASS_ROW_FIELDS = (
 )
 
 
+SALES_ORDER_PRODUCTION_TRACKING_LINKS = ("gf_cutting_job", "gf_processing_job")
+SALES_ORDER_PRODUCTION_TRACKING_QTYS = ("gf_cut_qty", "gf_processed_qty", "gf_delivered_qty")
+
+
+def reset_new_sales_order_production_fields(doc, method=None):
+	"""Ensure newly inserted/duplicated/amended Sales Orders start with zero production progress.
+
+	Preserves commercial specification references and never modifies existing saved or
+	submitted Sales Orders.
+	"""
+	if doc.doctype != "Sales Order":
+		return
+	for row in doc.get("items") or []:
+		for fieldname in SALES_ORDER_PRODUCTION_TRACKING_LINKS:
+			if hasattr(row, "set") and callable(row.set):
+				row.set(fieldname, None)
+			else:
+				row[fieldname] = None
+		for fieldname in SALES_ORDER_PRODUCTION_TRACKING_QTYS:
+			if hasattr(row, "set") and callable(row.set):
+				row.set(fieldname, 0.0)
+			else:
+				row[fieldname] = 0.0
+
+
 def resolve_glass_items(doc, method=None):
 	"""Resolve exact final Items on Quotation/Sales Order rows before save."""
 	if doc.doctype not in ("Quotation", "Sales Order"):
