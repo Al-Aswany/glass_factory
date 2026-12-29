@@ -53,7 +53,7 @@ class TestSettingsJsonSchema:
 		assert by_name["allow_provider_override"]["default"] == "0"
 		assert by_name["default_edge_trim_mm"]["default"] == "0"
 		assert by_name["allow_piece_rotation"]["default"] == "1"
-		assert by_name["optimization_time_limit_sec"]["default"] == "10"
+		assert by_name["optimization_time_limit_sec"]["default"] == "5"
 		assert by_name["prefer_existing_remnants"]["default"] == "1"
 		assert by_name["guillotine_cutting_stages"]["options"] == "2\n3\n4\nUnlimited"
 		assert by_name["guillotine_cutting_stages"]["default"] == "3"

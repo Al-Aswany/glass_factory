@@ -426,7 +426,7 @@
    "label": "Allow Piece Rotation"
   },
   {
-   "default": "10",
+   "default": "5",
    "description": "Maximum solver runtime in seconds per optimization request (must be > 0 and <= 3600 when built-in optimization is enabled).",
    "fieldname": "optimization_time_limit_sec",
    "fieldtype": "Float",

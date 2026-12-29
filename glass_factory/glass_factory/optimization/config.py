@@ -73,7 +73,7 @@ class OptimizationSettings:
 	min_remnant_width_mm: float = 100.0
 	min_remnant_height_mm: float = 100.0
 	min_remnant_area_m2: float = 0.1
-	optimization_time_limit_sec: float = 10.0
+	optimization_time_limit_sec: float = 5.0
 	prefer_existing_remnants: bool = True
 	guillotine_cutting_stages: int | None = 3
 	company: str = ""
@@ -330,9 +330,9 @@ def load_optimization_settings(
 	rem_side = 100.0 if _is_blank(raw_rem_side) else float(raw_rem_side)
 
 	raw_time = _get_field(settings_source, "optimization_time_limit_sec", None)
-	time_limit = 10.0 if _is_blank(raw_time) else float(raw_time)
+	time_limit = 5.0 if _is_blank(raw_time) else float(raw_time)
 	if time_limit == 0.0 and not _to_bool(_get_field(settings_source, "enable_builtin_optimization", 0)):
-		time_limit = 10.0
+		time_limit = 5.0
 
 	raw_provider = _get_field(settings_source, "default_optimization_provider", None)
 	default_provider = ProviderType.MANUAL.value if _is_blank(raw_provider) else str(raw_provider).strip()

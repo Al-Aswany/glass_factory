@@ -15,7 +15,11 @@ from glass_factory.glass_factory.authorization import (
 )
 from glass_factory.glass_factory.cutting_area import (
 	AREA_BALANCE_TOLERANCE_M2,
+	AREA_RECONCILIATION_FIELDS,
 	compute_cutting_job_area_balance,
+	compute_historical_cutting_job_area_balance,
+	fetch_submitted_cutting_se_details_for_job,
+	needs_historical_area_reconciliation,
 )
 from glass_factory.glass_factory.item_resolver import get_item_glass_meta, item_role
 from glass_factory.glass_factory.selling_uom import row_pieces, sales_order_item_pieces
@@ -43,6 +47,15 @@ from glass_factory.glass_factory.stock_posting import build_cutting_repack
 
 
 class CuttingJob(Document):
+	def onload(self):
+		# Hydrate read-only display values for historical submitted jobs without writing to DB.
+		if needs_historical_area_reconciliation(self):
+			se_details = fetch_submitted_cutting_se_details_for_job(self.name)
+			bal = compute_historical_cutting_job_area_balance(self, se_details=se_details)
+			for fieldname in AREA_RECONCILIATION_FIELDS:
+				if self.meta.has_field(fieldname):
+					self.set(fieldname, bal[fieldname])
+
 	def before_insert(self):
 		if self.get("amended_from"):
 			self.status = "Planned" if self.get("pieces") else "Draft"

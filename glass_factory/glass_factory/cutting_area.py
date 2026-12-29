@@ -20,6 +20,15 @@ AREA_BALANCE_TOLERANCE_M2 = 1e-4
 # Half-ULP tolerance at 3-decimal ERPNext stock precision (0.0005 m² = 5 cm²)
 STOCK_QTY_ROUNDING_TOLERANCE_M2 = 0.0005
 
+AREA_RECONCILIATION_FIELDS: tuple[str, ...] = (
+	"total_raw_area_m2",
+	"total_produced_area_m2",
+	"total_remnant_area_m2",
+	"calculated_waste_area_m2",
+	"posted_scrap_area_m2",
+	"area_reconciliation_diff_m2",
+)
+
 
 def round_stock_area_m2(value: float, precision: int = 3) -> float:
 	"""Explicit ROUND_HALF_UP rounding for stock-posted scrap areas (e.g., 0.640800 -> 0.641)."""
@@ -184,3 +193,153 @@ def classify_area_reconciliation(
 	if abs(diff) <= STOCK_QTY_ROUNDING_TOLERANCE_M2:
 		return calc_waste, diff, "OK (Stock Rounding)"
 	return calc_waste, diff, "Scrap Variance"
+
+
+def needs_historical_area_reconciliation(cutting_job: Any) -> bool:
+	"""Return True for submitted Cutting Jobs whose persisted area summary fields are still zero."""
+	if int(cutting_job.get("docstatus") or 0) != 1:
+		return False
+	if flt(cutting_job.get("total_raw_area_m2")) != 0.0:
+		return False
+	if flt(cutting_job.get("total_produced_area_m2")) != 0.0:
+		return False
+	return bool(cutting_job.get("source_sheets") or cutting_job.get("pieces"))
+
+
+def fetch_submitted_cutting_se_details_for_job(cutting_job_name: str) -> list[dict[str, Any]] | None:
+	"""Fetch submitted (docstatus=1) Raw-to-Cut-WIP Stock Entry Detail rows for one Cutting Job."""
+	from frappe.query_builder import DocType
+
+	if not cutting_job_name:
+		return None
+	se = DocType("Stock Entry")
+	sed = DocType("Stock Entry Detail")
+	submitted = (
+		frappe.qb.from_(se)
+		.select(se.name)
+		.where(se.gf_cutting_job == cutting_job_name)
+		.where(se.docstatus == 1)
+		.where(se.gf_created_by_glass_factory == 1)
+		.where(se.gf_glass_stock_flow == "Raw to Cut WIP")
+		.run(as_dict=True)
+	)
+	if not submitted:
+		return None
+	se_names = [row["name"] for row in submitted]
+	return (
+		frappe.qb.from_(sed)
+		.select(
+			sed.parent,
+			sed.item_code,
+			sed.qty,
+			sed.transfer_qty,
+			sed.basic_amount,
+			sed.s_warehouse,
+			sed.t_warehouse,
+			sed.gf_source_item_role,
+		)
+		.where(sed.parent.isin(se_names))
+		.run(as_dict=True)
+	)
+
+
+def compute_historical_cutting_job_area_balance(
+	cutting_job: Any,
+	*,
+	se_details: list[dict[str, Any]] | None = None,
+	area_cache: dict[str, float] | None = None,
+) -> dict[str, Any]:
+	"""Reconcile a historical submitted Cutting Job identically to the Yield & Waste Report.
+
+	Matches ``glass_cutting_yield_and_waste_report.py``:
+	- Raw area from ``source_sheets`` (or ``optimization_used_sheets`` when optimizer active)
+	- Produced area from ``pieces``, preferring ``qty_cut`` when ``is not None``
+	- Remnant & posted scrap from submitted Repack #1 ``Stock Entry Detail`` rows when present
+	"""
+	used_sheet_rows = list(cutting_job.get("optimization_used_sheets") or [])
+	optimizer_active = (
+		cutting_job.get("optimization_status") == "Imported"
+		and bool(used_sheet_rows)
+	)
+	used_qty_by_sheet_id = {
+		str(row.get("sheet_id") or ""): flt(row.get("used_qty"))
+		for row in used_sheet_rows
+	}
+
+	raw_area = 0.0
+	for idx, src in enumerate(cutting_job.get("source_sheets") or [], start=1):
+		unit_area = calculate_sheet_area_m2(src.get("length_mm"), src.get("width_mm"))
+		if unit_area <= 0 and src.get("item_code"):
+			unit_area = item_area_from_code_or_doc(src.get("item_code"), area_cache)
+		if optimizer_active:
+			qty = used_qty_by_sheet_id.get(f"SHEET-{idx:03d}", 0.0)
+		else:
+			qty = flt(src.get("qty_consumed")) if src.get("qty_consumed") is not None else 1.0
+		raw_area += unit_area * qty
+
+	produced_area = 0.0
+	for p in cutting_job.get("pieces") or []:
+		p_qty = (
+			flt(p.get("qty_cut"))
+			if p.get("qty_cut") is not None
+			else flt(p.get("qty_assigned") if p.get("qty_assigned") is not None else p.get("qty_required"))
+		)
+		unit_p = calculate_sheet_area_m2(p.get("length_mm"), p.get("width_mm")) or flt(p.get("area_m2"))
+		if unit_p > 0:
+			produced_area += unit_p * p_qty
+		else:
+			produced_area += flt(p.get("total_area_m2"))
+
+	posted_scrap: float | None = None
+	if se_details is not None:
+		remnant_area = sum(
+			item_area_from_code_or_doc(row.get("item_code"), area_cache) * flt(row.get("qty"))
+			for row in se_details
+			if row.get("gf_source_item_role") == "Remnant" and row.get("t_warehouse")
+		)
+		posted_scrap = flt(
+			sum(
+				flt(row.get("qty"))
+				for row in se_details
+				if row.get("gf_source_item_role") == "Scrap" and row.get("t_warehouse")
+			),
+			6,
+		)
+	elif optimizer_active:
+		remnant_area = sum(
+			calculate_sheet_area_m2(rem.get("length_mm"), rem.get("width_mm")) * flt(rem.get("qty"))
+			for rem in (cutting_job.get("optimization_remnants") or [])
+			if flt(rem.get("qty")) > 0
+		)
+	else:
+		remnant_area = 0.0
+		for src in cutting_job.get("source_sheets") or []:
+			rem_qty = flt(src.get("remnant_qty"))
+			if rem_qty <= 0:
+				continue
+			rem_unit_area = calculate_sheet_area_m2(src.get("remnant_length_mm"), src.get("remnant_width_mm"))
+			if rem_unit_area <= 0 and src.get("remnant_item"):
+				rem_unit_area = item_area_from_code_or_doc(src.get("remnant_item"), area_cache)
+			remnant_area += rem_unit_area * rem_qty
+		posted_scrap = flt(sum(flt(src.get("scrap_qty")) for src in (cutting_job.get("source_sheets") or [])), 6)
+
+	raw_area = flt(raw_area, 6)
+	produced_area = flt(produced_area, 6)
+	remnant_area = flt(remnant_area, 6)
+	waste, diff, status = classify_area_reconciliation(
+		raw_area_m2=raw_area,
+		finished_area_m2=produced_area,
+		remnant_area_m2=remnant_area,
+		posted_scrap_m2=posted_scrap,
+		optimizer_active=optimizer_active,
+		optimization_waste_area_m2=flt(cutting_job.get("optimization_waste_area_m2")) if optimizer_active else None,
+	)
+	return {
+		"total_raw_area_m2": raw_area,
+		"total_produced_area_m2": produced_area,
+		"total_remnant_area_m2": remnant_area,
+		"calculated_waste_area_m2": flt(waste, 6),
+		"posted_scrap_area_m2": flt(posted_scrap, 6) if posted_scrap is not None else 0.0,
+		"area_reconciliation_diff_m2": flt(diff, 6),
+		"area_balance_status": status,
+	}
