@@ -151,3 +151,89 @@ test("refreshLocalExecutionTotals preserves explicit zero and computes remaining
 	assert.equal(frm.doc.total_actual_cut_qty, 0);
 	assert.equal(frm.doc.total_broken_qty, 2);
 });
+
+test("confirm dialog awaits reload_doc before hiding and blocks duplicate clicks", async () => {
+	const ctx = makeSandbox({ roles: ["Glass Cutting Operator"] });
+	let resolveReload;
+	const events = [];
+	const reloadPromise = new Promise((res) => {
+		resolveReload = () => {
+			events.push("reloaded");
+			res();
+		};
+	});
+	const frm = ctx.makeFrm({ execution_status: "In Progress" });
+	frm.reload_doc = () => {
+		events.push("reload_start");
+		return reloadPromise;
+	};
+	let confirmCallCount = 0;
+	let confirmCallback = null;
+	ctx.sandbox.frappe.call = (opts) => {
+		if (opts.method.endsWith(".get_execution_summary")) {
+			opts.callback({
+				message: {
+					ok: true,
+					modified: "2026-12-29 15:05:00.123456",
+					execution_status: "In Progress",
+					pieces: [],
+					remnants: [],
+					blocking_errors: [],
+					warnings: [],
+				},
+			});
+		} else if (opts.method.endsWith(".confirm_cutting_execution")) {
+			confirmCallCount += 1;
+			assert.equal(opts.args.expected_modified, "2026-12-29 15:05:00.123456");
+			confirmCallback = opts.callback;
+		}
+	};
+	ctx.sandbox.window.glass_factory.cutting_execution.openConfirmDialog(frm);
+	const dlg = ctx.getLastDialog();
+	const origHide = dlg.hide;
+	dlg.hide = () => {
+		events.push("hidden");
+		origHide.call(dlg);
+	};
+	dlg.values.confirm_check = 1;
+	dlg.opts.primary_action(dlg.values);
+	// Second rapid click while in-flight must be ignored
+	dlg.opts.primary_action(dlg.values);
+	assert.equal(confirmCallCount, 1);
+	assert.equal(dlg.primaryDisabled, true);
+
+	confirmCallback({ message: { ok: true, message: "Confirmed" } });
+	assert.equal(events.includes("hidden"), false);
+	resolveReload();
+	await new Promise((r) => setTimeout(r, 20));
+	assert.deepEqual(events, ["reload_start", "reloaded", "hidden"]);
+});
+
+test("confirm dialog preserves dirty form edits instead of calling reload_doc", async () => {
+	const ctx = makeSandbox({ roles: ["Glass Cutting Operator"] });
+	let reloaded = 0;
+	const alerts = [];
+	ctx.sandbox.frappe.show_alert = (a) => alerts.push(a);
+	const frm = ctx.makeFrm({ execution_status: "In Progress" });
+	frm.reload_doc = () => { reloaded += 1; };
+	ctx.sandbox.frappe.call = (opts) => {
+		if (opts.method.endsWith(".get_execution_summary")) {
+			opts.callback({
+				message: { ok: true, modified: "2026-12-29 15:05:00", pieces: [], remnants: [], blocking_errors: [], warnings: [] },
+			});
+		} else if (opts.method.endsWith(".confirm_cutting_execution")) {
+			// User edited an unrelated field while dialog was open
+			frm.is_dirty = () => true;
+			opts.callback({ message: { ok: true, message: "Confirmed" } });
+		}
+	};
+	ctx.sandbox.window.glass_factory.cutting_execution.openConfirmDialog(frm);
+	const dlg = ctx.getLastDialog();
+	dlg.values.confirm_check = 1;
+	dlg.opts.primary_action(dlg.values);
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(reloaded, 0);
+	assert.equal(dlg.hidden, true);
+	assert.equal(alerts.length, 1);
+	assert.match(alerts[0].message, /preserved/i);
+});
