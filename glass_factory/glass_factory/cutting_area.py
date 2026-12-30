@@ -525,3 +525,74 @@ def compute_historical_cutting_job_area_balance(
 		"area_reconciliation_diff_m2": flt(diff, 6),
 		"area_balance_status": status,
 	}
+
+
+def sync_cutting_job_posted_scrap(
+	cutting_job: Any,
+	*,
+	exclude_stock_entry: str | None = None,
+) -> dict[str, Any]:
+	"""Synchronize ``posted_scrap_area_m2`` and ``area_reconciliation_diff_m2`` strictly from submitted Repack #1.
+
+	- Draft Repack #1, unposted Confirmed execution, and cancelled Repack #1 leave
+	  ``posted_scrap_area_m2 = 0.0`` and ``area_reconciliation_diff_m2 = 0.0`` while
+	  preserving physical waste fields.
+	- Submitted Repack #1 persists exact ``transfer_qty`` (fallback ``qty``) scrap sum
+	  and ``calculated_waste_area_m2 - posted_scrap_area_m2``.
+	"""
+	cj_name = cutting_job.get("name") if hasattr(cutting_job, "get") else getattr(cutting_job, "name", None)
+	se_details = fetch_submitted_cutting_se_details_for_job(cj_name) if cj_name else None
+	if se_details is not None and exclude_stock_entry:
+		se_details = [r for r in se_details if r.get("parent") != exclude_stock_entry]
+		if not se_details:
+			se_details = None
+
+	calc_waste = flt(cutting_job.get("calculated_waste_area_m2"), 6)
+	if calc_waste <= 0 and str(cutting_job.get("execution_status") or "") == "Confirmed":
+		calc_waste = flt(cutting_job.get("total_irrecoverable_waste_m2"), 6)
+
+	if se_details is not None:
+		scrap_item = (
+			frappe.db.get_single_value("Glass Factory Settings", "scrap_item") or "Glass Scrap"
+			if hasattr(frappe, "db") and frappe.db.exists("DocType", "Glass Factory Settings")
+			else "Glass Scrap"
+		)
+		posted_scrap = flt(
+			sum(
+				stock_row_effective_qty(row)
+				for row in se_details
+				if row.get("t_warehouse")
+				and (row.get("gf_source_item_role") == "Scrap" or row.get("item_code") == scrap_item)
+			),
+			6,
+		)
+		diff = flt(calc_waste - posted_scrap, 6)
+		is_posted = True
+	else:
+		posted_scrap = 0.0
+		diff = 0.0
+		is_posted = False
+
+	cj_meta = getattr(cutting_job, "meta", None)
+	has_posted = cj_meta is None or (hasattr(cj_meta, "has_field") and cj_meta.has_field("posted_scrap_area_m2"))
+	has_diff = cj_meta is None or (hasattr(cj_meta, "has_field") and cj_meta.has_field("area_reconciliation_diff_m2"))
+	updates: dict[str, float] = {}
+	if has_posted:
+		updates["posted_scrap_area_m2"] = posted_scrap
+	if has_diff:
+		updates["area_reconciliation_diff_m2"] = diff
+	if updates and cj_name and hasattr(cutting_job, "db_set"):
+		cutting_job.db_set(updates, update_modified=False)
+	elif updates:
+		for k, v in updates.items():
+			if isinstance(cutting_job, dict):
+				cutting_job[k] = v
+			else:
+				setattr(cutting_job, k, v)
+
+	return {
+		"is_posted": is_posted,
+		"posted_scrap_area_m2": posted_scrap,
+		"area_reconciliation_diff_m2": diff,
+		"projected_scrap_area_m2": round_stock_area_m2(calc_waste, 3),
+	}

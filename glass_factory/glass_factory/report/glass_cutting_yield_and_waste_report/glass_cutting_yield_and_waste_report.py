@@ -20,6 +20,7 @@ from glass_factory.glass_factory.cutting_area import (
 	classify_area_reconciliation,
 	is_missing_qty,
 	item_area_from_code_or_doc,
+	round_stock_area_m2,
 	stock_row_effective_qty,
 )
 from glass_factory.glass_factory.item_resolver import calculate_sheet_area_m2
@@ -120,8 +121,12 @@ def _columns(*, show_costs: bool = True) -> List[Dict]:
 		 "precision": 6, "width": 140},
 		{"fieldname": "waste_area_m2", "label": _("Total Irrecoverable Waste (m²)"), "fieldtype": "Float",
 		 "precision": 6, "width": 165},
+		{"fieldname": "projected_scrap_m2", "label": _("Projected Scrap Area (m²)"), "fieldtype": "Float",
+		 "precision": 3, "width": 150},
 		{"fieldname": "posted_scrap_m2", "label": _("Posted Scrap Area (m²)"), "fieldtype": "Float",
 		 "precision": 6, "width": 140},
+		{"fieldname": "scrap_posting_status", "label": _("Scrap Posting Status"), "fieldtype": "Data",
+		 "width": 155},
 		{"fieldname": "reconciliation_diff_m2", "label": _("Rounding Difference (m²)"), "fieldtype": "Float",
 		 "precision": 6, "width": 145},
 	]
@@ -361,7 +366,8 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 				if not rem_unit_area and src.get("remnant_item"):
 					rem_unit_area = _item_code_or_doc_area_m2(src.get("remnant_item"), area_cache)
 				remnant_area += rem_unit_area * rem_qty
-			posted_scrap = flt(sum(flt(src.get("scrap_qty")) for src in source_rows), 6)
+			# Unposted manual jobs have no submitted Repack #1 scrap; keep posted_scrap=None.
+			posted_scrap = None
 
 		exec_status = str(job.get("execution_status") or "").strip()
 		if not exec_status:
@@ -436,9 +442,16 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 				optimization_waste_area_m2=flt(job.get("optimization_waste_area_m2")) if optimizer_active else None,
 			)
 
-		linked_se = job.get("linked_stock_entry") or ""
-		if linked_se and se_docstatus_map.get(linked_se) == 2:
-			linked_se = ""
+		linked_se_raw = job.get("linked_stock_entry") or ""
+		linked_se_ds = se_docstatus_map.get(linked_se_raw) if linked_se_raw else None
+		linked_se = "" if linked_se_ds == 2 else linked_se_raw
+		if se_details is not None:
+			scrap_posting_status = "Posted"
+		elif linked_se_raw and linked_se_ds == 0:
+			scrap_posting_status = "Unposted (Draft Repack)"
+		else:
+			scrap_posting_status = "Unposted"
+		projected_scrap_m2 = round_stock_area_m2(flt(metrics.get("waste_area_m2")), 3)
 
 		# Informational Total Scrap Cost using actual issued material valuation per m2
 		# multiplied by exact unrounded physical scrap area (waste_area_m2).
@@ -461,6 +474,8 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 			"kerf_trim_area_m2": kerf_trim_area,
 			"lost_remnant_area_m2": lost_remnant_area,
 			"other_scrap_area_m2": other_scrap_area,
+			"projected_scrap_m2": projected_scrap_m2,
+			"scrap_posting_status": scrap_posting_status,
 			**metrics,
 			"qty_produced": flt(qty_produced, 3),
 			"source_warehouse": source_wh,

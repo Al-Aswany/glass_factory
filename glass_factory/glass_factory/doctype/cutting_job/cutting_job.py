@@ -397,6 +397,11 @@ class CuttingJob(Document):
 		se.insert(ignore_permissions=True)
 		locked.db_set("linked_stock_entry", se.name)
 		locked.db_set("status", "Ready for Cutting")
+		from glass_factory.glass_factory.cutting_area import sync_cutting_job_posted_scrap
+
+		# Draft Repack #1 must NOT populate posted_scrap_area_m2 or area_reconciliation_diff_m2 yet.
+		# Keep physical waste untouched and reset posted fields until Repack #1 is submitted.
+		sync_cutting_job_posted_scrap(locked)
 		if hasattr(locked, "add_comment"):
 			locked.add_comment(
 				"Info",

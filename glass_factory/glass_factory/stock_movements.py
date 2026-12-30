@@ -284,6 +284,9 @@ def sync_parent_job_on_stock_entry_submit(stock_entry) -> None:
 						update_modified=False,
 					)
 			sync_sales_order_quantities(job, flow=CUTTING_FLOW)
+			from glass_factory.glass_factory.cutting_area import sync_cutting_job_posted_scrap
+
+			sync_cutting_job_posted_scrap(job)
 			if cint(job.docstatus) == 1 and job.status not in (
 				"Cut Stock Posted",
 				"Processing Started",
