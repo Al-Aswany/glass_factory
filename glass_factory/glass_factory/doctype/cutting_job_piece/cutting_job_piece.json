@@ -100,7 +100,7 @@
   {"default": "0", "fieldname": "qty_broken", "fieldtype": "Float", "in_list_view": 1, "label": "Broken Qty", "no_copy": 1},
   {"default": "0", "fieldname": "qty_remaining", "fieldtype": "Float", "in_list_view": 1, "label": "Remaining Qty", "no_copy": 1, "read_only": 1},
   {"default": "0", "fieldname": "qty_unaccounted", "fieldtype": "Float", "label": "Unaccounted Qty", "no_copy": 1, "read_only": 1},
-  {"fieldname": "broken_reason", "fieldtype": "Small Text", "label": "Broken Reason", "no_copy": 1},
+  {"fieldname": "broken_reason", "fieldtype": "Small Text", "label": "Broken Reason", "mandatory_depends_on": "eval:flt(doc.qty_broken) > 0", "no_copy": 1},
   {"fieldname": "execution_notes", "fieldtype": "Small Text", "label": "Execution Notes", "no_copy": 1},
   {"fieldname": "target_warehouse", "fieldtype": "Link", "label": "Target Warehouse", "options": "Warehouse"},
   {"fieldname": "basic_rate", "fieldtype": "Currency", "label": "Basic Rate"}

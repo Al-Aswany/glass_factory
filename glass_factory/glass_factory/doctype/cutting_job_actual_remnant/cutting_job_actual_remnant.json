@@ -50,7 +50,7 @@
   {"fieldname": "area_diff_m2", "fieldtype": "Float", "label": "Planned vs Actual Diff (m\u00b2)", "precision": "6", "read_only": 1},
   {"fieldname": "lost_area_m2", "fieldtype": "Float", "label": "Lost Area (m\u00b2)", "precision": "6", "read_only": 1},
   {"fieldname": "rack_location", "fieldtype": "Data", "label": "Rack Location"},
-  {"fieldname": "variance_reason", "fieldtype": "Small Text", "in_list_view": 1, "label": "Variance / Recovery Reason"},
+  {"fieldname": "variance_reason", "fieldtype": "Small Text", "in_list_view": 1, "label": "Variance / Recovery Reason", "mandatory_depends_on": "eval:['Modified', 'Damaged / Lost', 'Additional Recovery'].includes(doc.recovery_status)"},
   {"fieldname": "notes", "fieldtype": "Small Text", "label": "Notes"}
  ],
  "istable": 1,

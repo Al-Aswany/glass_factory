@@ -1,5 +1,22 @@
 frappe.ui.form.on("Cutting Job", {
+	setup(frm) {
+		frm.ignore_doctypes_on_cancel_all = [
+			"Serial and Batch Bundle",
+			"Sales Order",
+			"Glass Payment Override",
+			"Stock Entry",
+			"Glass Processing Job",
+		];
+	},
+
 	refresh(frm) {
+		frm.ignore_doctypes_on_cancel_all = [
+			"Serial and Batch Bundle",
+			"Sales Order",
+			"Glass Payment Override",
+			"Stock Entry",
+			"Glass Processing Job",
+		];
 		frm.trigger("set_status_indicator");
 		frm.trigger("set_source_sheet_queries");
 		frm.trigger("add_custom_buttons");
@@ -15,6 +32,18 @@ frappe.ui.form.on("Cutting Job", {
 		}
 		if (window.glass_factory && window.glass_factory.cutting_execution) {
 			window.glass_factory.cutting_execution.render(frm);
+		}
+	},
+
+	before_save(frm) {
+		if (window.glass_factory && window.glass_factory.cutting_execution) {
+			window.glass_factory.cutting_execution.flushOpenExecutionInputs(frm);
+		}
+	},
+
+	validate(frm) {
+		if (window.glass_factory && window.glass_factory.cutting_execution) {
+			window.glass_factory.cutting_execution.validateExecutionReasonsBeforeSave(frm);
 		}
 	},
 
@@ -83,6 +112,19 @@ frappe.ui.form.on("Cutting Job", {
 		}
 
 		if (frm.doc.docstatus !== 1) return;
+
+		if (
+			window.frappe &&
+			frappe.model &&
+			typeof frappe.model.can_cancel === "function" &&
+			frappe.model.can_cancel("Cutting Job") &&
+			window.glass_factory &&
+			window.glass_factory.cutting_execution
+		) {
+			frm.add_custom_button(__("Cancel with Reason"), () => {
+				window.glass_factory.cutting_execution.openCancelWithReasonDialog(frm);
+			}, __("Actions"));
+		}
 
 		const specNames = [...new Set(
 			(frm.doc.pieces || [])
@@ -227,20 +269,33 @@ frappe.ui.form.on("Cutting Job Sales Order", {
 });
 
 frappe.ui.form.on("Cutting Job Piece", {
-	qty_cut(frm) {
+	form_render(frm, cdt, cdn) {
 		if (window.glass_factory && window.glass_factory.cutting_execution) {
-			window.glass_factory.cutting_execution.refreshLocalExecutionTotals(frm);
+			window.glass_factory.cutting_execution.bindGridRowTextSync(frm, "pieces", cdt, cdn);
 		}
 	},
-	qty_broken(frm) {
+	qty_cut(frm, cdt, cdn) {
 		if (window.glass_factory && window.glass_factory.cutting_execution) {
-			window.glass_factory.cutting_execution.refreshLocalExecutionTotals(frm);
+			window.glass_factory.cutting_execution.refreshLocalExecutionTotals(frm, cdt, cdn);
+		}
+	},
+	qty_broken(frm, cdt, cdn) {
+		if (window.glass_factory && window.glass_factory.cutting_execution) {
+			window.glass_factory.cutting_execution.refreshLocalExecutionTotals(frm, cdt, cdn);
 		}
 	},
 });
 
 frappe.ui.form.on("Cutting Job Actual Remnant", {
+	form_render(frm, cdt, cdn) {
+		if (window.glass_factory && window.glass_factory.cutting_execution) {
+			window.glass_factory.cutting_execution.bindGridRowTextSync(frm, "actual_remnants", cdt, cdn);
+		}
+	},
 	recovery_status(frm, cdt, cdn) {
+		if (window.glass_factory && window.glass_factory.cutting_execution) {
+			window.glass_factory.cutting_execution.flushOpenExecutionInputs(frm);
+		}
 		const row = locals[cdt][cdn];
 		if (row.recovery_status === "Damaged / Lost") {
 			frappe.model.set_value(cdt, cdn, "length_mm", 0);
@@ -255,19 +310,39 @@ frappe.ui.form.on("Cutting Job Actual Remnant", {
 			frappe.model.set_value(cdt, cdn, "area_m2", flt(row.planned_area_m2, 6));
 			frappe.model.set_value(cdt, cdn, "lost_area_m2", 0);
 		}
+		if (window.glass_factory && window.glass_factory.cutting_execution) {
+			window.glass_factory.cutting_execution.syncRowDynamicMandatory(frm, "actual_remnants", cdt, cdn);
+		}
 	},
 	length_mm(frm, cdt, cdn) {
-		gf_update_actual_remnant_area(cdt, cdn);
+		gf_update_actual_remnant_area(frm, cdt, cdn);
 	},
 	width_mm(frm, cdt, cdn) {
-		gf_update_actual_remnant_area(cdt, cdn);
+		gf_update_actual_remnant_area(frm, cdt, cdn);
 	},
 	qty(frm, cdt, cdn) {
-		gf_update_actual_remnant_area(cdt, cdn);
+		gf_update_actual_remnant_area(frm, cdt, cdn);
 	},
 });
 
-function gf_update_actual_remnant_area(cdt, cdn) {
+frappe.ui.form.on("Cutting Job Piece Execution Allocation", {
+	form_render(frm, cdt, cdn) {
+		if (window.glass_factory && window.glass_factory.cutting_execution) {
+			window.glass_factory.cutting_execution.bindGridRowTextSync(frm, "piece_sheet_allocations", cdt, cdn);
+		}
+	},
+	qty_broken(frm, cdt, cdn) {
+		if (window.glass_factory && window.glass_factory.cutting_execution) {
+			window.glass_factory.cutting_execution.flushOpenExecutionInputs(frm);
+			window.glass_factory.cutting_execution.syncRowDynamicMandatory(frm, "piece_sheet_allocations", cdt, cdn);
+		}
+	},
+});
+
+function gf_update_actual_remnant_area(frm, cdt, cdn) {
+	if (window.glass_factory && window.glass_factory.cutting_execution) {
+		window.glass_factory.cutting_execution.flushOpenExecutionInputs(frm);
+	}
 	const row = locals[cdt][cdn];
 	if (row.recovery_status === "Damaged / Lost") return;
 	const area = (flt(row.length_mm) * flt(row.width_mm) / 1000000) * flt(row.qty || 0);
@@ -275,6 +350,9 @@ function gf_update_actual_remnant_area(cdt, cdn) {
 	const planned = flt(row.planned_area_m2, 6);
 	frappe.model.set_value(cdt, cdn, "area_diff_m2", flt(area - planned, 6));
 	frappe.model.set_value(cdt, cdn, "lost_area_m2", Math.max(0, flt(planned - area, 6)));
+	if (window.glass_factory && window.glass_factory.cutting_execution) {
+		window.glass_factory.cutting_execution.syncRowDynamicMandatory(frm, "actual_remnants", cdt, cdn);
+	}
 }
 
 frappe.ui.form.on("Cutting Job Source Sheet", {

@@ -5,6 +5,19 @@
 	window.glass_factory = window.glass_factory || {};
 
 	const EXEC_API = "glass_factory.glass_factory.cutting_execution";
+	const CANCEL_API = "glass_factory.glass_factory.manufacturing_cancellation.cancel_glass_manufacturing_document";
+
+	const OPERATOR_TEXT_FIELDS = {
+		"Cutting Job Piece": ["broken_reason", "execution_notes"],
+		"Cutting Job Actual Remnant": ["variance_reason", "notes"],
+		"Cutting Job Piece Execution Allocation": ["broken_reason"],
+	};
+
+	const EXECUTION_TABLE_META = [
+		{ tableField: "pieces", childDoctype: "Cutting Job Piece" },
+		{ tableField: "actual_remnants", childDoctype: "Cutting Job Actual Remnant" },
+		{ tableField: "piece_sheet_allocations", childDoctype: "Cutting Job Piece Execution Allocation" },
+	];
 
 	function esc(val) {
 		return String(val ?? "")
@@ -25,7 +38,340 @@
 		return val === null || val === undefined || (typeof val === "string" && !val.trim());
 	}
 
+	function getGlobalLocals() {
+		if (typeof window !== "undefined" && window.locals) return window.locals;
+		if (typeof locals !== "undefined" && locals) return locals;
+		return null;
+	}
+
+	function resolveChildRow(frm, tableField, cdt, cdn) {
+		const loc = getGlobalLocals();
+		const localRow = loc && loc[cdt] && loc[cdt][cdn];
+		const docRows = (frm && frm.doc && frm.doc[tableField]) || [];
+		const docRow = docRows.find((r) => r && r.name === cdn);
+		return { localRow, docRow, row: localRow || docRow || null };
+	}
+
+	function getGridForTable(frm, tableField) {
+		return (
+			frm &&
+			frm.fields_dict &&
+			frm.fields_dict[tableField] &&
+			frm.fields_dict[tableField].grid
+		) || null;
+	}
+
+	function getGridRows(grid) {
+		if (!grid) return [];
+		const seen = new Set();
+		const out = [];
+		const add = (r) => {
+			if (r && !seen.has(r)) {
+				seen.add(r);
+				out.push(r);
+			}
+		};
+		if (Array.isArray(grid.grid_rows)) {
+			grid.grid_rows.forEach(add);
+		}
+		if (grid.grid_rows_by_docname && typeof grid.grid_rows_by_docname === "object") {
+			Object.values(grid.grid_rows_by_docname).forEach(add);
+		}
+		return out;
+	}
+
+	function getGridRowByName(grid, cdn) {
+		if (!grid || !cdn) return null;
+		if (grid.grid_rows_by_docname && grid.grid_rows_by_docname[cdn]) {
+			return grid.grid_rows_by_docname[cdn];
+		}
+		return getGridRows(grid).find((gr) => gr && gr.doc && gr.doc.name === cdn) || null;
+	}
+
+	function isControlEditable($input) {
+		if (!$input || typeof $input.val !== "function") return false;
+		if ($input.length !== undefined && !$input.length) return false;
+		if (typeof $input.prop === "function") {
+			if ($input.prop("disabled") || $input.prop("readOnly")) return false;
+		}
+		return true;
+	}
+
+	function commitControlValueToModel(frm, cdt, cdn, fieldname, rawValue, control, tableField) {
+		const resolvedTable =
+			tableField ||
+			(EXECUTION_TABLE_META.find((m) => m.childDoctype === cdt) || {}).tableField;
+		const { localRow, docRow, row } = resolveChildRow(frm, resolvedTable, cdt, cdn);
+		if (!row) return false;
+		const nextVal = rawValue === null || rawValue === undefined ? "" : String(rawValue);
+		const prevVal = row[fieldname] === null || row[fieldname] === undefined ? "" : String(row[fieldname]);
+		const changed = prevVal !== nextVal;
+		if (localRow && localRow[fieldname] !== nextVal) {
+			localRow[fieldname] = nextVal;
+			if (localRow.__unedited && nextVal) localRow.__unedited = false;
+		}
+		if (docRow && docRow !== localRow && docRow[fieldname] !== nextVal) {
+			docRow[fieldname] = nextVal;
+			if (docRow.__unedited && nextVal) docRow.__unedited = false;
+		}
+		if (control) {
+			control.value = nextVal;
+			control.last_value = nextVal;
+		}
+		if (changed && frm && typeof frm.dirty === "function") {
+			frm.dirty();
+		}
+		return changed;
+	}
+
+	function flushOpenExecutionInputs(frm) {
+		if (!frm || !frm.doc || frm.doc.docstatus !== 0) return false;
+		let anyChanged = false;
+		for (const meta of EXECUTION_TABLE_META) {
+			const grid = getGridForTable(frm, meta.tableField);
+			if (!grid) continue;
+			const fields = OPERATOR_TEXT_FIELDS[meta.childDoctype] || [];
+			for (const gridRow of getGridRows(grid)) {
+				const rowDoc = gridRow && gridRow.doc;
+				if (!rowDoc || !rowDoc.name) continue;
+				const containers = [
+					gridRow.grid_form && gridRow.grid_form.fields_dict,
+					gridRow.on_grid_fields_dict,
+				];
+				for (const fieldname of fields) {
+					for (const dict of containers) {
+						const ctrl = dict && dict[fieldname];
+						const $input = ctrl && ctrl.$input;
+						if (!isControlEditable($input)) continue;
+						const domVal = $input.val();
+						if (domVal === undefined) continue;
+						const changed = commitControlValueToModel(
+							frm,
+							meta.childDoctype,
+							rowDoc.name,
+							fieldname,
+							domVal,
+							ctrl,
+							meta.tableField
+						);
+						if (changed) anyChanged = true;
+					}
+				}
+			}
+		}
+		return anyChanged;
+	}
+
+	function getDynamicMandatoryState(childDoctype, fieldname, row) {
+		if (!row) return false;
+		if (childDoctype === "Cutting Job Piece" && fieldname === "broken_reason") {
+			return Number(row.qty_broken || 0) > 0;
+		}
+		if (childDoctype === "Cutting Job Actual Remnant" && fieldname === "variance_reason") {
+			return ["Modified", "Damaged / Lost", "Additional Recovery"].includes(row.recovery_status);
+		}
+		if (childDoctype === "Cutting Job Piece Execution Allocation" && fieldname === "broken_reason") {
+			return Number(row.qty_broken || 0) > 0;
+		}
+		return false;
+	}
+
+	function restoreControlDomValue(ctrl, val) {
+		const $input = ctrl && ctrl.$input;
+		if (!$input || typeof $input.val !== "function") return;
+		if ($input.length !== undefined && !$input.length) return;
+		const safeVal = val === null || val === undefined ? "" : String(val);
+		if (String($input.val() ?? "") !== safeVal) {
+			$input.val(safeVal);
+		}
+	}
+
+	function syncRowDynamicMandatory(frm, tableField, cdt, cdn) {
+		if (!frm || !frm.doc) return;
+		flushOpenExecutionInputs(frm);
+		const grid = getGridForTable(frm, tableField);
+		const gridRow = getGridRowByName(grid, cdn);
+		const { row } = resolveChildRow(frm, tableField, cdt, cdn);
+		if (!gridRow || !row) return;
+
+		const fields =
+			cdt === "Cutting Job Actual Remnant"
+				? ["variance_reason"]
+				: ["broken_reason"];
+
+		for (const fieldname of fields) {
+			const desired = getDynamicMandatoryState(cdt, fieldname, row) ? 1 : 0;
+			const formCtrl = gridRow.grid_form && gridRow.grid_form.fields_dict && gridRow.grid_form.fields_dict[fieldname];
+			const inlineCtrl = gridRow.on_grid_fields_dict && gridRow.on_grid_fields_dict[fieldname];
+			const currentFormReqd = formCtrl && formCtrl.df ? Number(formCtrl.df.reqd ? 1 : 0) : null;
+			const currentInlineReqd = inlineCtrl && inlineCtrl.df ? Number(inlineCtrl.df.reqd ? 1 : 0) : null;
+			const needsToggle =
+				(currentFormReqd !== null && currentFormReqd !== desired) ||
+				(currentInlineReqd !== null && currentInlineReqd !== desired);
+
+			if (needsToggle && typeof gridRow.toggle_reqd === "function") {
+				const preservedVal = row[fieldname] === null || row[fieldname] === undefined ? "" : String(row[fieldname]);
+				gridRow.toggle_reqd(fieldname, Boolean(desired));
+				if (formCtrl) restoreControlDomValue(formCtrl, preservedVal);
+				if (inlineCtrl) restoreControlDomValue(inlineCtrl, preservedVal);
+			}
+			// Keep label asterisk/highlight in sync without calling layout.refresh
+			if (formCtrl && typeof formCtrl.set_required === "function") {
+				if (formCtrl.df) formCtrl.df.reqd = desired;
+				formCtrl.set_required();
+			}
+		}
+	}
+
+	function bindSingleTextControl(frm, tableField, cdt, cdn, fieldname, ctrl) {
+		const $input = ctrl && ctrl.$input;
+		if (!$input || typeof $input.on !== "function") return;
+		if ($input.length !== undefined && !$input.length) return;
+		if (typeof $input.off === "function") {
+			$input.off(".gf_exec_sync");
+		}
+		const syncNow = () => {
+			if (!isControlEditable($input)) return;
+			const val = $input.val();
+			if (val !== undefined) {
+				commitControlValueToModel(frm, cdt, cdn, fieldname, val, ctrl, tableField);
+			}
+		};
+		$input.on("input.gf_exec_sync change.gf_exec_sync blur.gf_exec_sync", syncNow);
+		$input.on("paste.gf_exec_sync", () => {
+			syncNow();
+			Promise.resolve().then(syncNow);
+		});
+	}
+
+	function bindGridRowTextSync(frm, tableField, cdt, cdn) {
+		if (!frm || !frm.doc) return;
+		const grid = getGridForTable(frm, tableField);
+		const gridRow = getGridRowByName(grid, cdn);
+		if (!gridRow) return;
+
+		const fields = OPERATOR_TEXT_FIELDS[cdt] || [];
+		for (const fieldname of fields) {
+			const formCtrl =
+				gridRow.grid_form &&
+				gridRow.grid_form.fields_dict &&
+				gridRow.grid_form.fields_dict[fieldname];
+			const inlineCtrl =
+				gridRow.on_grid_fields_dict &&
+				gridRow.on_grid_fields_dict[fieldname];
+			if (formCtrl) bindSingleTextControl(frm, tableField, cdt, cdn, fieldname, formCtrl);
+			if (inlineCtrl) bindSingleTextControl(frm, tableField, cdt, cdn, fieldname, inlineCtrl);
+		}
+
+		// Flush synchronously on mousedown BEFORE click triggers toggle_view()/hide_form()
+		const formWrapper = gridRow.grid_form && gridRow.grid_form.wrapper;
+		if (formWrapper && typeof formWrapper.off === "function" && typeof formWrapper.on === "function") {
+			formWrapper
+				.off("mousedown.gf_exec_sync")
+				.on("mousedown.gf_exec_sync", ".grid-collapse-row, .grid-form-heading, .grid-footer-toolbar", () => {
+					flushOpenExecutionInputs(frm);
+				});
+		}
+
+		syncRowDynamicMandatory(frm, tableField, cdt, cdn);
+	}
+
+	function bindFormPersistenceGuards(frm) {
+		if (!frm || !frm.doc) return;
+		const wrapper = frm.$wrapper || (typeof window !== "undefined" && window.$ && frm.wrapper ? window.$(frm.wrapper) : null);
+		if (wrapper && typeof wrapper.off === "function" && typeof wrapper.on === "function") {
+			wrapper
+				.off("mousedown.gf_exec_sync")
+				.on("mousedown.gf_exec_sync", ".primary-action, .btn-primary", () => {
+					flushOpenExecutionInputs(frm);
+				});
+			wrapper
+				.off("keydown.gf_exec_sync")
+				.on("keydown.gf_exec_sync", (ev) => {
+					const key = ev && (ev.key || "");
+					const isSave = (ev && (ev.ctrlKey || ev.metaKey)) && String(key).toLowerCase() === "s";
+					const isEscape = key === "Escape" || (ev && ev.which === 27);
+					if (isSave || isEscape) {
+						flushOpenExecutionInputs(frm);
+					}
+				});
+		}
+
+		// Bind inline controls for all currently rendered execution rows
+		for (const meta of EXECUTION_TABLE_META) {
+			const grid = getGridForTable(frm, meta.tableField);
+			if (!grid) continue;
+			for (const gridRow of getGridRows(grid)) {
+				const cdn = gridRow && gridRow.doc && gridRow.doc.name;
+				if (cdn) {
+					bindGridRowTextSync(frm, meta.tableField, meta.childDoctype, cdn);
+				}
+			}
+		}
+	}
+
+	function openAndFocusRowField(frm, tableField, cdn, fieldname) {
+		const grid = getGridForTable(frm, tableField);
+		const gridRow = getGridRowByName(grid, cdn);
+		if (!gridRow) return false;
+		if (typeof gridRow.show_form === "function") {
+			gridRow.show_form();
+		} else if (typeof gridRow.toggle_view === "function") {
+			gridRow.toggle_view(true);
+		}
+		const formCtrl = gridRow.grid_form && gridRow.grid_form.fields_dict && gridRow.grid_form.fields_dict[fieldname];
+		if (formCtrl && typeof formCtrl.set_focus === "function") {
+			formCtrl.set_focus();
+			return true;
+		}
+		const $input = formCtrl && formCtrl.$input;
+		if ($input && typeof $input.focus === "function") {
+			$input.focus();
+			return true;
+		}
+		return false;
+	}
+
+	function validateExecutionReasonsBeforeSave(frm) {
+		if (!frm || !frm.doc) return true;
+		flushOpenExecutionInputs(frm);
+		if (frm.doc.docstatus !== 0 || frm.doc.execution_status !== "In Progress") {
+			return true;
+		}
+		const pieces = frm.doc.pieces || [];
+		for (let i = 0; i < pieces.length; i += 1) {
+			const row = pieces[i];
+			if (Number(row.qty_broken || 0) > 0 && !String(row.broken_reason || "").trim()) {
+				const rowNum = row.idx || i + 1;
+				openAndFocusRowField(frm, "pieces", row.name, "broken_reason");
+				if (window.frappe && typeof frappe.throw === "function") {
+					frappe.throw(__("Piece row {0}: breakage reason is required when broken quantity is greater than zero.", [rowNum]));
+				}
+				return false;
+			}
+		}
+		const remnants = frm.doc.actual_remnants || [];
+		for (let i = 0; i < remnants.length; i += 1) {
+			const row = remnants[i];
+			const status = String(row.recovery_status || "");
+			const needsReason =
+				status === "Damaged / Lost" ||
+				status === "Additional Recovery" ||
+				(status === "Modified" && (Math.abs(Number(row.area_diff_m2 || 0)) > 1e-4 || !row.planned_remnant_ref));
+			if (needsReason && !String(row.variance_reason || "").trim()) {
+				const rowNum = row.idx || i + 1;
+				openAndFocusRowField(frm, "actual_remnants", row.name, "variance_reason");
+				if (window.frappe && typeof frappe.throw === "function") {
+					frappe.throw(__("Actual Remnant row {0}: variance reason is required for {1} remnant.", [rowNum, status]));
+				}
+				return false;
+			}
+		}
+		return true;
+	}
+
 	function ensureSaved(frm, actionLabel) {
+		flushOpenExecutionInputs(frm);
 		if (frm.is_new() || frm.is_dirty()) {
 			frappe.msgprint({
 				title: __("Save Required"),
@@ -134,6 +480,17 @@
 			? `<span class="label label-success">${__("Balanced")}</span>`
 			: `<span class="label label-danger">${__("Unbalanced")}</span>`;
 
+		const projectedScrapHtml = summary.expected_posted_scrap_m2 !== undefined && summary.expected_posted_scrap_m2 !== null
+			? `<div style="padding:8px 10px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:6px;margin-bottom:10px;font-size:12px">
+				<strong>${__("Projected Scrap (Unposted)")}:</strong>
+				${fmtNum(summary.expected_posted_scrap_m2, 3)} m²
+				&nbsp;|&nbsp;
+				<strong>${__("Projected Rounding Variance")}:</strong>
+				${Number(summary.expected_rounding_diff_m2 || 0) >= 0 ? "+" : ""}${fmtNum(summary.expected_rounding_diff_m2, 6)} m²
+				<span class="text-muted"> — ${__("not posted until Repack #1 is submitted")}</span>
+			</div>`
+			: "";
+
 		return `
 			${scenarioAlert}
 			${blockers ? `<div class="alert alert-danger" style="font-size:12px"><ul style="margin:0;padding-left:18px">${blockers}</ul></div>` : ""}
@@ -155,6 +512,7 @@
 				<div><strong>${__("Irrecoverable Waste (m²)")}</strong><br>${fmtNum(summary.total_irrecoverable_waste_m2, 6)}</div>
 				<div><strong>${__("Reconciliation")}</strong><br>${balancedBadge}</div>
 			</div>
+			${projectedScrapHtml}
 			<h5>${__("Pieces")}</h5>
 			<table class="table table-bordered table-condensed" style="font-size:12px">
 				<thead><tr>
@@ -175,6 +533,7 @@
 	}
 
 	function syncFormAfterServerAction(frm, dlg, actionMessage, indicator = "green") {
+		flushOpenExecutionInputs(frm);
 		const isDirty = typeof frm.is_dirty === "function" ? frm.is_dirty() : false;
 		if (isDirty) {
 			if (dlg && typeof dlg.hide === "function") dlg.hide();
@@ -299,11 +658,14 @@
 
 	function openConfirmDialog(frm) {
 		if (!ensureSaved(frm, __("confirming cutting execution"))) return;
+		const reqSeq = (frm._gf_exec_summary_seq || 0) + 1;
+		frm._gf_exec_summary_seq = reqSeq;
 		frappe.call({
 			method: `${EXEC_API}.get_execution_summary`,
 			args: { cutting_job_name: frm.doc.name },
 			freeze: true,
 			callback({ message: summary }) {
+				if (frm._gf_exec_summary_seq !== reqSeq) return;
 				if (!summary) return;
 				const canConfirm = Boolean(summary.ok);
 				const fields = [{ fieldname: "summary_html", fieldtype: "HTML" }];
@@ -383,11 +745,14 @@
 	}
 
 	function openReviewDialog(frm) {
+		const reqSeq = (frm._gf_exec_summary_seq || 0) + 1;
+		frm._gf_exec_summary_seq = reqSeq;
 		frappe.call({
 			method: `${EXEC_API}.get_execution_summary`,
 			args: { cutting_job_name: frm.doc.name },
 			freeze: true,
 			callback({ message: summary }) {
+				if (frm._gf_exec_summary_seq !== reqSeq) return;
 				if (!summary) return;
 				const dlg = new frappe.ui.Dialog({
 					title: __("Execution Summary — {0} ({1})", [frm.doc.name, summary.execution_status]),
@@ -455,13 +820,82 @@
 		dlg.show();
 	}
 
-	function refreshLocalExecutionTotals(frm) {
+	function openCancelWithReasonDialog(frm) {
+		if (!frm || !frm.doc || frm.doc.docstatus !== 1) return;
+		const doctype = frm.doc.doctype || frm.doctype;
+		const name = frm.doc.name;
+		let inFlight = false;
+		const dlg = new frappe.ui.Dialog({
+			title: __("Cancel {0} — {1}", [doctype, name]),
+			fields: [
+				{
+					fieldname: "info_html",
+					fieldtype: "HTML",
+				},
+				{
+					fieldname: "reason",
+					fieldtype: "Small Text",
+					label: __("Cancellation Reason"),
+					reqd: 1,
+				},
+			],
+			primary_action_label: __("Cancel Document"),
+			primary_action(values) {
+				if (inFlight) return;
+				const reason = String((values && values.reason) || "").trim();
+				if (!reason) {
+					frappe.msgprint(__("A cancellation reason is required."));
+					return;
+				}
+				inFlight = true;
+				setDialogPrimaryDisabled(dlg, true);
+				frappe.call({
+					method: CANCEL_API,
+					args: {
+						doctype,
+						name,
+						reason,
+					},
+					freeze: true,
+					callback({ message: res }) {
+						if (res && res.ok) {
+							syncFormAfterServerAction(frm, dlg, res.message || __("Document cancelled."), "orange").finally(() => {
+								inFlight = false;
+							});
+						} else {
+							inFlight = false;
+							setDialogPrimaryDisabled(dlg, false);
+						}
+					},
+					error() {
+						inFlight = false;
+						setDialogPrimaryDisabled(dlg, false);
+					},
+				});
+			},
+		});
+		if (dlg.fields_dict && dlg.fields_dict.info_html && dlg.fields_dict.info_html.$wrapper) {
+			dlg.fields_dict.info_html.$wrapper.html(
+				`<p class="text-muted" style="font-size:12px">${__(
+					"Cancels only {0} {1} using standard ERPNext ledger reversal and dependency checks. Upstream Sales Orders remain submitted.",
+					[esc(doctype), esc(name)]
+				)}</p>`
+			);
+		}
+		dlg.show();
+	}
+
+	function refreshLocalExecutionTotals(frm, _cdt, _cdn) {
+		flushOpenExecutionInputs(frm);
 		let totalPlanned = 0;
 		let totalAccepted = 0;
 		let totalBroken = 0;
 		let totalRemaining = 0;
 		let totalUnaccounted = 0;
-		(frm.doc.pieces || []).forEach((row) => {
+		const pieces = frm.doc.pieces || [];
+		const grid = getGridForTable(frm, "pieces");
+
+		pieces.forEach((row) => {
 			const assigned = isMissingQty(row.qty_assigned) ? Number(row.qty_required || 0) : Number(row.qty_assigned || 0);
 			const planned = !isMissingQty(row.qty_planned) && Number(row.qty_planned) > 0 ? Number(row.qty_planned) : assigned;
 			const accepted = isMissingQty(row.qty_cut) ? 0 : Number(row.qty_cut || 0);
@@ -475,6 +909,17 @@
 			totalBroken += broken;
 			totalRemaining += remaining;
 			totalUnaccounted += unaccounted;
+
+			// Refresh ONLY derived numeric cells on the child row — NEVER call frm.refresh_field("pieces"),
+			// because Frappe Grid.refresh() calls layout.refresh(doc) and wipes uncommitted textarea text!
+			if (grid && row.name) {
+				const gridRow = getGridRowByName(grid, row.name);
+				if (gridRow && typeof gridRow.refresh_field === "function") {
+					gridRow.refresh_field("qty_remaining");
+					gridRow.refresh_field("qty_unaccounted");
+				}
+				syncRowDynamicMandatory(frm, "pieces", "Cutting Job Piece", row.name);
+			}
 		});
 		frm.doc.total_planned_qty = totalPlanned;
 		frm.doc.total_actual_cut_qty = totalAccepted;
@@ -482,9 +927,35 @@
 		frm.doc.total_remaining_qty = totalRemaining;
 		frm.doc.total_unaccounted_qty = totalUnaccounted;
 		if (typeof frm.refresh_field === "function") {
-			frm.refresh_field("pieces");
 			["total_planned_qty", "total_actual_cut_qty", "total_broken_qty", "total_remaining_qty", "total_unaccounted_qty"].forEach(
 				(f) => frm.refresh_field(f)
+			);
+		}
+	}
+
+	function syncScrapPostingPresentation(frm) {
+		if (!frm || !frm.doc || typeof frm.set_df_property !== "function") return;
+		const status = String(frm.doc.status || "");
+		const isPosted =
+			frm.doc.docstatus === 1 &&
+			Boolean(frm.doc.linked_stock_entry) &&
+			["Cut Stock Posted", "Processing Started", "Completed"].includes(status);
+		if (isPosted) {
+			frm.set_df_property("posted_scrap_area_m2", "description", __("Posted from submitted Repack #1."));
+			frm.set_df_property("area_reconciliation_diff_m2", "description", __("Exact physical waste minus submitted posted scrap."));
+		} else {
+			const calcWaste = Number(frm.doc.total_irrecoverable_waste_m2 || frm.doc.calculated_waste_area_m2 || 0);
+			const projected = calcWaste > 0 ? calcWaste.toFixed(3) : "0.000";
+			const label = frm.doc.linked_stock_entry ? __("Unposted — Repack #1 is Draft or Cancelled.") : __("Unposted — awaiting Repack #1 submission.");
+			frm.set_df_property(
+				"posted_scrap_area_m2",
+				"description",
+				__("{0} Projected 3-decimal scrap: {1} m².", [label, projected])
+			);
+			frm.set_df_property(
+				"area_reconciliation_diff_m2",
+				"description",
+				__("Unavailable until Repack #1 is submitted.")
 			);
 		}
 	}
@@ -503,6 +974,8 @@
 		const group = __("Execution");
 		clearExecutionButtons(frm, group);
 		applyReadOnlyLocks(frm);
+		syncScrapPostingPresentation(frm);
+		bindFormPersistenceGuards(frm);
 
 		const trackBtn = (label, fn) => {
 			frm.add_custom_button(label, fn, group);
@@ -538,6 +1011,15 @@
 		openConfirmDialog,
 		openReviewDialog,
 		openReopenDialog,
+		openCancelWithReasonDialog,
 		refreshLocalExecutionTotals,
+		commitControlValueToModel,
+		flushOpenExecutionInputs,
+		syncRowDynamicMandatory,
+		bindGridRowTextSync,
+		bindFormPersistenceGuards,
+		openAndFocusRowField,
+		validateExecutionReasonsBeforeSave,
+		syncScrapPostingPresentation,
 	};
 })();
