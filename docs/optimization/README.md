@@ -18,6 +18,7 @@ This directory documents Milestone **OPT-1**: the configurable optimization prov
 12. [12_opt2_3_reconciliation_print_and_ux_hotfixes.md](./12_opt2_3_reconciliation_print_and_ux_hotfixes.md) — OPT-2.3 Apply Plan manual source reconciliation, demand-only drafts & explicit zeros, Clear restoration, Print Format sync & stale-preview guard, Layout Visualizer zoom/cut clarity, remnant suitability, `I02`/`B09` findings, and targeted browser retest plan.
 13. [13_opt2_5_actual_cutting_execution.md](./13_opt2_5_actual_cutting_execution.md) — OPT-2.5 Actual Cutting Execution, breakage, remnant recovery, per-sheet material reconciliation, cross-job demand release with concurrency locking, Repack #1 confirmed execution gate, Scenario A/B total-loss handling, legacy migration, and UAT checklist.
 14. [14_opt2_5_1_hotfix_and_uat_readiness.md](./14_opt2_5_1_hotfix_and_uat_readiness.md) — OPT-2.5.1 final hotfix root causes, fixes, verification & targeted Sol UAT checklist (`OPT25-LIVE-001`, `OPT25-LIVE-002`, Clear Plan area refresh/restoration, Sales Order duplication hygiene).
+15. [15_opt2_5_2_live_uat_remediation.md](./15_opt2_5_2_live_uat_remediation.md) — OPT-2.5.2 breakage/remnant reason persistence (`OPT251-LIVE-003`), dependency-ordered cancellation & real Frappe link graph (`OPT251-LIVE-004`), draft vs posted scrap accuracy (`OPT251-LIVE-005`), processing eligibility hardening, breakage/replacement reconciliation, feature-branch deployment & Sol post-deployment UAT checklist.
 
 ## Reproduce the Environment, Tests, and Proof of Concept
 
