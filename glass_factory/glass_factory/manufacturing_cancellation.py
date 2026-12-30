@@ -141,11 +141,31 @@ def cancel_all_linked_docs(
 
 	parsed_docs = frappe.parse_json(docs) if docs is not None else None
 	if isinstance(parsed_docs, list):
-		protected = [
-			entry
-			for entry in parsed_docs
-			if isinstance(entry, dict) and entry.get("doctype") in scoped and entry.get("doctype") != "Serial and Batch Bundle"
-		]
+		protected = []
+		for entry in parsed_docs:
+			if not isinstance(entry, dict):
+				continue
+			e_dt = entry.get("doctype")
+			e_name = entry.get("name")
+			if e_dt in scoped and e_dt != "Serial and Batch Bundle":
+				protected.append(entry)
+			elif (
+				e_dt == "Stock Entry"
+				and e_name
+				and not (root_doctype == "Stock Entry" and e_name == root_name)
+			):
+				se_row = frappe.db.get_value(
+					"Stock Entry",
+					e_name,
+					["gf_created_by_glass_factory", "gf_glass_stock_flow"],
+					as_dict=True,
+				)
+				if (
+					se_row
+					and cint(se_row.get("gf_created_by_glass_factory"))
+					and se_row.get("gf_glass_stock_flow") in (CUTTING_FLOW, PROCESSING_FLOW)
+				):
+					protected.append(entry)
 		if protected:
 			labels = sorted({f"{e.get('doctype')} {e.get('name')}" for e in protected})
 			frappe.throw(
