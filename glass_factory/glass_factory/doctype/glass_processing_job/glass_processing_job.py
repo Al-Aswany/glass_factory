@@ -107,13 +107,26 @@ class GlassProcessingJob(Document):
 				op.status = "Pending"
 
 	def before_cancel(self):
+		lock_job("Glass Processing Job", self.name)
+		if self.cutting_job and frappe.db.exists("Cutting Job", self.cutting_job):
+			lock_job("Cutting Job", self.cutting_job)
 		assert_job_cancel_allowed(self)
-		# Cutting Job retains linked_processing_job for audit; after downstream checks pass,
-		# allow cancellation without triggering a mutual LinkExistsError deadlock.
-		self.flags.ignore_links = True
 
 	def on_cancel(self):
+		from glass_factory.glass_factory.manufacturing_cancellation import (
+			record_cancellation_audit,
+			release_processing_job_references_on_cancel,
+		)
+
+		self.ignore_linked_doctypes = ("Cutting Job", "Stock Entry")
 		self.db_set("status", "Cancelled")
+		release_processing_job_references_on_cancel(self)
+		record_cancellation_audit(
+			self,
+			parent_doctype="Cutting Job" if self.cutting_job else None,
+			parent_name=self.cutting_job,
+			reason=getattr(frappe.flags, "gf_cancel_reason", None),
+		)
 
 	@frappe.whitelist()
 	def create_repack_stock_entry(self):

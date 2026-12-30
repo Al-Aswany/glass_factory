@@ -185,13 +185,22 @@ class CuttingJob(Document):
 		validate_cutting_job_opt2_integrity(self, for_handoff=False)
 
 	def before_cancel(self):
+		lock_job("Cutting Job", self.name)
+		so_items = [row.sales_order_item for row in self.get("pieces") or [] if row.get("sales_order_item")]
+		if so_items:
+			lock_sales_order_items(so_items)
 		assert_job_cancel_allowed(self)
-		# Cancelled Processing Job / Stock Entry keep their audit back-links; after downstream
-		# checks pass, allow cancelling Cutting Job cleanly.
-		self.flags.ignore_links = True
 
 	def on_cancel(self):
+		from glass_factory.glass_factory.manufacturing_cancellation import (
+			record_cancellation_audit,
+			release_cutting_job_references_on_cancel,
+		)
+
+		self.ignore_linked_doctypes = ("Glass Payment Override", "Stock Entry", "Glass Processing Job")
 		self.db_set("status", "Cancelled")
+		release_cutting_job_references_on_cancel(self)
+		record_cancellation_audit(self, reason=getattr(frappe.flags, "gf_cancel_reason", None))
 
 	def _sync_area_reconciliation(self):
 		if not self.get("source_sheets") and not self.get("pieces"):

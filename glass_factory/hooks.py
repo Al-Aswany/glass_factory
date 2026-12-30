@@ -291,9 +291,10 @@ extend_doctype_class = {
 # Overriding Methods
 # ------------------------------
 #
-# override_whitelisted_methods = {
-# 	"frappe.desk.doctype.event.event.get_events": "glass_factory.event.get_events"
-# }
+override_whitelisted_methods = {
+	"frappe.desk.form.linked_with.get_submitted_linked_docs": "glass_factory.glass_factory.manufacturing_cancellation.get_submitted_linked_docs",
+	"frappe.desk.form.linked_with.cancel_all_linked_docs": "glass_factory.glass_factory.manufacturing_cancellation.cancel_all_linked_docs",
+}
 #
 # each overriding function accepts a `data` argument;
 # generated from the base implementation of the doctype dashboard,

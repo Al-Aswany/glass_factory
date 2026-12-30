@@ -335,41 +335,117 @@ def mark_posted_after_submit(job, stock_entry_name: str) -> None:
 	sync_parent_job_on_stock_entry_submit(stock_entry)
 
 
-def non_cancelled_processing_jobs(cutting_job: str) -> list[str]:
-	return frappe.get_all(
-		"Glass Processing Job",
-		filters={"cutting_job": cutting_job, "docstatus": ["!=", 2]},
-		pluck="name",
+def non_cancelled_processing_jobs(cutting_job: str, *, include_empty_legacy_drafts: bool = False) -> list[str]:
+	if include_empty_legacy_drafts:
+		return frappe.get_all(
+			"Glass Processing Job",
+			filters={"cutting_job": cutting_job, "docstatus": ["!=", 2]},
+			pluck="name",
+		)
+	from glass_factory.glass_factory.manufacturing_cancellation import classify_linked_processing_jobs
+
+	active, _empty_drafts = classify_linked_processing_jobs(cutting_job)
+	return active
+
+
+def assert_cutting_movement_can_cancel(cutting_job: str, *, stock_entry=None) -> None:
+	from glass_factory.glass_factory.manufacturing_cancellation import (
+		find_remnant_downstream_dependencies,
+		format_visible_documents,
 	)
 
-
-def assert_cutting_movement_can_cancel(cutting_job: str) -> None:
 	processing_jobs = non_cancelled_processing_jobs(cutting_job)
 	if processing_jobs:
 		frappe.throw(
 			_("Cancel or delete Glass Processing Job {0} before cancelling the cutting stock movement.").format(
-				", ".join(processing_jobs)
+				format_visible_documents("Glass Processing Job", processing_jobs)
 			)
 		)
 	processing_stock = submitted_movements(flow=PROCESSING_FLOW, cutting_job=cutting_job)
 	if processing_stock:
 		frappe.throw(
 			_("Cancel submitted processing movement {0} before cancelling the cutting stock movement.").format(
-				", ".join(processing_stock)
+				format_visible_documents("Stock Entry", processing_stock)
 			)
 		)
+	if stock_entry is not None:
+		downstream_blockers = find_remnant_downstream_dependencies(cutting_job, stock_entry)
+		if downstream_blockers:
+			frappe.throw(
+				_("Cannot cancel cutting stock movement {0}: {1}").format(
+					stock_entry.name, " | ".join(downstream_blockers)
+				)
+			)
 
 
-def assert_processing_movement_can_cancel(processing_job) -> None:
-	for sales_order_item in sales_order_items_for_job(processing_job):
-		delivered = flt(frappe.db.get_value("Sales Order Item", sales_order_item, "delivered_qty"))
-		if delivered > 0:
+def assert_processing_movement_can_cancel(processing_job, *, stock_entry=None) -> None:
+	from glass_factory.glass_factory.manufacturing_cancellation import (
+		find_finished_goods_downstream_dependencies,
+		format_visible_documents,
+	)
+
+	if stock_entry is not None:
+		downstream_blockers = find_finished_goods_downstream_dependencies(
+			stock_entry,
+			processing_job=processing_job,
+		)
+		if downstream_blockers:
+			frappe.throw(" | ".join(downstream_blockers))
+		return
+
+	if processing_job.get("name"):
+		dn_rows = frappe.db.sql(
+			"""
+			SELECT DISTINCT dn.name
+			FROM `tabDelivery Note Item` dni
+			INNER JOIN `tabDelivery Note` dn ON dn.name = dni.parent
+			WHERE dni.gf_processing_job = %s AND dn.docstatus = 1
+			""",
+			(processing_job.name,),
+			as_dict=True,
+		)
+		if dn_rows:
 			frappe.throw(
 				_(
-					"Sales Order Item {0} has delivered quantity {1}. "
-					"Cancel that delivery before cancelling the final stock movement."
-				).format(sales_order_item, delivered)
+					"Glass Processing Job {0} is referenced by submitted Delivery Note {1}. "
+					"Cancel that delivery before cancelling the Processing Job."
+				).format(
+					processing_job.name,
+					format_visible_documents("Delivery Note", [r["name"] for r in dn_rows]),
+				)
 			)
+
+	so_items = sales_order_items_for_job(processing_job)
+	if not so_items:
+		return
+	active_repack2 = submitted_movements(flow=PROCESSING_FLOW, processing_job=processing_job.get("name"))
+	if active_repack2:
+		from glass_factory.glass_factory.selling_uom import delivered_pieces
+
+		for sales_order_item in so_items:
+			delivered = flt(delivered_pieces(sales_order_item))
+			remaining_processed = flt(
+				output_qty_for_sales_order_items(
+					PROCESSING_FLOW,
+					[sales_order_item],
+					exclude_stock_entry=active_repack2[0],
+				).get(sales_order_item, 0.0)
+			)
+			if delivered > 0 and delivered > remaining_processed + 1e-6:
+				frappe.throw(
+					_(
+						"Sales Order Item {0} has delivered quantity {1}. "
+						"Cancel that delivery before cancelling the final stock movement."
+					).format(sales_order_item, delivered)
+				)
+
+
+def _extend_ignore_linked_doctypes(doc, additions: tuple[str, ...]) -> None:
+	existing = list(doc.get("ignore_linked_doctypes") or [])
+	for dt in additions:
+		if dt not in existing:
+			existing.append(dt)
+	doc.ignore_linked_doctypes = tuple(existing)
 
 
 def before_cancel_stock_entry(stock_entry) -> None:
@@ -377,13 +453,21 @@ def before_cancel_stock_entry(stock_entry) -> None:
 		return
 	flow = stock_entry.get("gf_glass_stock_flow")
 	if flow == CUTTING_FLOW and stock_entry.get("gf_cutting_job"):
-		assert_cutting_movement_can_cancel(stock_entry.gf_cutting_job)
+		if frappe.db.exists("Cutting Job", stock_entry.gf_cutting_job):
+			lock_job("Cutting Job", stock_entry.gf_cutting_job)
+		assert_movement_belongs(stock_entry, flow=CUTTING_FLOW, cutting_job=stock_entry.gf_cutting_job)
+		assert_cutting_movement_can_cancel(stock_entry.gf_cutting_job, stock_entry=stock_entry)
 	elif flow == PROCESSING_FLOW and stock_entry.get("gf_processing_job"):
+		if frappe.db.exists("Glass Processing Job", stock_entry.gf_processing_job):
+			lock_job("Glass Processing Job", stock_entry.gf_processing_job)
 		job = frappe.get_doc("Glass Processing Job", stock_entry.gf_processing_job)
-		assert_processing_movement_can_cancel(job)
-	# The job keeps its link until an explicit recovery. That link must not block cancellation
-	# after the downstream checks above have passed.
-	stock_entry.flags.ignore_links = True
+		assert_movement_belongs(
+			stock_entry,
+			flow=PROCESSING_FLOW,
+			cutting_job=job.cutting_job,
+			processing_job=job.name,
+		)
+		assert_processing_movement_can_cancel(job, stock_entry=stock_entry)
 
 
 def on_cancel_stock_entry(stock_entry) -> None:
@@ -397,54 +481,109 @@ def on_cancel_stock_entry(stock_entry) -> None:
 		return
 	syncing.add(stock_entry.name)
 	try:
+		from glass_factory.glass_factory.cutting_area import sync_cutting_job_posted_scrap
+		from glass_factory.glass_factory.manufacturing_cancellation import record_cancellation_audit
+
 		flow = stock_entry.get("gf_glass_stock_flow")
+		reason = getattr(frappe.flags, "gf_cancel_reason", None)
 		if flow == CUTTING_FLOW and stock_entry.get("gf_cutting_job"):
+			# Narrowly allow Cutting Job to retain its historical link for audit & recovery.
+			_extend_ignore_linked_doctypes(stock_entry, ("Cutting Job",))
 			if not frappe.db.exists("Cutting Job", stock_entry.gf_cutting_job):
 				return
 			job = frappe.get_doc("Cutting Job", stock_entry.gf_cutting_job)
 			sync_sales_order_quantities(job, flow=CUTTING_FLOW, exclude_stock_entry=stock_entry.name)
+			sync_cutting_job_posted_scrap(job, exclude_stock_entry=stock_entry.name)
 			if (
 				cint(job.docstatus) == 1
-				and job.status in ("Cut Stock Posted", "Processing Started")
+				and job.status in ("Cut Stock Posted", "Processing Started", "Completed")
 				and not submitted_movements(flow=CUTTING_FLOW, cutting_job=job.name)
 			):
 				job.db_set("status", "Ready for Cutting")
+			record_cancellation_audit(
+				stock_entry,
+				parent_doctype="Cutting Job",
+				parent_name=job.name,
+				reason=reason,
+			)
 		elif flow == PROCESSING_FLOW and stock_entry.get("gf_processing_job"):
+			# Narrowly allow Glass Processing Job to retain its historical link for audit & recovery.
+			_extend_ignore_linked_doctypes(stock_entry, ("Glass Processing Job",))
 			if not frappe.db.exists("Glass Processing Job", stock_entry.gf_processing_job):
 				return
 			job = frappe.get_doc("Glass Processing Job", stock_entry.gf_processing_job)
 			sync_sales_order_quantities(job, flow=PROCESSING_FLOW, exclude_stock_entry=stock_entry.name)
 			if (
 				cint(job.docstatus) == 1
-				and job.status == "Final Stock Posted"
+				and job.status in ("Final Stock Posted", "Completed")
 				and not submitted_movements(flow=PROCESSING_FLOW, processing_job=job.name)
 			):
 				job.db_set("status", "Processing In Progress")
+			record_cancellation_audit(
+				stock_entry,
+				parent_doctype="Glass Processing Job",
+				parent_name=job.name,
+				reason=reason,
+			)
 	finally:
 		syncing.discard(stock_entry.name)
 
 
 def assert_job_cancel_allowed(job) -> None:
+	from glass_factory.glass_factory.manufacturing_cancellation import format_visible_documents
+
 	if job.doctype == "Cutting Job":
 		movements = submitted_movements(flow=CUTTING_FLOW, cutting_job=job.name)
 		if movements:
 			frappe.throw(
 				_("Cancel submitted cutting movement {0} before cancelling Cutting Job {1}.").format(
-					", ".join(movements), job.name
+					format_visible_documents("Stock Entry", movements), job.name
+				)
+			)
+		draft_movements = frappe.get_all(
+			"Stock Entry",
+			filters={
+				"docstatus": 0,
+				"gf_created_by_glass_factory": 1,
+				"gf_glass_stock_flow": CUTTING_FLOW,
+				"gf_cutting_job": job.name,
+			},
+			pluck="name",
+		)
+		if draft_movements:
+			frappe.throw(
+				_("Delete draft cutting movement {0} before cancelling Cutting Job {1}.").format(
+					format_visible_documents("Stock Entry", draft_movements), job.name
 				)
 			)
 		processing_stock = submitted_movements(flow=PROCESSING_FLOW, cutting_job=job.name)
 		if processing_stock:
 			frappe.throw(
 				_("Cancel submitted processing movement {0} before cancelling Cutting Job {1}.").format(
-					", ".join(processing_stock), job.name
+					format_visible_documents("Stock Entry", processing_stock), job.name
 				)
 			)
 		processing_jobs = non_cancelled_processing_jobs(job.name)
 		if processing_jobs:
 			frappe.throw(
 				_("Cancel or delete Glass Processing Job {0} before cancelling Cutting Job {1}.").format(
-					", ".join(processing_jobs), job.name
+					format_visible_documents("Glass Processing Job", processing_jobs), job.name
+				)
+			)
+		dn_rows = frappe.db.sql(
+			"""
+			SELECT DISTINCT dn.name
+			FROM `tabDelivery Note Item` dni
+			INNER JOIN `tabDelivery Note` dn ON dn.name = dni.parent
+			WHERE dni.gf_cutting_job = %s AND dn.docstatus = 1
+			""",
+			(job.name,),
+			as_dict=True,
+		)
+		if dn_rows:
+			frappe.throw(
+				_("Cancel submitted Delivery Note {0} before cancelling Cutting Job {1}.").format(
+					format_visible_documents("Delivery Note", [r["name"] for r in dn_rows]), job.name
 				)
 			)
 	elif job.doctype == "Glass Processing Job":
@@ -452,7 +591,23 @@ def assert_job_cancel_allowed(job) -> None:
 		if movements:
 			frappe.throw(
 				_("Cancel submitted processing movement {0} before cancelling Glass Processing Job {1}.").format(
-					", ".join(movements), job.name
+					format_visible_documents("Stock Entry", movements), job.name
+				)
+			)
+		draft_movements = frappe.get_all(
+			"Stock Entry",
+			filters={
+				"docstatus": 0,
+				"gf_created_by_glass_factory": 1,
+				"gf_glass_stock_flow": PROCESSING_FLOW,
+				"gf_processing_job": job.name,
+			},
+			pluck="name",
+		)
+		if draft_movements:
+			frappe.throw(
+				_("Delete draft processing movement {0} before cancelling Glass Processing Job {1}.").format(
+					format_visible_documents("Stock Entry", draft_movements), job.name
 				)
 			)
 		assert_processing_movement_can_cancel(job)
