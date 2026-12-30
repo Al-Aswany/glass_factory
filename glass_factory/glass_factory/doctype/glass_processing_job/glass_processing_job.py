@@ -23,6 +23,7 @@ from glass_factory.glass_factory.stock_movements import (
 	lock_job,
 	mark_posted_after_submit,
 	output_qty_by_sales_order_item,
+	submitted_movements,
 )
 from glass_factory.glass_factory.stock_posting import build_processing_repack
 
@@ -43,6 +44,12 @@ class GlassProcessingJob(Document):
 	def validate(self):
 		self._validate_company_consistency()
 		self._validate_inputs_outputs()
+
+	def before_submit(self):
+		if not (self.get("inputs") or []):
+			frappe.throw("Add at least one Cut WIP input row before submitting the Glass Processing Job.")
+		if not (self.get("outputs") or []):
+			frappe.throw("Add at least one Final output row before submitting the Glass Processing Job.")
 
 	def _validate_company_consistency(self):
 		expected_company = None
@@ -269,6 +276,13 @@ class GlassProcessingJob(Document):
 				frappe.throw(
 					f"Cutting Job {self.cutting_job} must be submitted before creating or saving a Glass Processing Job."
 				)
+			repack1_movements = submitted_movements(flow=CUTTING_FLOW, cutting_job=self.cutting_job)
+			if not repack1_movements:
+				frappe.throw(
+					f"Cannot save Glass Processing Job linked to Cutting Job {self.cutting_job}: "
+					"submit the cutting stock movement (Repack #1) posting eligible Cut WIP first. "
+					"There is no submitted cutting stock movement yet."
+				)
 			accepted_map = accepted_cut_wip_qty_by_so_item(cj)
 			other_alloc_map = allocated_processing_qty_by_so_item(
 				self.cutting_job,
@@ -279,6 +293,31 @@ class GlassProcessingJob(Document):
 				cutting_job=self.cutting_job,
 				job=cj,
 			)
+			eligible_by_soi: dict[str, float] = {}
+			for soi in set(accepted_map) | set(posted_map):
+				if not soi:
+					continue
+				eligible_by_soi[soi] = min(flt(accepted_map.get(soi, 0.0)), flt(posted_map.get(soi, 0.0)))
+			total_eligible = sum(eligible_by_soi.values())
+			if total_eligible <= 1e-6:
+				frappe.throw(
+					f"Cannot save Glass Processing Job linked to Cutting Job {self.cutting_job}: "
+					"Cutting Job has zero eligible posted Cut WIP pieces."
+				)
+			remaining_total = sum(
+				max(0.0, flt(qty) - flt(other_alloc_map.get(soi, 0.0)))
+				for soi, qty in eligible_by_soi.items()
+			)
+			if remaining_total <= 1e-6:
+				frappe.throw(
+					f"Cannot save Glass Processing Job linked to Cutting Job {self.cutting_job}: "
+					"all eligible posted Cut WIP pieces are already allocated to existing Processing Jobs."
+				)
+			if not (self.get("inputs") or []):
+				frappe.throw(
+					f"Cannot save an empty Glass Processing Job linked to Cutting Job {self.cutting_job}: "
+					"add at least one eligible Cut WIP input row or use Start Processing after Repack #1 is submitted."
+				)
 			for so_item, cur_qty in input_by_so_item.items():
 				if not so_item:
 					continue
@@ -361,3 +400,69 @@ def _operation_label(operation_row) -> str:
 			return label
 		operation = getattr(operation_row, "operation", None)
 	return OPERATION_LABELS.get(operation, operation or "Operation")
+
+
+@frappe.whitelist()
+def resolve_empty_legacy_processing_draft(
+	processing_job_name: str,
+	action: str = "unlink",
+	reason: str | None = None,
+) -> dict:
+	"""Authorized resolution path for an empty historical draft Processing Job.
+
+	Supports ``action='unlink'`` (clears ``cutting_job`` so the draft remains as an
+	unlinked historical record) or ``action='delete'`` (deletes the empty draft).
+	Never affects populated, linked-stock, or submitted Processing Jobs.
+	"""
+	from frappe.utils import now_datetime
+
+	from glass_factory.glass_factory.manufacturing_cancellation import is_empty_legacy_processing_draft
+
+	if action not in ("unlink", "delete"):
+		frappe.throw("Resolution action must be 'unlink' or 'delete'.")
+	if not frappe.db.exists("Glass Processing Job", processing_job_name):
+		frappe.throw(f"Glass Processing Job {processing_job_name} was not found.")
+	if not is_empty_legacy_processing_draft(processing_job_name):
+		frappe.throw(
+			f"Glass Processing Job {processing_job_name} is not an empty legacy draft "
+			"(it has inputs, outputs, operations, a stock entry, or is not in Draft status)."
+		)
+
+	doc = frappe.get_doc("Glass Processing Job", processing_job_name)
+	prev_cj = doc.cutting_job
+	user = frappe.session.user or "Administrator"
+	ts = str(now_datetime())
+	clean_reason = str(reason or "").strip()
+	audit_msg = f"[Empty Legacy Draft Resolved: {action}] {doc.name}"
+	if prev_cj:
+		audit_msg += f" (previously linked to Cutting Job {prev_cj})"
+	audit_msg += f" by {user} at {ts}."
+	if clean_reason:
+		audit_msg += f" Reason: {clean_reason}"
+
+	if action == "unlink":
+		require_doc_permission(doc, "write")
+		doc.cutting_job = None
+		doc.save(ignore_permissions=True)
+		doc.add_comment("Info", audit_msg)
+		if prev_cj and frappe.db.exists("Cutting Job", prev_cj):
+			frappe.get_doc("Cutting Job", prev_cj).add_comment("Info", audit_msg)
+		return {
+			"ok": True,
+			"action": "unlink",
+			"processing_job": doc.name,
+			"previous_cutting_job": prev_cj,
+			"message": f"Empty legacy draft {doc.name} unlinked from {prev_cj or 'Cutting Job'}.",
+		}
+
+	require_doc_permission(doc, "delete")
+	if prev_cj and frappe.db.exists("Cutting Job", prev_cj):
+		frappe.get_doc("Cutting Job", prev_cj).add_comment("Info", audit_msg)
+	frappe.delete_doc("Glass Processing Job", doc.name)
+	return {
+		"ok": True,
+		"action": "delete",
+		"processing_job": processing_job_name,
+		"previous_cutting_job": prev_cj,
+		"message": f"Empty legacy draft {processing_job_name} deleted.",
+	}
