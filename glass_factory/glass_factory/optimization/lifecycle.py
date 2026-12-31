@@ -1982,6 +1982,20 @@ def clear_plan_from_job_object(cutting_job: Any) -> ClearPreview:
 			if pkey in qty_snap and _to_float(_get(piece, "qty_cut")) <= 0:
 				_set(piece, "qty_assigned", _to_float(qty_snap[pkey]))
 
+	# Clear only plan-derived read-only quantities on unstarted rows while retaining qty_assigned
+	# so re-optimization stays possible AND draft zero-assignment release saves cleanly.
+	for piece in _get(cutting_job, "pieces") or []:
+		if _to_float(_get(piece, "qty_cut")) <= 0 and _to_float(_get(piece, "qty_broken")) <= 0:
+			raw_assigned = _get(piece, "qty_assigned")
+			assigned = (
+				_to_float(_get(piece, "qty_required"))
+				if raw_assigned is None or (isinstance(raw_assigned, str) and not raw_assigned.strip())
+				else _to_float(raw_assigned)
+			)
+			_set(piece, "qty_planned", 0.0)
+			_set(piece, "qty_remaining", assigned)
+			_set(piece, "qty_unaccounted", 0.0)
+
 	_set(cutting_job, "gf_reconciled_sources_snapshot_json", "")
 	_set(cutting_job, "optimization_waste_area_m2", 0.0)
 	_set(cutting_job, "optimization_status", "Not Exported")

@@ -31,11 +31,7 @@
 		"section_cop",
 	];
 
-	const RAW_DETAIL_COLLAPSE_SECTIONS = [
-		"section_pieces",
-		"section_source_sheets",
-		"section_area_reconciliation",
-	];
+	const AREA_UOM_ALIASES = new Set(["square meter", "sq m", "sqm", "m2", "m²"]);
 
 	const REMNANT_STATUS_LABELS = {
 		Pending: "Pending",
@@ -141,6 +137,14 @@
 			.gf-ux-so-hint {
 				border: 1px solid #bfdbfe; background: #eff6ff; border-radius: 6px;
 				padding: 8px 12px; margin: 6px 0 10px; font-size: 12px; color: #1e3a8a;
+			}
+			.gf-ux-so-row-hint {
+				display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px;
+				font-size: 10px; font-weight: 600; background: #dbeafe; color: #1e40af;
+				border: 1px solid #bfdbfe; white-space: nowrap; vertical-align: middle;
+			}
+			.gf-ux-workspace-error {
+				border-color: #fca5a5; background: #fef2f2; color: #7f1d1d;
 			}
 			@media (max-width: 768px) {
 				.gf-ux-primary-card { flex-direction: column; align-items: stretch; }
@@ -522,22 +526,54 @@
 		}
 	}
 
-	function collapseSectionIfExists(frm, fieldname) {
-		const f = frm && frm.fields_dict && frm.fields_dict[fieldname];
-		if (!f) return;
-		if (typeof f.collapse === "function") {
-			f.collapse(true);
-		} else if (f.wrapper && typeof f.wrapper.classList === "object") {
-			f.wrapper.classList.add("collapsed");
+	function hasCssClass(el, cls) {
+		if (!el) return false;
+		const domEl = el[0] || el;
+		if (domEl && domEl.classList && typeof domEl.classList.contains === "function") {
+			return Boolean(domEl.classList.contains(cls));
 		}
+		if (typeof el.hasClass === "function") {
+			return Boolean(el.hasClass(cls));
+		}
+		return false;
 	}
 
-	function collapseAdvancedSections(frm, ctx) {
+	function collapseSectionIfExists(frm, fieldname) {
+		const f = frm && frm.fields_dict && frm.fields_dict[fieldname];
+		if (!f || !f.df || !f.df.collapsible) return false;
+		if (!f.head || !f.body || typeof f.collapse !== "function") return false;
+		if (!hasCssClass(f.head, "collapsible")) return false;
+		if (f.expanded_by_user) return false;
+		if (typeof f.has_missing_mandatory === "function" && f.has_missing_mandatory()) return false;
+		f.collapse(true);
+		return true;
+	}
+
+	function collapseAdvancedSections(frm) {
 		if (!frm || !frm.doc) return;
 		ADVANCED_COLLAPSE_SECTIONS.forEach((fn) => collapseSectionIfExists(frm, fn));
-		if (ctx && ctx.pieces && ctx.pieces.length > 0 && ctx.sources && ctx.sources.length > 0) {
-			RAW_DETAIL_COLLAPSE_SECTIONS.forEach((fn) => collapseSectionIfExists(frm, fn));
+	}
+
+	function syncSubmitButtonProminence(frm) {
+		if (!frm || !frm.doc || frm.doc.docstatus !== 0) return false;
+		if (typeof frm.is_new === "function" && frm.is_new()) return false;
+		if (typeof frm.is_dirty === "function" && frm.is_dirty()) return false;
+		if (String(frm.doc.execution_status || "") === "Confirmed") return false;
+		const page = frm.page;
+		if (!page || typeof page.clear_primary_action !== "function") return false;
+		const toolbarStatus = frm.toolbar && frm.toolbar.current_status;
+		let btnLabel = "";
+		if (page.btn_primary && typeof page.btn_primary.attr === "function") {
+			btnLabel = String(page.btn_primary.attr("data-label") || "");
 		}
+		if (toolbarStatus === "Submit" || btnLabel === "Submit") {
+			page.clear_primary_action();
+			if (frm.toolbar && frm.toolbar.current_status === "Submit") {
+				frm.toolbar.current_status = null;
+			}
+			return true;
+		}
+		return false;
 	}
 
 	function buildWorkspaceHtml(ctx, snap) {
@@ -600,7 +636,7 @@
 					<span class="gf-ux-badge ${getBadgeTone("stock", st.stock)}">${__("Stock")}: ${esc(st.stock || "Not Posted")}</span>
 				</div>
 				<div style="display:flex;gap:6px;flex-wrap:wrap">
-					${ctx.capabilities && ctx.capabilities.can_record_execution && ctx.states.document === "Draft" && ctx.sources && ctx.sources.length && ctx.pieces && ctx.pieces.length && ctx.states.execution !== "Confirmed" && ctx.states.execution !== "Legacy"
+					${ctx.capabilities && ctx.capabilities.can_record_execution && ctx.states.document === "Draft" && ctx.sources && ctx.sources.length && ctx.pieces && ctx.pieces.length && ctx.states.execution !== "Confirmed" && ctx.states.execution !== "Legacy" && pa.key !== "record_results" && pa.key !== "review_and_confirm"
 						? `<button type="button" class="btn btn-default btn-xs gf-ux-btn" data-gf-ux-action="open_results_secondary">${__("Record Cutting Results")}</button>`
 						: ""}
 					${ctx.linked_stock_entry_readable && ctx.linked_stock_entry
@@ -722,32 +758,176 @@
 		}
 	}
 
+	function unwrapEl(obj) {
+		if (!obj) return null;
+		return obj[0] || obj;
+	}
+
+	function revealDashboardParent(dashboard, rootEl) {
+		if (dashboard && typeof dashboard.show === "function") {
+			dashboard.show();
+		}
+		if (dashboard && dashboard.parent) {
+			if (typeof dashboard.parent.removeClass === "function") {
+				dashboard.parent.removeClass("empty-section hide hidden");
+			}
+			if (typeof dashboard.parent.addClass === "function") {
+				dashboard.parent.addClass("visible-section");
+			}
+		}
+		if (rootEl && rootEl.classList && typeof rootEl.classList.remove === "function") {
+			rootEl.classList.remove("empty-section", "hide", "hidden");
+			rootEl.classList.add("visible-section");
+		}
+	}
+
+	function resolveWorkspaceHost(frm) {
+		if (!frm) return null;
+		// Real Frappe v16 FormDashboard exposes `.parent` (`<div class="form-dashboard">`), NOT `.wrapper`.
+		if (frm.dashboard && frm.dashboard.parent) {
+			const el = unwrapEl(frm.dashboard.parent);
+			if (el && typeof el.querySelector === "function") {
+				return { rootEl: el, prepend: false, isDashboard: true };
+			}
+		}
+		if (frm.layout && frm.layout.page) {
+			const pageEl = unwrapEl(frm.layout.page);
+			if (pageEl && typeof pageEl.querySelector === "function") {
+				return { rootEl: pageEl, prepend: true, isDashboard: false };
+			}
+		}
+		if (frm.layout && frm.layout.wrapper) {
+			const wrapEl = unwrapEl(frm.layout.wrapper);
+			if (wrapEl && typeof wrapEl.querySelector === "function") {
+				const formPage = wrapEl.querySelector(".form-page");
+				return { rootEl: formPage || wrapEl, prepend: true, isDashboard: false };
+			}
+		}
+		if (frm.dashboard && frm.dashboard.wrapper) {
+			const el = unwrapEl(frm.dashboard.wrapper);
+			if (el && typeof el.querySelector === "function") {
+				return { rootEl: el, prepend: false, isDashboard: true };
+			}
+		}
+		return null;
+	}
+
+	function collectWorkspaceNodes(frm) {
+		const nodes = [];
+		const seen = new Set();
+		const add = (n) => {
+			if (n && !seen.has(n)) {
+				seen.add(n);
+				nodes.push(n);
+			}
+		};
+		const searchRoots = [
+			unwrapEl(frm && frm.dashboard && frm.dashboard.parent),
+			unwrapEl(frm && frm.dashboard && frm.dashboard.wrapper),
+			unwrapEl(frm && frm.layout && frm.layout.page),
+			unwrapEl(frm && frm.layout && frm.layout.wrapper),
+			unwrapEl(frm && frm.$wrapper),
+			unwrapEl(frm && frm.wrapper),
+		];
+		searchRoots.forEach((r) => {
+			if (!r || typeof r.querySelectorAll !== "function") return;
+			r.querySelectorAll(".gf-ux-workspace").forEach(add);
+		});
+		if (frm && frm._gf_ux_ws_el) add(frm._gf_ux_ws_el);
+		return nodes;
+	}
+
+	function clearWorkspaceContainer(frm) {
+		if (!frm) return;
+		collectWorkspaceNodes(frm).forEach((n) => {
+			if (typeof n.remove === "function") n.remove();
+		});
+		frm._gf_ux_ws_el = null;
+		frm._gf_ux_ws_job = null;
+		frm._gf_ux_context = null;
+	}
+
 	function mountWorkspaceContainer(frm) {
-		if (!frm || !frm.dashboard || !frm.dashboard.wrapper) return null;
-		const rootEl = frm.dashboard.wrapper[0] || frm.dashboard.wrapper;
-		if (!rootEl || typeof rootEl.querySelector !== "function") return null;
+		const host = resolveWorkspaceHost(frm);
+		if (!host || !host.rootEl) return null;
+		const { rootEl, prepend, isDashboard } = host;
+		if (isDashboard) {
+			revealDashboardParent(frm.dashboard, rootEl);
+		}
+		// Keep strictly one workspace node across repeated refreshes and route switches.
 		let el = rootEl.querySelector(".gf-ux-workspace");
+		collectWorkspaceNodes(frm).forEach((existing) => {
+			if (existing !== el && typeof existing.remove === "function") {
+				existing.remove();
+			}
+		});
 		if (!el && typeof document !== "undefined") {
 			el = document.createElement("div");
 			el.className = "gf-ux-workspace";
-			rootEl.appendChild(el);
+			if (prepend && typeof rootEl.prepend === "function") {
+				rootEl.prepend(el);
+			} else if (prepend && typeof rootEl.insertBefore === "function") {
+				rootEl.insertBefore(el, rootEl.firstChild || null);
+			} else {
+				rootEl.appendChild(el);
+			}
 		}
 		frm._gf_ux_ws_el = el;
 		return el;
 	}
 
+	function renderWorkspaceError(frm, message) {
+		const el = mountWorkspaceContainer(frm);
+		if (!el) return null;
+		el.classList.add("gf-ux-workspace-error");
+		el.innerHTML = `
+			<div class="gf-ux-row">
+				<div>
+					<strong>${__("Guided Cutting Job workspace could not load")}</strong>
+					<div style="font-size:12px;margin-top:2px">${esc(message || __("The core form below remains usable."))}</div>
+				</div>
+				<button type="button" class="btn btn-default btn-sm gf-ux-btn" data-gf-ux-retry="1">${__("Retry")}</button>
+			</div>
+		`;
+		if (typeof el.querySelector === "function") {
+			const retryBtn = el.querySelector("[data-gf-ux-retry='1']");
+			if (retryBtn) {
+				retryBtn.addEventListener("click", () => render(frm));
+			}
+		}
+		return el;
+	}
+
 	function render(frm) {
-		if (!frm || !frm.doc || (typeof frm.is_new === "function" && frm.is_new()) || !frm.doc.name) return;
+		if (!frm || !frm.doc || (typeof frm.is_new === "function" && frm.is_new()) || !frm.doc.name) {
+			clearWorkspaceContainer(frm);
+			return;
+		}
 		injectStyles();
+		syncSubmitButtonProminence(frm);
 		const seq = (frm._gf_ux_ws_seq || 0) + 1;
 		frm._gf_ux_ws_seq = seq;
 		const capturedJob = frm.doc.name;
+
+		if (frm._gf_ux_ws_job && frm._gf_ux_ws_job !== capturedJob) {
+			const staleEl = mountWorkspaceContainer(frm);
+			if (staleEl) {
+				staleEl.classList.remove("gf-ux-workspace-error");
+				staleEl.innerHTML = `<div class="text-muted" style="font-size:12px">${__("Loading Cutting Job workspace…")}</div>`;
+			}
+			frm._gf_ux_context = null;
+		}
+		frm._gf_ux_ws_job = capturedJob;
 
 		frappe.call({
 			method: `${UX_API}.get_cutting_job_workspace_context`,
 			args: { cutting_job_name: capturedJob },
 			callback({ message: ctx } = {}) {
-				if (!ctx || frm._gf_ux_ws_seq !== seq || !frm.doc || frm.doc.name !== capturedJob) return;
+				if (frm._gf_ux_ws_seq !== seq || !frm.doc || frm.doc.name !== capturedJob || (typeof frm.is_new === "function" && frm.is_new())) return;
+				if (!ctx || !ctx.states || !ctx.primary_action) {
+					renderWorkspaceError(frm, __("Workspace returned incomplete data. Core form sections remain open below."));
+					return;
+				}
 				frm._gf_ux_context = ctx;
 
 				const ctrl = ensureFormPreviewController(frm);
@@ -767,23 +947,33 @@
 					});
 				}
 
-				collapseAdvancedSections(frm, ctx);
+				syncSubmitButtonProminence(frm);
 
 				const el = mountWorkspaceContainer(frm);
-				if (el) {
-					el.innerHTML = buildWorkspaceHtml(ctx, ctrl ? ctrl.getState() : { status: "saved", lastPreview: ctx.area_preview });
-					if (typeof el.querySelectorAll === "function") {
-						el.querySelectorAll("[data-gf-ux-action]").forEach((btn) => {
-							btn.addEventListener("click", () => {
-								executePrimaryAction(frm, ctx, btn.getAttribute("data-gf-ux-action"));
-							});
+				if (!el) return;
+				el.classList.remove("gf-ux-workspace-error");
+				el.innerHTML = buildWorkspaceHtml(ctx, ctrl ? ctrl.getState() : { status: "saved", lastPreview: ctx.area_preview });
+				if (typeof el.querySelectorAll === "function") {
+					el.querySelectorAll("[data-gf-ux-action]").forEach((btn) => {
+						btn.addEventListener("click", () => {
+							executePrimaryAction(frm, ctx, btn.getAttribute("data-gf-ux-action"));
 						});
-					}
+					});
 				}
+
+				// Collapse optional advanced sections ONLY after the guided workspace mounted cleanly.
+				collapseAdvancedSections(frm);
 
 				if (typeof frm._gf_ux_on_context === "function") {
 					frm._gf_ux_on_context(ctx);
 				}
+			},
+			error(err) {
+				if (frm._gf_ux_ws_seq !== seq || !frm.doc || frm.doc.name !== capturedJob || (typeof frm.is_new === "function" && frm.is_new())) return;
+				const detail =
+					(err && err.responseJSON && (err.responseJSON.exception || err.responseJSON.exc_type)) ||
+					__("Could not load Cutting Job workspace. Core form sections remain open below.");
+				renderWorkspaceError(frm, detail);
 			},
 		});
 	}
@@ -1884,6 +2074,54 @@
 	// Display-Only Sales Order Glass Row Hint (Zero writes, commercial safe)
 	// -----------------------------------------------------------------------
 
+	function formatCompactAreaM2(area) {
+		const n = Number(area || 0);
+		if (!Number.isFinite(n)) return "0.00";
+		const rounded3 = Number(n.toFixed(3));
+		if (Math.abs(rounded3 - Number(rounded3.toFixed(2))) < 1e-9) {
+			return rounded3.toFixed(2);
+		}
+		return rounded3.toFixed(3);
+	}
+
+	function computeSalesOrderGlassRowHint(r) {
+		if (!r || !(r.gf_is_glass_item || r.gf_from_glass_specification)) return null;
+		const cf = Number(r.conversion_factor || 0);
+		const rawStockQty = r.stock_qty !== null && r.stock_qty !== undefined && r.stock_qty !== ""
+			? Number(r.stock_qty)
+			: (cf > 0 && Number(r.qty || 0) > 0 ? Number(r.qty) * cf : NaN);
+		if (!Number.isFinite(rawStockQty) || rawStockQty <= 0 || Math.abs(rawStockQty - Math.round(rawStockQty)) >= 1e-6) {
+			return null;
+		}
+		const pieces = Math.round(rawStockQty);
+		const unitArea = Number(r.gf_area_m2 || 0) || (
+			Number(r.gf_length_mm || 0) > 0 && Number(r.gf_width_mm || 0) > 0
+				? (Number(r.gf_length_mm) * Number(r.gf_width_mm)) / 1_000_000
+				: 0
+		);
+		const uomLower = String(r.uom || "").trim().toLowerCase();
+		let lineArea = 0;
+		// Prefer reliable unit area × piece count over gf_total_area_m2 (which holds single-piece area on some orders).
+		if (unitArea > 0) {
+			lineArea = unitArea * pieces;
+		} else if (AREA_UOM_ALIASES.has(uomLower) && Number(r.qty || 0) > 0) {
+			lineArea = Number(r.qty);
+		} else if (Number(r.gf_total_area_m2 || 0) > 0) {
+			lineArea = Number(r.gf_total_area_m2);
+		}
+		if (!Number.isFinite(lineArea) || lineArea <= 0) return null;
+		const areaM2 = Number(lineArea.toFixed(6));
+		const stockUom = String(r.stock_uom || "Nos").trim() || "Nos";
+		return {
+			name: r.name || "",
+			idx: r.idx || 0,
+			pieces,
+			stockUom,
+			areaM2,
+			label: `${fmtNum(pieces)} ${stockUom} · ${formatCompactAreaM2(areaM2)} m²`,
+		};
+	}
+
 	function computeSalesOrderGlassHint(doc) {
 		const items = (doc && doc.items) || [];
 		const glassRows = items.filter((r) => r && (r.gf_is_glass_item || r.gf_from_glass_specification));
@@ -1893,42 +2131,105 @@
 		let totalPieces = 0;
 		let totalAreaM2 = 0;
 		let unreliableCount = 0;
+		const uoms = new Set();
+		const rows = [];
 
 		glassRows.forEach((r) => {
-			const cf = Number(r.conversion_factor || 0);
-			const rawStockQty = r.stock_qty !== null && r.stock_qty !== undefined && r.stock_qty !== ""
-				? Number(r.stock_qty)
-				: (cf > 0 && Number(r.qty || 0) > 0 ? Number(r.qty) * cf : NaN);
-			const unitArea = Number(r.gf_area_m2 || 0);
-			const lineArea = Number(r.gf_total_area_m2 || 0) || (unitArea > 0 && Number.isFinite(rawStockQty) ? unitArea * rawStockQty : 0);
-
-			if (Number.isFinite(rawStockQty) && rawStockQty > 0 && Math.abs(rawStockQty - Math.round(rawStockQty)) < 1e-6 && lineArea > 0) {
+			const rowHint = computeSalesOrderGlassRowHint(r);
+			if (rowHint) {
 				reliableCount += 1;
-				totalPieces += Math.round(rawStockQty);
-				totalAreaM2 += lineArea;
+				totalPieces += rowHint.pieces;
+				totalAreaM2 += rowHint.areaM2;
+				uoms.add(rowHint.stockUom);
+				rows.push(rowHint);
 			} else {
 				unreliableCount += 1;
 			}
 		});
 
 		if (reliableCount === 0) return null;
+		const stockUom = uoms.size === 1 ? [...uoms][0] : "Nos";
 		return {
 			glassRowCount: glassRows.length,
 			reliableCount,
 			unreliableCount,
 			totalPieces,
 			totalAreaM2: Number(totalAreaM2.toFixed(3)),
+			stockUom,
+			rows,
 		};
 	}
 
+	function resolveSalesOrderHintHost(frm) {
+		// Place banner above the Items grid on the Details tab (NOT Connections dashboard tab).
+		const itemsWrap = unwrapEl(frm && frm.fields_dict && frm.fields_dict.items && frm.fields_dict.items.$wrapper);
+		if (itemsWrap && typeof itemsWrap.querySelector === "function") {
+			return { rootEl: itemsWrap, prepend: true };
+		}
+		const dashParent = unwrapEl(frm && frm.dashboard && frm.dashboard.parent);
+		if (dashParent && typeof dashParent.querySelector === "function") {
+			return { rootEl: dashParent, prepend: false };
+		}
+		const dashWrap = unwrapEl(frm && frm.dashboard && frm.dashboard.wrapper);
+		if (dashWrap && typeof dashWrap.querySelector === "function") {
+			return { rootEl: dashWrap, prepend: false };
+		}
+		return null;
+	}
+
+	function clearSalesOrderRowHints(frm) {
+		const grid = frm && frm.fields_dict && frm.fields_dict.items && frm.fields_dict.items.grid;
+		if (!grid || !Array.isArray(grid.grid_rows)) return;
+		grid.grid_rows.forEach((gr) => {
+			const rowEl = unwrapEl(gr && gr.row);
+			if (!rowEl || typeof rowEl.querySelectorAll !== "function") return;
+			rowEl.querySelectorAll(".gf-ux-so-row-hint").forEach((n) => {
+				if (typeof n.remove === "function") n.remove();
+			});
+		});
+	}
+
+	function renderSalesOrderRowHints(frm, hint) {
+		clearSalesOrderRowHints(frm);
+		if (!hint || !hint.rows || !hint.rows.length) return;
+		const grid = frm && frm.fields_dict && frm.fields_dict.items && frm.fields_dict.items.grid;
+		if (!grid || !Array.isArray(grid.grid_rows)) return;
+		const byName = new Map();
+		const byIdx = new Map();
+		hint.rows.forEach((rh) => {
+			if (rh.name) byName.set(rh.name, rh);
+			if (rh.idx) byIdx.set(rh.idx, rh);
+		});
+		grid.grid_rows.forEach((gr) => {
+			if (!gr || !gr.doc) return;
+			const rh = (gr.doc.name && byName.get(gr.doc.name)) || (gr.doc.idx && byIdx.get(gr.doc.idx));
+			if (!rh) return;
+			const cols = gr.columns || {};
+			const targetCol = cols.qty || cols.item_code || null;
+			const colEl = unwrapEl(targetCol);
+			if (!colEl || typeof colEl.querySelector !== "function") return;
+			const staticEl = colEl.querySelector(".static-area") || colEl;
+			if (!staticEl || typeof staticEl.appendChild !== "function" || typeof document === "undefined") return;
+			const badge = document.createElement("span");
+			badge.className = "gf-ux-so-row-hint";
+			badge.textContent = rh.label;
+			staticEl.appendChild(badge);
+		});
+	}
+
 	function renderSalesOrderGlassHint(frm) {
-		if (!frm || !frm.doc || frm.doc.doctype !== "Sales Order" || !frm.dashboard || !frm.dashboard.wrapper) return;
+		if (!frm || !frm.doc || frm.doc.doctype !== "Sales Order") return;
 		const hint = computeSalesOrderGlassHint(frm.doc);
-		const rootEl = frm.dashboard.wrapper[0] || frm.dashboard.wrapper;
-		if (!rootEl || typeof rootEl.querySelector !== "function") return;
+		const host = resolveSalesOrderHintHost(frm);
+		if (!host || !host.rootEl) {
+			clearSalesOrderRowHints(frm);
+			return;
+		}
+		const { rootEl, prepend } = host;
 		const existing = rootEl.querySelector(".gf-ux-so-hint");
 		if (!hint) {
 			if (existing && typeof existing.remove === "function") existing.remove();
+			clearSalesOrderRowHints(frm);
 			return;
 		}
 		injectStyles();
@@ -1936,13 +2237,21 @@
 		if (!el && typeof document !== "undefined") {
 			el = document.createElement("div");
 			el.className = "gf-ux-so-hint";
-			rootEl.appendChild(el);
+			if (prepend && typeof rootEl.prepend === "function") {
+				rootEl.prepend(el);
+			} else if (prepend && typeof rootEl.insertBefore === "function") {
+				rootEl.insertBefore(el, rootEl.firstChild || null);
+			} else {
+				rootEl.appendChild(el);
+			}
 		}
-		if (!el) return;
-		const partialNote = hint.unreliableCount > 0
-			? ` (${__("{0} row(s) omitted due to incomplete dimensions", [hint.unreliableCount])})`
-			: "";
-		el.innerHTML = `<strong>${__("Glass Summary (display only)")}:</strong> ${fmtNum(hint.totalPieces)} ${__("pieces")} · ${fmtNum(hint.totalAreaM2, 3)} m² ${__("across")} ${fmtNum(hint.reliableCount)} ${__("glass row(s)")}${esc(partialNote)}`;
+		if (el) {
+			const partialNote = hint.unreliableCount > 0
+				? ` (${__("{0} row(s) omitted due to incomplete dimensions", [hint.unreliableCount])})`
+				: "";
+			el.innerHTML = `<strong>${__("Glass Summary (display only)")}:</strong> ${fmtNum(hint.totalPieces)} ${esc(hint.stockUom)} · ${formatCompactAreaM2(hint.totalAreaM2)} m² ${__("across")} ${fmtNum(hint.reliableCount)} ${__("glass row(s)")}${esc(partialNote)}`;
+		}
+		renderSalesOrderRowHints(frm, hint);
 	}
 
 	window.glass_factory.cutting_ux = {
@@ -1953,10 +2262,16 @@
 		renderFormAreaPlaceholder,
 		buildFormDraftOverlay,
 		buildWorkspaceHtml,
+		mountWorkspaceContainer,
+		clearWorkspaceContainer,
+		collapseAdvancedSections,
+		syncSubmitButtonProminence,
 		render,
 		openRecordCuttingResultsDialog,
 		openCuttingOutputReviewDialog,
 		renderStockEntryProcessingState,
+		formatCompactAreaM2,
+		computeSalesOrderGlassRowHint,
 		computeSalesOrderGlassHint,
 		renderSalesOrderGlassHint,
 	};

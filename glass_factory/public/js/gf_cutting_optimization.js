@@ -553,12 +553,18 @@
 							});
 						},
 					});
-					dlg.fields_dict.html.$wrapper.html(`<div><p>${__("Clear optimization plan and release this job's soft allocations?")}</p><ul>${cf}${rm}${rs}${kp}</ul></div>`);
+					dlg.fields_dict.html.$wrapper.html(
+						`<div><p>${__(
+							"Clear optimization plan and release this job's physical sheet reservations for re-optimization? This draft's piece assignment (Qty Assigned) is retained. To release unstarted demand back to the Sales Order, remove draft source sheets, set Qty Assigned to 0, and save."
+						)}</p><ul>${cf}${rm}${rs}${kp}</ul></div>`
+					);
 					dlg.show();
 					return;
 				}
 				frappe.confirm(
-					`<div><p>${__("Clear optimization plan and release this job's soft allocations?")}</p><ul>${rm}${rs}${kp}</ul></div>`,
+					`<div><p>${__(
+						"Clear optimization plan and release this job's physical sheet reservations for re-optimization? This draft's piece assignment (Qty Assigned) is retained. To release unstarted demand back to the Sales Order, remove draft source sheets, set Qty Assigned to 0, and save."
+					)}</p><ul>${rm}${rs}${kp}</ul></div>`,
 					() => {
 						frappe.call({
 							method: `${API_PREFIX}.clear_cutting_plan`,

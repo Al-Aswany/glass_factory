@@ -60,12 +60,11 @@ frappe.ui.form.on("Sales Order", {
 			);
 		}
 
-		if (
-			window.glass_factory &&
-			window.glass_factory.cutting_ux &&
-			typeof window.glass_factory.cutting_ux.renderSalesOrderGlassHint === "function"
-		) {
-			window.glass_factory.cutting_ux.renderSalesOrderGlassHint(frm);
+		gf_render_so_glass_hint(frm);
+		if (frm.$wrapper && typeof frm.$wrapper.off === "function" && typeof frm.$wrapper.on === "function") {
+			frm.$wrapper.off("grid-row-render.gf_so_hint").on("grid-row-render.gf_so_hint", () => {
+				gf_render_so_glass_hint(frm);
+			});
 		}
 	},
 
@@ -93,6 +92,34 @@ frappe.ui.form.on("Sales Order", {
 		frm.refresh_field("items");
 	},
 });
+
+frappe.ui.form.on("Sales Order Item", {
+	qty(frm) {
+		gf_render_so_glass_hint(frm);
+	},
+	uom(frm) {
+		gf_render_so_glass_hint(frm);
+	},
+	item_code(frm) {
+		gf_render_so_glass_hint(frm);
+	},
+	items_add(frm) {
+		gf_render_so_glass_hint(frm);
+	},
+	items_remove(frm) {
+		gf_render_so_glass_hint(frm);
+	},
+});
+
+function gf_render_so_glass_hint(frm) {
+	if (
+		window.glass_factory &&
+		window.glass_factory.cutting_ux &&
+		typeof window.glass_factory.cutting_ux.renderSalesOrderGlassHint === "function"
+	) {
+		window.glass_factory.cutting_ux.renderSalesOrderGlassHint(frm);
+	}
+}
 
 function gf_so_has_glass_items(frm) {
 	return (frm.doc.items || []).some(
