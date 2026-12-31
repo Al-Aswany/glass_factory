@@ -7,4 +7,5 @@ import "./gf_payment_controls.js";
 import "./gf_cutting_optimization.js";
 import "./gf_cutting_execution.js";
 import "./gf_cutting_ux.js";
+import "./gf_processing_ux.js";
 import "./gf_cutting_print_guard.js";

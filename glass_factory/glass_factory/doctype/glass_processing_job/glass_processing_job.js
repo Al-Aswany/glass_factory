@@ -25,6 +25,13 @@ frappe.ui.form.on("Glass Processing Job", {
 			"Cancelled": "red",
 		};
 		frm.page.set_indicator(displayStatus, color_map[displayStatus] || "gray");
+		if (
+			window.glass_factory &&
+			window.glass_factory.processing_ux &&
+			typeof window.glass_factory.processing_ux.render === "function"
+		) {
+			window.glass_factory.processing_ux.render(frm);
+		}
 		frm.trigger("add_spec_buttons");
 		frm.trigger("add_dynamic_actions");
 		frm.trigger("add_cancel_and_legacy_actions");
@@ -123,8 +130,29 @@ frappe.ui.form.on("Glass Processing Job", {
 	add_dynamic_actions(frm) {
 		if (frm.doc.docstatus !== 1) return;
 
+		if (
+			window.glass_factory &&
+			window.glass_factory.processing_ux &&
+			typeof window.glass_factory.processing_ux.openProcessingOutputReviewDialog === "function"
+		) {
+			frm.add_custom_button(__("Review Finished Goods Output"), () => {
+				window.glass_factory.processing_ux.openProcessingOutputReviewDialog(frm);
+			}, __("Actions"));
+		}
+
 		frm.call("get_valid_actions").then(({ message }) => {
 			(message || []).forEach((action) => {
+				if (
+					(action.action === "create_final_stock_movement" || action.action === "submit_final_stock_movement") &&
+					window.glass_factory &&
+					window.glass_factory.processing_ux &&
+					typeof window.glass_factory.processing_ux.openProcessingOutputReviewDialog === "function"
+				) {
+					frm.add_custom_button(__(action.label), () => {
+						window.glass_factory.processing_ux.openProcessingOutputReviewDialog(frm);
+					}, __("Actions"));
+					return;
+				}
 				frm.add_custom_button(__(action.label), () => {
 					frm.call("run_action", { action: action.action }).then(({ message: result }) => {
 						if (result?.stock_entry) {
