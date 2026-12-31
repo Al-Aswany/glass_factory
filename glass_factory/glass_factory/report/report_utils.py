@@ -17,8 +17,15 @@ PRODUCTION_STAGES = (
 	"Sales Order Created",
 	"Planned",
 	"Cutting Pending",
+	"Execution In Progress",
 	"Execution Confirmed — Awaiting Repack",
 	"Cutting Submitted — Awaiting Repack",
+	"Cutting Repack Draft",
+	"Cutting Repack Cancelled",
+	"Total Material Loss — Awaiting Finance",
+	"Cutting Posted — Remnants Only",
+	"Cutting Posted — No Usable Output",
+	"Cutting Job Cancelled",
 	"Cut WIP",
 	"Processing Pending",
 	"Partially Processed",
@@ -296,17 +303,27 @@ def derive_production_stage(
 	ready_for_processing_qty: float | None = None,
 	has_confirmed_execution: bool = False,
 	has_submitted_cutting_job: bool = False,
+	has_submitted_cutting_repack: bool = False,
+	has_draft_cutting_repack: bool = False,
+	has_cancelled_cutting_repack: bool = False,
+	posted_remnant_qty: float = 0.0,
+	has_total_material_loss: bool = False,
+	has_execution_in_progress: bool = False,
+	has_cancelled_cutting_job: bool = False,
 	use_detailed_stages: bool = False,
 ) -> str:
 	"""Return the most advanced production stage for an order/spec line.
 
 	When ``use_detailed_stages=True``, separates confirmed physical acceptance from
-	submitted Repack #1 Cut WIP and distinguishes partial vs complete processing.
+	submitted Repack #1 existence, positive Cut WIP receipts, remnant-only postings,
+	total material loss, draft/cancelled repacks, cancelled cutting jobs, and partial
+	vs. complete processing.
 	"""
 	ordered = flt(qty_ordered)
 	delivered = flt(delivered_qty)
 	processed = flt(processed_qty)
 	posted_wip = flt(posted_cut_wip_qty) if posted_cut_wip_qty is not None else flt(cut_qty)
+	posted_rem = flt(posted_remnant_qty)
 
 	if ordered > 0 and delivered >= ordered:
 		return "Delivered"
@@ -324,6 +341,7 @@ def derive_production_stage(
 			return "Processing Pending"
 		if posted_wip > 0 or (
 			posted_cut_wip_qty is None
+			and not has_submitted_cutting_repack
 			and cutting_job_status in (
 				"Cut Stock Posted",
 				"Processing Started",
@@ -331,12 +349,36 @@ def derive_production_stage(
 			)
 		):
 			return "Cut WIP"
+		# Active confirmed/submitted accepted pieces still awaiting Repack #1
+		if accepted_qty is not None and flt(accepted_qty) > posted_wip + 1e-6:
+			if has_draft_cutting_repack:
+				return "Cutting Repack Draft"
+			if has_cancelled_cutting_repack and has_submitted_cutting_job:
+				return "Cutting Repack Cancelled"
+			if has_submitted_cutting_job:
+				return "Cutting Submitted — Awaiting Repack"
+			if has_confirmed_execution:
+				return "Execution Confirmed — Awaiting Repack"
+		if has_submitted_cutting_repack and posted_rem > 0:
+			return "Cutting Posted — Remnants Only"
+		if has_submitted_cutting_repack:
+			return "Cutting Posted — No Usable Output"
+		if has_draft_cutting_repack:
+			return "Cutting Repack Draft"
+		if has_cancelled_cutting_repack and has_submitted_cutting_job:
+			return "Cutting Repack Cancelled"
+		if has_total_material_loss:
+			return "Total Material Loss — Awaiting Finance"
 		if has_submitted_cutting_job:
 			return "Cutting Submitted — Awaiting Repack"
 		if has_confirmed_execution:
 			return "Execution Confirmed — Awaiting Repack"
+		if has_execution_in_progress:
+			return "Execution In Progress"
 		if has_cutting_job:
 			return "Planned"
+		if has_cancelled_cutting_job and sales_order:
+			return "Cutting Job Cancelled"
 		if sales_order:
 			return "Sales Order Created"
 		if quotation:
@@ -345,10 +387,15 @@ def derive_production_stage(
 
 	if processed > 0:
 		return "Finished Goods"
-	if has_processing_job and processing_job_status not in ("", "Draft", "Cancelled"):
+	if has_processing_job and processing_job_status not in ("", "Draft", "Cancelled") and (
+		posted_wip > 0 or (posted_cut_wip_qty is None and not has_submitted_cutting_repack)
+	):
 		return "Processing Pending"
+	if has_submitted_cutting_repack and posted_wip <= 0 and posted_rem > 0:
+		return "Cutting Posted — Remnants Only"
 	if posted_wip > 0 or (
 		posted_cut_wip_qty is None
+		and not has_submitted_cutting_repack
 		and cutting_job_status in (
 			"Cut Stock Posted",
 			"Processing Started",
@@ -358,6 +405,8 @@ def derive_production_stage(
 		return "Cut WIP"
 	if has_cutting_job:
 		return "Cutting Pending"
+	if has_cancelled_cutting_job and sales_order:
+		return "Cutting Job Cancelled"
 	if sales_order:
 		return "Sales Order Created"
 	if quotation:

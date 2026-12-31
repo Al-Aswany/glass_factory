@@ -24,6 +24,10 @@ from glass_factory.glass_factory.cutting_area import (
 	stock_row_effective_qty,
 )
 from glass_factory.glass_factory.item_resolver import calculate_sheet_area_m2
+from glass_factory.glass_factory.manufacturing_outcomes import (
+	classify_cutting_job_outcome,
+	get_cutting_job_stock_outcomes,
+)
 from glass_factory.glass_factory.report.report_utils import (
 	apply_company_permission_filter,
 	apply_creation_date_filter,
@@ -95,6 +99,7 @@ def _columns(*, show_costs: bool = True) -> List[Dict]:
 		{"fieldname": "cutting_job", "label": _("Cutting Job"), "fieldtype": "Link",
 		 "options": "Cutting Job", "width": 130},
 		{"fieldname": "execution_status", "label": _("Execution Status"), "fieldtype": "Data", "width": 120},
+		{"fieldname": "manufacturing_outcome", "label": _("Manufacturing Outcome"), "fieldtype": "Data", "width": 220},
 		{"fieldname": "metric_basis", "label": _("Metric Basis"), "fieldtype": "Data", "width": 150},
 		{"fieldname": "company", "label": _("Company"), "fieldtype": "Link",
 		 "options": "Company", "width": 110},
@@ -255,7 +260,45 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 	opt_used_sheets = _opt_used_sheets_by_job(job_names)
 	opt_placed_pieces = _opt_placed_pieces_by_job(job_names)
 	opt_remnants = _opt_remnants_by_job(job_names)
-	posted_se_by_job = _submitted_cutting_se_details(job_names)
+	if _submitted_cutting_se_details is _DEFAULT_SUBMITTED_SE_DETAILS:
+		stock_outcomes = get_cutting_job_stock_outcomes(job_names)
+		posted_se_by_job = {
+			name: outcome["se_details"]
+			for name, outcome in stock_outcomes.items()
+			if outcome.get("has_submitted_cutting_repack")
+		}
+	else:
+		posted_se_by_job = _submitted_cutting_se_details(job_names) or {}
+		stock_outcomes = {}
+		for name in job_names:
+			if name not in posted_se_by_job:
+				continue
+			rows_se = posted_se_by_job[name] or []
+			wip_qty = sum(
+				flt(r.get("qty"))
+				for r in rows_se
+				if r.get("gf_source_item_role") == "Cut WIP" and r.get("t_warehouse")
+			)
+			rem_qty = sum(
+				flt(r.get("qty"))
+				for r in rows_se
+				if r.get("gf_source_item_role") == "Remnant" and r.get("t_warehouse")
+			)
+			scrap_area = flt(
+				sum(
+					stock_row_effective_qty(r)
+					for r in rows_se
+					if r.get("gf_source_item_role") == "Scrap" and r.get("t_warehouse")
+				),
+				6,
+			)
+			stock_outcomes[name] = {
+				"has_submitted_cutting_repack": True,
+				"posted_cut_wip_qty": wip_qty,
+				"posted_remnant_qty": rem_qty,
+				"posted_scrap_area": scrap_area,
+				"se_details": rows_se,
+			}
 	wip_wh = _wip_warehouse()
 
 	# Batch-fetch docstatus for all linked Stock Entries in one query (eliminates N+1)
@@ -442,15 +485,34 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 				optimization_waste_area_m2=flt(job.get("optimization_waste_area_m2")) if optimizer_active else None,
 			)
 
+		job_outcome = stock_outcomes.get(job_name) or {}
 		linked_se_raw = job.get("linked_stock_entry") or ""
 		linked_se_ds = se_docstatus_map.get(linked_se_raw) if linked_se_raw else None
-		linked_se = "" if linked_se_ds == 2 else linked_se_raw
+		if job_outcome.get("has_submitted_cutting_repack") and job_outcome.get("cutting_stock_entry"):
+			linked_se = job_outcome["cutting_stock_entry"]
+		elif job_outcome.get("has_draft_cutting_repack") and job_outcome.get("draft_cutting_stock_entry"):
+			linked_se = job_outcome["draft_cutting_stock_entry"]
+		else:
+			linked_se = "" if linked_se_ds == 2 else linked_se_raw
 		if se_details is not None:
 			scrap_posting_status = "Posted"
-		elif linked_se_raw and linked_se_ds == 0:
+		elif job_outcome.get("has_draft_cutting_repack") or (linked_se_raw and linked_se_ds == 0):
 			scrap_posting_status = "Unposted (Draft Repack)"
 		else:
 			scrap_posting_status = "Unposted"
+		outcome_info = classify_cutting_job_outcome(
+			cj_docstatus=cint(job.get("docstatus")),
+			cj_status=str(job.get("status") or ""),
+			execution_status=exec_status,
+			total_planned_qty=qty_planned,
+			total_actual_cut_qty=qty_accepted,
+			total_actual_remnant_area_m2=remnant_area,
+			has_submitted_cutting_repack=bool(job_outcome.get("has_submitted_cutting_repack")),
+			has_draft_cutting_repack=bool(job_outcome.get("has_draft_cutting_repack")),
+			has_cancelled_cutting_repack=bool(job_outcome.get("has_cancelled_cutting_repack")),
+			posted_cut_wip_qty=flt(job_outcome.get("posted_cut_wip_qty")),
+			posted_remnant_qty=flt(job_outcome.get("posted_remnant_qty")),
+		)
 		projected_scrap_m2 = round_stock_area_m2(flt(metrics.get("waste_area_m2")), 3)
 
 		# Informational Total Scrap Cost using actual issued material valuation per m2
@@ -462,6 +524,7 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 		row_out = {
 			"cutting_job": job_name,
 			"execution_status": exec_status,
+			"manufacturing_outcome": outcome_info["stage_label"],
 			"metric_basis": metric_basis,
 			"company": comp,
 			"raw_sheet_item": raw_item,
@@ -605,42 +668,18 @@ def _opt_remnants_by_job(job_names: List[str]) -> Dict[str, List[Dict]]:
 def _submitted_cutting_se_details(job_names: List[str]) -> Dict[str, List[Dict]]:
 	"""Return submitted (docstatus=1) cutting repack Stock Entry output rows per Cutting Job.
 
-	Cancelled Stock Entries (docstatus=2) are ignored.
+	Delegates to the shared authoritative ``get_cutting_job_stock_outcomes`` helper.
+	Cancelled and Draft Stock Entries are ignored.
 	"""
-	se = DocType("Stock Entry")
-	sed = DocType("Stock Entry Detail")
-	submitted = (
-		frappe.qb.from_(se)
-		.select(se.name, se.gf_cutting_job)
-		.where(se.gf_cutting_job.isin(job_names))
-		.where(se.docstatus == 1)
-		.where(se.gf_created_by_glass_factory == 1)
-		.where(se.gf_glass_stock_flow == "Raw to Cut WIP")
-		.run(as_dict=True)
-	)
-	if not submitted:
-		return {}
+	outcomes = get_cutting_job_stock_outcomes(job_names)
+	return {
+		name: oc["se_details"]
+		for name, oc in outcomes.items()
+		if oc.get("has_submitted_cutting_repack")
+	}
 
-	se_to_job = {row["name"]: row["gf_cutting_job"] for row in submitted}
-	out: Dict[str, List[Dict]] = {job: [] for job in se_to_job.values()}
-	details = (
-		frappe.qb.from_(sed)
-		.select(
-			sed.parent,
-			sed.item_code,
-			sed.qty,
-			sed.transfer_qty,
-			sed.basic_amount,
-			sed.s_warehouse,
-			sed.t_warehouse,
-			sed.gf_source_item_role,
-		)
-		.where(sed.parent.isin(list(se_to_job.keys())))
-		.run(as_dict=True)
-	)
-	for row in details:
-		out[se_to_job[row["parent"]]].append(row)
-	return out
+
+_DEFAULT_SUBMITTED_SE_DETAILS = _submitted_cutting_se_details
 
 
 def _wip_warehouse() -> str:

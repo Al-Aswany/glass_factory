@@ -24,7 +24,6 @@ from glass_factory.glass_factory.cutting_area import (
 	is_missing_qty,
 	item_area_from_code_or_doc,
 	round_stock_area_m2,
-	stock_row_effective_qty,
 )
 from glass_factory.glass_factory.item_resolver import calculate_sheet_area_m2
 
@@ -1783,15 +1782,20 @@ def get_sales_order_item_demand_summary(
 		has_confirmed = False
 		has_submitted_cj = False
 		has_legacy = False
+		has_in_progress = False
+		has_total_loss = False
 		active_jobs: list[str] = []
+		cancelled_jobs: list[str] = []
 		cj_meta_by_name: dict[str, dict[str, Any]] = {}
 
 		for r in grouped.get(soi, []):
 			docstatus = cint(r.get("docstatus"))
 			status = str(r.get("status") or "")
-			if docstatus == 2 or status == "Cancelled":
-				continue
 			job_name = str(r.get("parent") or "")
+			if docstatus == 2 or status == "Cancelled":
+				if job_name and job_name not in cancelled_jobs:
+					cancelled_jobs.append(job_name)
+				continue
 			if job_name and job_name not in active_jobs:
 				active_jobs.append(job_name)
 			if job_name and job_name not in cj_meta_by_name:
@@ -1801,10 +1805,22 @@ def get_sales_order_item_demand_summary(
 					"status": status,
 					"execution_status": str(r.get("execution_status") or ""),
 					"linked_stock_entry": str(r.get("linked_stock_entry") or ""),
+					"total_planned_qty": flt(r.get("total_planned_qty")),
+					"total_actual_cut_qty": flt(r.get("total_actual_cut_qty")),
+					"total_actual_remnant_area_m2": flt(r.get("total_actual_remnant_area_m2")),
 				}
 			if docstatus == 1:
 				has_submitted_cj = True
 			exec_status = str(r.get("execution_status") or "")
+			if exec_status == EXECUTION_STATUS_IN_PROGRESS:
+				has_in_progress = True
+			if (
+				exec_status == EXECUTION_STATUS_CONFIRMED
+				and flt(r.get("total_planned_qty")) > 0
+				and flt(r.get("total_actual_cut_qty")) <= 1e-6
+				and flt(r.get("total_actual_remnant_area_m2")) <= 1e-6
+			):
+				has_total_loss = True
 			consumed += effective_piece_demand_consumption(r, r)
 
 			raw_planned = r.get("qty_planned")
@@ -1845,9 +1861,13 @@ def get_sales_order_item_demand_summary(
 			"total_accepted_qty": flt(total_accepted, 6),
 			"total_broken_qty": flt(known_broken_total, 6) if has_known_broken else None,
 			"active_cutting_jobs": sorted(active_jobs),
+			"cancelled_cutting_jobs": sorted(cancelled_jobs),
 			"cutting_jobs_meta": [cj_meta_by_name[k] for k in sorted(cj_meta_by_name)],
 			"has_confirmed_execution": has_confirmed,
 			"has_submitted_cutting_job": has_submitted_cj,
+			"has_execution_in_progress": has_in_progress,
+			"has_total_material_loss": has_total_loss,
+			"has_cancelled_cutting_job": bool(cancelled_jobs) and not active_jobs,
 			"has_legacy_jobs": has_legacy,
 		}
 	return out
@@ -1862,7 +1882,8 @@ def _fetch_cutting_job_piece_demand_rows(so_item_names: Sequence[str], *, lock_r
 			"""
 			SELECT cjp.parent, cjp.sales_order_item, cjp.qty_required, cjp.qty_assigned,
 			       cjp.qty_planned, cjp.qty_cut, cjp.qty_broken,
-			       cj.docstatus, cj.status, cj.execution_status, cj.linked_stock_entry
+			       cj.docstatus, cj.status, cj.execution_status, cj.linked_stock_entry,
+			       cj.total_planned_qty, cj.total_actual_cut_qty, cj.total_actual_remnant_area_m2
 			FROM `tabCutting Job Piece` cjp
 			INNER JOIN `tabCutting Job` cj ON cj.name = cjp.parent
 			WHERE cjp.parenttype = 'Cutting Job'
@@ -1884,10 +1905,15 @@ def _fetch_cutting_job_piece_demand_rows(so_item_names: Sequence[str], *, lock_r
 	parent_names = sorted({r.get("parent") for r in piece_rows if r.get("parent")})
 	parent_meta: dict[str, dict[str, Any]] = {}
 	if parent_names:
+		cj_fields = ["name", "docstatus", "status", "execution_status", "linked_stock_entry"]
+		cj_meta_obj = frappe.get_meta("Cutting Job") if hasattr(frappe, "get_meta") else None
+		for opt_f in ("total_planned_qty", "total_actual_cut_qty", "total_actual_remnant_area_m2"):
+			if cj_meta_obj is None or cj_meta_obj.has_field(opt_f):
+				cj_fields.append(opt_f)
 		for cj in frappe.get_all(
 			"Cutting Job",
 			filters={"name": ["in", parent_names]},
-			fields=["name", "docstatus", "status", "execution_status", "linked_stock_entry"],
+			fields=cj_fields,
 		):
 			parent_meta[cj["name"]] = cj
 	merged: list[dict[str, Any]] = []
@@ -1900,6 +1926,9 @@ def _fetch_cutting_job_piece_demand_rows(so_item_names: Sequence[str], *, lock_r
 				"status": meta.get("status", "Draft"),
 				"execution_status": meta.get("execution_status", ""),
 				"linked_stock_entry": meta.get("linked_stock_entry", ""),
+				"total_planned_qty": meta.get("total_planned_qty", 0.0),
+				"total_actual_cut_qty": meta.get("total_actual_cut_qty", 0.0),
+				"total_actual_remnant_area_m2": meta.get("total_actual_remnant_area_m2", 0.0),
 			}
 		)
 	return merged

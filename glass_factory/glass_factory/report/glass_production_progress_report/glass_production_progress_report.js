@@ -30,7 +30,7 @@ frappe.query_reports["Glass Production Progress Report"] = {
 			fieldname: "stage",
 			label: __("Current Stage"),
 			fieldtype: "Select",
-			options: "\nSpec Created\nQuoted\nSales Order Created\nPlanned\nExecution Confirmed — Awaiting Repack\nCutting Submitted — Awaiting Repack\nCut WIP\nProcessing Pending\nPartially Processed\nProcessed\nFinished Goods\nDelivered"
+			options: "\nSpec Created\nQuoted\nSales Order Created\nPlanned\nExecution In Progress\nExecution Confirmed — Awaiting Repack\nCutting Submitted — Awaiting Repack\nCutting Repack Draft\nCutting Repack Cancelled\nTotal Material Loss — Awaiting Finance\nCutting Posted — Remnants Only\nCutting Posted — No Usable Output\nCutting Job Cancelled\nCut WIP\nProcessing Pending\nPartially Processed\nProcessed\nFinished Goods\nDelivered"
 		}
 	]
 };

@@ -25,6 +25,18 @@ frappe.query_reports["Glass Stock Traceability Report"] = {
 			label: __("Customer"),
 			fieldtype: "Link",
 			options: "Customer"
+		},
+		{
+			fieldname: "cutting_job",
+			label: __("Cutting Job"),
+			fieldtype: "Link",
+			options: "Cutting Job"
+		},
+		{
+			fieldname: "status",
+			label: __("Status"),
+			fieldtype: "Select",
+			options: "\nSpec Created\nQuoted\nSales Order Created\nPlanned\nExecution In Progress\nExecution Confirmed — Awaiting Repack\nCutting Submitted — Awaiting Repack\nCutting Repack Draft\nCutting Repack Cancelled\nTotal Material Loss — Awaiting Finance\nCutting Posted — Remnants Only\nCutting Posted — No Usable Output\nCutting Job Cancelled\nCut WIP\nProcessing Pending\nPartially Processed\nProcessed\nDelivered"
 		}
 	]
 };
