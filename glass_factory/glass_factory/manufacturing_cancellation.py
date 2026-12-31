@@ -675,7 +675,7 @@ def cancel_glass_manufacturing_document(
 ) -> dict[str, Any]:
 	"""Controlled single-document cancellation endpoint using standard ERPNext doc.cancel()."""
 	from glass_factory.glass_factory.authorization import require_doc_permission
-	from glass_factory.glass_factory.stock_movements import assert_movement_belongs
+	from glass_factory.glass_factory.stock_movements import assert_movement_belongs, lock_job
 
 	if doctype not in MANUFACTURING_CANCELLABLE_DOCTYPES:
 		frappe.throw(
@@ -685,23 +685,40 @@ def cancel_glass_manufacturing_document(
 	if not clean_reason:
 		frappe.throw(_("Cancellation reason is required."))
 
-	doc = frappe.get_doc(doctype, name)
-	require_doc_permission(doc, "cancel")
+	# Acquire fresh-snapshot deterministic row locks BEFORE doc.cancel() enters
+	# Frappe's _disable_transaction_control phase, preventing stale reads immediately
+	# after a preceding cancellation and avoiding ignored-rollback warnings.
+	preview = frappe.get_doc(doctype, name)
+	require_doc_permission(preview, "cancel")
 
 	if doctype == "Stock Entry":
-		if not cint(doc.get("gf_created_by_glass_factory")):
+		if not cint(preview.get("gf_created_by_glass_factory")):
 			frappe.throw(
 				_("Stock Entry {0} is not a Glass Factory manufacturing movement.").format(name)
 			)
-		flow = str(doc.get("gf_glass_stock_flow") or "")
+		flow = str(preview.get("gf_glass_stock_flow") or "")
 		if flow not in (CUTTING_FLOW, PROCESSING_FLOW):
 			frappe.throw(_("Stock Entry {0} flow {1!r} is not supported.").format(name, flow))
+		if flow == CUTTING_FLOW and preview.get("gf_cutting_job") and frappe.db.exists("Cutting Job", preview.gf_cutting_job):
+			lock_job("Cutting Job", preview.gf_cutting_job, allow_snapshot_reset=False)
+		elif flow == PROCESSING_FLOW and preview.get("gf_processing_job") and frappe.db.exists("Glass Processing Job", preview.gf_processing_job):
+			lock_job("Glass Processing Job", preview.gf_processing_job, allow_snapshot_reset=False)
+		doc = frappe.get_doc("Stock Entry", name, for_update=True)
+		require_doc_permission(doc, "cancel")
 		assert_movement_belongs(
 			doc,
 			flow=flow,
 			cutting_job=doc.get("gf_cutting_job") if flow == CUTTING_FLOW else None,
 			processing_job=doc.get("gf_processing_job") if flow == PROCESSING_FLOW else None,
 		)
+	elif doctype == "Glass Processing Job":
+		doc = lock_job("Glass Processing Job", name, allow_snapshot_reset=False)
+		if doc.get("cutting_job") and frappe.db.exists("Cutting Job", doc.cutting_job):
+			lock_job("Cutting Job", doc.cutting_job, allow_snapshot_reset=False)
+		require_doc_permission(doc, "cancel")
+	else:
+		doc = lock_job("Cutting Job", name, allow_snapshot_reset=False)
+		require_doc_permission(doc, "cancel")
 
 	if cint(doc.docstatus) == 2:
 		frappe.throw(_("{0} {1} is already cancelled.").format(doctype, name))

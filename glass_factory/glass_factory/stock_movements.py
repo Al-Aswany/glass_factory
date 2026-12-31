@@ -17,18 +17,29 @@ CUTTING_OUTPUT_ROLE = "Cut WIP"
 PROCESSING_OUTPUT_ROLE = "Final"
 
 
-def lock_job(doctype: str, name: str):
-	"""Re-read the job under a row lock inside the current transaction."""
+def lock_job(doctype: str, name: str, *, allow_snapshot_reset: bool = True):
+	"""Re-read the job under a row lock inside the current transaction.
+
+	Respects ``frappe.db._disable_transaction_control`` so hooks such as
+	``before_cancel`` never invoke ``frappe.db.rollback()`` (which Frappe ignores
+	with a UserWarning during lifecycle callbacks). Pass ``allow_snapshot_reset=False``
+	from callers that may execute inside an outer savepoint/transaction where Frappe
+	resets ``transaction_writes = 0`` after ``ROLLBACK TO SAVEPOINT``.
+	"""
 	if not name:
 		frappe.throw(_("{0} must be saved before a stock movement can be created.").format(doctype))
-	if not frappe.db.transaction_writes:
+	can_rollback = allow_snapshot_reset and not getattr(frappe.db, "_disable_transaction_control", 0)
+	if can_rollback and not getattr(frappe.db, "transaction_writes", 0):
 		# Only reads so far. End that snapshot so the locking read below starts a fresh one:
 		# every later read in this request then sees whatever a competing request committed
-		# while this one waited for the lock. Never done once this request has written.
+		# while this one waited for the lock. Never done once this request has written or
+		# inside hooks where transaction control is disabled.
 		frappe.db.rollback()
 	try:
 		return frappe.get_doc(doctype, name, for_update=True)
 	except frappe.QueryDeadlockError:
+		if not can_rollback:
+			raise
 		# MariaDB refuses a locking read of a row another transaction committed after this
 		# transaction's snapshot (error 1020). Start over on a fresh snapshot so the re-read
 		# sees that commit and the caller reuses the movement it created.
@@ -200,7 +211,7 @@ def output_qty_for_sales_order_items(
 	flow: str, sales_order_items: list[str], exclude_stock_entry: str | None = None
 ) -> dict[str, float]:
 	"""Sum every remaining submitted movement for these Sales Order rows, across jobs."""
-	totals = {item: 0.0 for item in sales_order_items}
+	totals = dict.fromkeys(sales_order_items, 0.0)
 	if not sales_order_items:
 		return totals
 	role = CUTTING_OUTPUT_ROLE if flow == CUTTING_FLOW else PROCESSING_OUTPUT_ROLE
@@ -285,8 +296,10 @@ def sync_parent_job_on_stock_entry_submit(stock_entry) -> None:
 					)
 			sync_sales_order_quantities(job, flow=CUTTING_FLOW)
 			from glass_factory.glass_factory.cutting_area import sync_cutting_job_posted_scrap
+			from glass_factory.glass_factory.optimization.lifecycle import sync_cutting_job_plan_allocations
 
 			sync_cutting_job_posted_scrap(job)
+			sync_cutting_job_plan_allocations(job.name)
 			if cint(job.docstatus) == 1 and job.status not in (
 				"Cut Stock Posted",
 				"Processing Started",
@@ -457,12 +470,12 @@ def before_cancel_stock_entry(stock_entry) -> None:
 	flow = stock_entry.get("gf_glass_stock_flow")
 	if flow == CUTTING_FLOW and stock_entry.get("gf_cutting_job"):
 		if frappe.db.exists("Cutting Job", stock_entry.gf_cutting_job):
-			lock_job("Cutting Job", stock_entry.gf_cutting_job)
+			lock_job("Cutting Job", stock_entry.gf_cutting_job, allow_snapshot_reset=False)
 		assert_movement_belongs(stock_entry, flow=CUTTING_FLOW, cutting_job=stock_entry.gf_cutting_job)
 		assert_cutting_movement_can_cancel(stock_entry.gf_cutting_job, stock_entry=stock_entry)
 	elif flow == PROCESSING_FLOW and stock_entry.get("gf_processing_job"):
 		if frappe.db.exists("Glass Processing Job", stock_entry.gf_processing_job):
-			lock_job("Glass Processing Job", stock_entry.gf_processing_job)
+			lock_job("Glass Processing Job", stock_entry.gf_processing_job, allow_snapshot_reset=False)
 		job = frappe.get_doc("Glass Processing Job", stock_entry.gf_processing_job)
 		assert_movement_belongs(
 			stock_entry,
@@ -497,6 +510,9 @@ def on_cancel_stock_entry(stock_entry) -> None:
 			job = frappe.get_doc("Cutting Job", stock_entry.gf_cutting_job)
 			sync_sales_order_quantities(job, flow=CUTTING_FLOW, exclude_stock_entry=stock_entry.name)
 			sync_cutting_job_posted_scrap(job, exclude_stock_entry=stock_entry.name)
+			from glass_factory.glass_factory.optimization.lifecycle import sync_cutting_job_plan_allocations
+
+			sync_cutting_job_plan_allocations(job.name, exclude_stock_entry=stock_entry.name)
 			if (
 				cint(job.docstatus) == 1
 				and job.status in ("Cut Stock Posted", "Processing Started", "Completed")

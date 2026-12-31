@@ -532,10 +532,11 @@
 		`;
 	}
 
-	function syncFormAfterServerAction(frm, dlg, actionMessage, indicator = "green") {
+	function syncFormAfterServerAction(frm, dlg, actionMessage, indicator = "green", options = {}) {
 		flushOpenExecutionInputs(frm);
+		const forceReload = Boolean(options && options.forceReload);
 		const isDirty = typeof frm.is_dirty === "function" ? frm.is_dirty() : false;
-		if (isDirty) {
+		if (isDirty && !forceReload) {
 			if (dlg && typeof dlg.hide === "function") dlg.hide();
 			frappe.show_alert({
 				message: __("{0} Unsaved local edits were preserved; reload before submitting.", [actionMessage]),
@@ -825,6 +826,13 @@
 		const doctype = frm.doc.doctype || frm.doctype;
 		const name = frm.doc.name;
 		let inFlight = false;
+		let completed = false;
+		const resetControl = () => {
+			if (!completed) {
+				inFlight = false;
+				setDialogPrimaryDisabled(dlg, false);
+			}
+		};
 		const dlg = new frappe.ui.Dialog({
 			title: __("Cancel {0} — {1}", [doctype, name]),
 			fields: [
@@ -841,7 +849,7 @@
 			],
 			primary_action_label: __("Cancel Document"),
 			primary_action(values) {
-				if (inFlight) return;
+				if (inFlight || completed) return;
 				const reason = String((values && values.reason) || "").trim();
 				if (!reason) {
 					frappe.msgprint(__("A cancellation reason is required."));
@@ -857,19 +865,34 @@
 						reason,
 					},
 					freeze: true,
-					callback({ message: res }) {
+					callback({ message: res } = {}) {
 						if (res && res.ok) {
-							syncFormAfterServerAction(frm, dlg, res.message || __("Document cancelled."), "orange").finally(() => {
+							completed = true;
+							syncFormAfterServerAction(
+								frm,
+								dlg,
+								res.message || __("Document cancelled."),
+								"orange",
+								{ forceReload: true }
+							).finally(() => {
 								inFlight = false;
 							});
 						} else {
-							inFlight = false;
-							setDialogPrimaryDisabled(dlg, false);
+							resetControl();
+							frappe.msgprint({
+								title: __("Cancellation Incomplete"),
+								indicator: "red",
+								message: (res && res.message) || __("The server did not confirm cancellation. Reload the document and retry if still submitted."),
+							});
 						}
 					},
 					error() {
-						inFlight = false;
-						setDialogPrimaryDisabled(dlg, false);
+						resetControl();
+					},
+					always() {
+						// Frappe request.js can return early on QueryDeadlockError/QueryTimeoutError/401/403
+						// without invoking error(); always() prevents permanently disabled controls.
+						resetControl();
 					},
 				});
 			},
