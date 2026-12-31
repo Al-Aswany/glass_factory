@@ -72,6 +72,12 @@ def _columns(*, show_costs: bool = True) -> List[Dict]:
 			 "fieldtype": "Data", "width": 135},
 		])
 	cols.extend([
+		{"fieldname": "qty_committed", "label": _("Committed Qty"),
+		 "fieldtype": "Float", "precision": 2, "width": 110},
+		{"fieldname": "qty_available", "label": _("Available Qty"),
+		 "fieldtype": "Float", "precision": 2, "width": 110},
+		{"fieldname": "availability_status", "label": _("Availability"),
+		 "fieldtype": "Data", "width": 135},
 		{"fieldname": "cutting_job", "label": _("Source Cutting Job"),
 		 "fieldtype": "Link", "options": "Cutting Job", "width": 160},
 		{"fieldname": "source_voucher", "label": _("Source Receipt Voucher"),
@@ -581,6 +587,58 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 		):
 			cj_meta_map[str(cj["name"])] = dict(cj)
 
+	# Bounded single commitment lookup across allowed companies (never one query per row).
+	commitments_by_key: dict[tuple[str, str, str], float] | None = {}
+	try:
+		from glass_factory.glass_factory.optimization.stock_selector import FrappeStockBackend
+
+		backend = FrappeStockBackend()
+		if allowed_companies is None:
+			raw_comms = backend.get_existing_commitments()
+		else:
+			raw_comms = []
+			for comp_name in allowed_companies:
+				raw_comms.extend(backend.get_existing_commitments(company=comp_name))
+		for comm in raw_comms:
+			if str(comm.get("conflict_level") or "") != "firm":
+				continue
+			k = (
+				str(comm.get("item_code") or ""),
+				str(comm.get("warehouse") or ""),
+				str(comm.get("batch_no") or ""),
+			)
+			commitments_by_key[k] = flt(commitments_by_key.get(k, 0.0) + flt(comm.get("qty")), 6)
+	except Exception:
+		commitments_by_key = None
+
+	def _availability_for(ic: str, wh_name: str, bn: str, on_hand: float) -> tuple[float | None, float | None, str]:
+		if on_hand <= 0:
+			return 0.0, 0.0, "Zero Stock"
+		if not bn or commitments_by_key is None:
+			return None, None, "Unknown"
+		committed = flt(commitments_by_key.get((ic, wh_name, bn), 0.0), 6)
+		available = max(0.0, flt(on_hand - committed, 6))
+		if committed <= 1e-6:
+			status = "Available"
+		elif available <= 1e-6:
+			status = "Reserved"
+		else:
+			status = "Partially Reserved"
+		return committed, available, status
+
+	# Permission checks for origin links (bounded per unique doc name)
+	cj_read_cache: dict[str, bool] = {}
+
+	def _can_read_cj(cj_name: str) -> bool:
+		if not cj_name:
+			return False
+		if cj_name not in cj_read_cache:
+			try:
+				cj_read_cache[cj_name] = bool(frappe.has_permission("Cutting Job", "read", doc=cj_name))
+			except Exception:
+				cj_read_cache[cj_name] = False
+		return cj_read_cache[cj_name]
+
 	today_date = getdate(nowdate())
 	rows: List[Dict] = []
 	seen_item_wh: set[tuple[str, str]] = set()
@@ -635,13 +693,17 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 			if cutting_job_filter and prov["cutting_job"] != cutting_job_filter:
 				continue
 
+			on_hand = flt(b_entry["qty"])
+			qty_comm, qty_avail, avail_status = _availability_for(item_code, wh, batch_no, on_hand)
+			cj_name = str(prov.get("cutting_job") or "")
+			cj_readable = _can_read_cj(cj_name) if cj_name else False
 			row = _make_row(
 				item,
 				batch_no=batch_no,
 				length=length,
 				width=width,
 				area_m2=area_m2,
-				qty=flt(b_entry["qty"]),
+				qty=on_hand,
 				warehouse=wh,
 				company=b_entry.get("company") or str(bin_rec.get("company") or ""),
 				val_rate=val_info["valuation_rate"],
@@ -650,6 +712,10 @@ def _data(filters: Dict, *, show_costs: bool = True) -> List[Dict]:
 				prov=prov,
 				age_days=_calc_age_days(prov["receipt_date"], bm.get("creation") or item.get("creation")),
 				show_costs=show_costs,
+				qty_committed=qty_comm,
+				qty_available=qty_avail,
+				availability_status=avail_status,
+				cutting_job_readable=cj_readable,
 			)
 			rows.append(row)
 
@@ -762,7 +828,17 @@ def _make_row(
 	prov: Mapping[str, Any],
 	age_days: int,
 	show_costs: bool,
+	qty_committed: float | None = None,
+	qty_available: float | None = None,
+	availability_status: str = "Unknown",
+	cutting_job_readable: bool = False,
 ) -> dict[str, Any]:
+	raw_cj = str(prov.get("cutting_job") or "")
+	raw_origin = str(prov.get("source_origin") or "Source Unavailable")
+	cj_out = raw_cj if (raw_cj and cutting_job_readable) else ""
+	origin_out = (
+		("Restricted Cutting Job" if (raw_cj and not cutting_job_readable) else raw_origin)
+	)
 	row: dict[str, Any] = {
 		"item_code": item["name"],
 		"item_name": item.get("item_name") or item["name"],
@@ -772,12 +848,17 @@ def _make_row(
 		"length_mm": int(length),
 		"width_mm": int(width),
 		"area_m2": round(area_m2, 3),
+		"exact_area_m2": round(area_m2, 6),
 		"qty_on_hand": flt(qty, 6),
+		"qty_committed": flt(qty_committed, 6) if qty_committed is not None else None,
+		"qty_available": flt(qty_available, 6) if qty_available is not None else None,
+		"availability_status": availability_status,
 		"warehouse": warehouse,
 		"company": company,
-		"cutting_job": str(prov.get("cutting_job") or ""),
+		"cutting_job": cj_out,
+		"cutting_job_readable": bool(cutting_job_readable and raw_cj),
 		"source_voucher": str(prov.get("source_voucher") or ""),
-		"source_origin": str(prov.get("source_origin") or "Source Unavailable"),
+		"source_origin": origin_out,
 		"receipt_date": str(prov.get("receipt_date") or ""),
 		"age_days": int(age_days),
 	}
@@ -992,6 +1073,9 @@ def _message(rows: List[Dict], filters: Dict, *, show_costs: bool = True) -> str
 				<div class="rm-tile-foot">
 					<span title="Warehouse">📦 {frappe.utils.escape_html(warehouses)}</span>
 					<span title="Source origin">🔧 {job_html}</span>
+					<button type="button" class="rm-batch-btn" data-rm-view-batches="{frappe.utils.escape_html(it["item_code"])}">
+						View Batches ({len(it["batch_details"]) or 1})
+					</button>
 				</div>
 			</div>
 		</div>
@@ -1117,5 +1201,13 @@ def _styles() -> str:
 .rm-link:hover { text-decoration: underline; }
 .rm-multi { color: #d97706; font-weight: 600; }
 .rm-muted { color: var(--text-muted); }
+.rm-batch-btn {
+	margin-top: 6px; min-height: 44px; min-width: 44px; width: 100%;
+	padding: 8px 12px; border-radius: 7px; border: 1px solid #08665c;
+	background: #ffffff; color: #08665c; font: 600 12px/1.2 system-ui, sans-serif;
+	cursor: pointer;
+}
+.rm-batch-btn:hover { background: #eaf7f4; }
+.rm-batch-btn:focus-visible { outline: 3px solid #3c87d0; outline-offset: 2px; }
 </style>
 """

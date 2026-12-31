@@ -91,16 +91,48 @@ def execute(filters=None):
 				"datatype": "Data",
 			},
 		])
-	return columns, data, None, None, summary
+	has_unconfirmed = any(
+		str(r.get("metric_basis") or "") not in ("Posted Actual", "Confirmed Execution", "Legacy Posted", "Legacy")
+		for r in data
+	)
+	message = (
+		_(
+			"KPI cards aggregate summed compatible areas across confirmed/legacy jobs only (never averaged job percentages). "
+			"Unconfirmed rows show <b>Planned</b> / <b>Projected Scrap</b> (3-decimal stock precision) separately from <b>Posted Scrap</b> and exact <b>Rounding Difference</b>."
+		)
+		if has_unconfirmed
+		else None
+	)
+	return columns, data, message, None, summary
 
 
 def _columns(*, show_costs: bool = True) -> List[Dict]:
 	cols = [
 		{"fieldname": "cutting_job", "label": _("Cutting Job"), "fieldtype": "Link",
-		 "options": "Cutting Job", "width": 130},
-		{"fieldname": "execution_status", "label": _("Execution Status"), "fieldtype": "Data", "width": 120},
+		 "options": "Cutting Job", "width": 135},
 		{"fieldname": "manufacturing_outcome", "label": _("Manufacturing Outcome"), "fieldtype": "Data", "width": 220},
 		{"fieldname": "metric_basis", "label": _("Metric Basis"), "fieldtype": "Data", "width": 150},
+		{"fieldname": "scrap_posting_status", "label": _("Scrap Posting Status"), "fieldtype": "Data",
+		 "width": 155},
+		{"fieldname": "raw_area_m2", "label": _("Raw Input Area (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 135},
+		{"fieldname": "finished_area_m2", "label": _("Actual Accepted Area (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 155},
+		{"fieldname": "remnant_area_m2", "label": _("Actual Recovered Remnant Area (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 175},
+		{"fieldname": "waste_area_m2", "label": _("Total Irrecoverable Waste (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 165},
+		{"fieldname": "projected_scrap_m2", "label": _("Projected Scrap Area (m²)"), "fieldtype": "Float",
+		 "precision": 3, "width": 150},
+		{"fieldname": "posted_scrap_m2", "label": _("Posted Scrap Area (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 145},
+		{"fieldname": "reconciliation_diff_m2", "label": _("Rounding Difference (m²)"), "fieldtype": "Float",
+		 "precision": 6, "width": 145},
+		{"fieldname": "production_yield_percent", "label": _("Finished Piece Yield %"), "fieldtype": "Percent", "width": 140},
+		{"fieldname": "remnant_percent", "label": _("Reusable Remnant Recovery %"), "fieldtype": "Percent", "width": 160},
+		{"fieldname": "waste_percent", "label": _("Irrecoverable Waste %"), "fieldtype": "Percent", "width": 135},
+		{"fieldname": "utilization_percent", "label": _("Total Material Utilization %"), "fieldtype": "Percent", "width": 150},
+		{"fieldname": "execution_status", "label": _("Execution Status"), "fieldtype": "Data", "width": 120},
 		{"fieldname": "company", "label": _("Company"), "fieldtype": "Link",
 		 "options": "Company", "width": 110},
 		{"fieldname": "raw_sheet_item", "label": _("Raw Sheet Item"), "fieldtype": "Link",
@@ -110,12 +142,6 @@ def _columns(*, show_costs: bool = True) -> List[Dict]:
 		{"fieldname": "qty_accepted", "label": _("Accepted Qty"), "fieldtype": "Float", "width": 95},
 		{"fieldname": "qty_broken", "label": _("Broken Qty"), "fieldtype": "Float", "width": 90},
 		{"fieldname": "qty_remaining", "label": _("Remaining Qty"), "fieldtype": "Float", "width": 100},
-		{"fieldname": "raw_area_m2", "label": _("Raw Input Area (m²)"), "fieldtype": "Float",
-		 "precision": 6, "width": 130},
-		{"fieldname": "finished_area_m2", "label": _("Actual Accepted Area (m²)"), "fieldtype": "Float",
-		 "precision": 6, "width": 155},
-		{"fieldname": "remnant_area_m2", "label": _("Actual Recovered Remnant Area (m²)"), "fieldtype": "Float",
-		 "precision": 6, "width": 175},
 		{"fieldname": "broken_area_m2", "label": _("Broken Area (m²)"), "fieldtype": "Float",
 		 "precision": 6, "width": 125},
 		{"fieldname": "kerf_trim_area_m2", "label": _("Kerf and Trim Area (m²)"), "fieldtype": "Float",
@@ -124,25 +150,11 @@ def _columns(*, show_costs: bool = True) -> List[Dict]:
 		 "precision": 6, "width": 145},
 		{"fieldname": "other_scrap_area_m2", "label": _("Other Scrap Area (m²)"), "fieldtype": "Float",
 		 "precision": 6, "width": 140},
-		{"fieldname": "waste_area_m2", "label": _("Total Irrecoverable Waste (m²)"), "fieldtype": "Float",
-		 "precision": 6, "width": 165},
-		{"fieldname": "projected_scrap_m2", "label": _("Projected Scrap Area (m²)"), "fieldtype": "Float",
-		 "precision": 3, "width": 150},
-		{"fieldname": "posted_scrap_m2", "label": _("Posted Scrap Area (m²)"), "fieldtype": "Float",
-		 "precision": 6, "width": 140},
-		{"fieldname": "scrap_posting_status", "label": _("Scrap Posting Status"), "fieldtype": "Data",
-		 "width": 155},
-		{"fieldname": "reconciliation_diff_m2", "label": _("Rounding Difference (m²)"), "fieldtype": "Float",
-		 "precision": 6, "width": 145},
 	]
 	if show_costs:
 		cols.append({"fieldname": "total_scrap_cost", "label": _("Total Scrap Cost"), "fieldtype": "Currency", "width": 130})
 	cols.extend([
 		{"fieldname": "qty_produced", "label": _("Qty Produced"), "fieldtype": "Float", "width": 95},
-		{"fieldname": "production_yield_percent", "label": _("Finished Piece Yield %"), "fieldtype": "Percent", "width": 140},
-		{"fieldname": "remnant_percent", "label": _("Reusable Remnant Recovery %"), "fieldtype": "Percent", "width": 160},
-		{"fieldname": "waste_percent", "label": _("Irrecoverable Waste %"), "fieldtype": "Percent", "width": 135},
-		{"fieldname": "utilization_percent", "label": _("Total Material Utilization %"), "fieldtype": "Percent", "width": 150},
 		{"fieldname": "area_balance_status", "label": _("Area Balance"), "fieldtype": "Data", "width": 135},
 		{"fieldname": "source_warehouse", "label": _("Source Warehouse"), "fieldtype": "Link",
 		 "options": "Warehouse", "width": 150},

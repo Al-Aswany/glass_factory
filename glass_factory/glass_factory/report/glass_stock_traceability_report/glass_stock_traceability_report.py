@@ -33,21 +33,49 @@ def execute(filters=None):
 	filters = filters or {}
 	columns = _columns()
 	data = _data(filters)
-	return columns, data
+	message = _(
+		"<b>Historical receipt note:</b> <i>Processing Eligible</i> = <b>Yes</b> records that the cutting event (Repack #1) "
+		"posted positive Cut WIP stock. It does <b>not</b> mean pieces are still waiting to be processed now. "
+		"See <i>Glass Production Progress Report</i> or the Cutting Job workspace for current <i>Ready for Processing Qty</i>."
+	)
+	summary = _summary(data)
+	return columns, data, message, None, summary
+
+
+def _summary(rows: List[Dict]) -> List[Dict]:
+	if not rows:
+		return []
+	eligible_events = sum(1 for r in rows if r.get("processing_eligible") == "Yes")
+	posted_wip = sum(flt(r.get("posted_cut_wip_qty")) for r in rows)
+	posted_rem = sum(flt(r.get("posted_remnant_qty")) for r in rows)
+	posted_scrap = sum(flt(r.get("posted_scrap_area")) for r in rows)
+	return [
+		{"label": _("Events Shown"), "value": len(rows), "indicator": "Blue", "datatype": "Int"},
+		{"label": _("Historical Cut WIP Receipts"), "value": eligible_events, "indicator": "Green", "datatype": "Int"},
+		{"label": _("Posted Cut WIP (pcs)"), "value": f"{posted_wip:,.0f}", "indicator": "Green", "datatype": "Data"},
+		{"label": _("Posted Remnants (pcs)"), "value": f"{posted_rem:,.0f}", "indicator": "Blue", "datatype": "Data"},
+		{"label": _("Posted Scrap (m²)"), "value": f"{posted_scrap:,.3f}", "indicator": "Orange", "datatype": "Data"},
+	]
 
 
 def _columns() -> List[Dict]:
 	return [
-		{"fieldname": "specification", "label": _("Specification"), "fieldtype": "Link",
-		 "options": "Glass Product Specification", "width": 150},
-		{"fieldname": "customer", "label": _("Customer"), "fieldtype": "Link",
-		 "options": "Customer", "width": 130},
 		{"fieldname": "sales_order", "label": _("Sales Order"), "fieldtype": "Link",
-		 "options": "Sales Order", "width": 130},
+		 "options": "Sales Order", "width": 135},
 		{"fieldname": "cutting_job", "label": _("Cutting Job"), "fieldtype": "Link",
 		 "options": "Cutting Job", "width": 140},
 		{"fieldname": "processing_job", "label": _("Processing Job"), "fieldtype": "Link",
 		 "options": "Glass Processing Job", "width": 140},
+		{"fieldname": "status", "label": _("Status"), "fieldtype": "Data", "width": 230},
+		{"fieldname": "posted_cut_wip_qty", "label": _("Posted Cut WIP Qty"), "fieldtype": "Float", "width": 135},
+		{"fieldname": "processing_eligible", "label": _("Processing Eligible (Historical Receipt)"), "fieldtype": "Data", "width": 175},
+		{"fieldname": "posted_remnant_qty", "label": _("Posted Remnant Qty"), "fieldtype": "Float", "width": 135},
+		{"fieldname": "posted_scrap_area", "label": _("Posted Scrap (m²)"), "fieldtype": "Float",
+		 "precision": 3, "width": 125},
+		{"fieldname": "specification", "label": _("Specification"), "fieldtype": "Link",
+		 "options": "Glass Product Specification", "width": 150},
+		{"fieldname": "customer", "label": _("Customer"), "fieldtype": "Link",
+		 "options": "Customer", "width": 130},
 		{"fieldname": "raw_item", "label": _("Raw Item"), "fieldtype": "Link",
 		 "options": "Item", "width": 170},
 		{"fieldname": "wip_item", "label": _("WIP Item"), "fieldtype": "Link",
@@ -60,19 +88,13 @@ def _columns() -> List[Dict]:
 		 "options": "Warehouse", "width": 140},
 		{"fieldname": "finished_warehouse", "label": _("Finished Warehouse"), "fieldtype": "Link",
 		 "options": "Warehouse", "width": 150},
-		{"fieldname": "posted_cut_wip_qty", "label": _("Posted Cut WIP Qty"), "fieldtype": "Float", "width": 130},
-		{"fieldname": "posted_remnant_qty", "label": _("Posted Remnant Qty"), "fieldtype": "Float", "width": 135},
 		{"fieldname": "posted_remnant_items", "label": _("Posted Remnant Items"), "fieldtype": "Data", "width": 200},
-		{"fieldname": "posted_scrap_area", "label": _("Posted Scrap (m²)"), "fieldtype": "Float",
-		 "precision": 3, "width": 125},
-		{"fieldname": "processing_eligible", "label": _("Processing Eligible"), "fieldtype": "Data", "width": 125},
 		{"fieldname": "cutting_stock_entry", "label": _("Cutting Stock Entry"), "fieldtype": "Link",
 		 "options": "Stock Entry", "width": 140},
 		{"fieldname": "processing_stock_entry", "label": _("Processing Stock Entry"), "fieldtype": "Link",
 		 "options": "Stock Entry", "width": 150},
 		{"fieldname": "delivery_note", "label": _("Delivery Note"), "fieldtype": "Link",
 		 "options": "Delivery Note", "width": 130},
-		{"fieldname": "status", "label": _("Status"), "fieldtype": "Data", "width": 230},
 		{"fieldname": "company", "label": _("Company"), "fieldtype": "Link",
 		 "options": "Company", "width": 110},
 	]
