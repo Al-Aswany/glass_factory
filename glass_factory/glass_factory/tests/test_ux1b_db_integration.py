@@ -588,14 +588,18 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		}).insert(ignore_permissions=True)
 		self.assertFalse(get_cancellation_blockers("Stock Entry", ord_se.name)["applicable"])
 
-		# Record actual Stock User / Accounts User read behavior for handover accuracy
+		# UX-1B.1: Glass Stock User has read-only access on Glass Processing Job,
+		# CAN review/submit Repack #2, and CANNOT write PJ fields or run operations.
 		frappe.set_user(users["stock"])
-		stock_can_read_pj = bool(frappe.has_permission("Glass Processing Job", "read", doc=pj))
-		stock_can_write_pj = bool(frappe.has_permission("Glass Processing Job", "write", doc=pj))
-		if not stock_can_write_pj:
-			with self.assertRaises(frappe.PermissionError):
-				submit_reviewed_processing_stock_movement(pj.name, se2_name, 1, pj.modified, se2.modified)
-		self.assertIsInstance(stock_can_read_pj, bool)
+		self.assertTrue(bool(frappe.has_permission("Glass Processing Job", "read", doc=pj)))
+		self.assertFalse(bool(frappe.has_permission("Glass Processing Job", "write", doc=pj)))
+		rev_stock = get_processing_output_review(pj.name)
+		self.assertEqual(_find_cost_keys(rev_stock), [])
+		self.assertTrue(rev_stock["can_submit_movement"])
+		self.assertFalse(rev_stock["can_complete_job"])
+		first_op_id = pj.operations[0].name if pj.operations else "op_missing"
+		with self.assertRaises(frappe.PermissionError):
+			run_processing_workspace_action(pj.name, f"start_operation::{first_op_id}", pj.modified)
 
 		# Remnant Inventory cost redaction for non-cost role
 		frappe.set_user(users["cutter"])
@@ -725,6 +729,309 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		self.assertEqual(flt(ctx_multi["inputs"][0]["remaining_wip_qty"]), 1.0)
 		self.assertEqual(flt(ctx_multi["inputs"][1]["remaining_wip_qty"]), 1.0)
 		self.assertEqual(flt(ctx_multi["total_input_nos"]), 3.0)
+
+	def test_07_non_admin_r1_r2_posting_matrix(self):
+		"""Real non-Admin R1 & R2 posting without Administrator, System Manager, or Stock User."""
+		other_co = "Glass Validation" if self.company != "Glass Validation" else "Other Glass Co"
+		users = {
+			"cutter": _ensure_temp_user("ux1b1-cut@validation.local", ["Glass Cutting Operator"], self.company),
+			"processor": _ensure_temp_user("ux1b1-proc@validation.local", ["Glass Processing Operator"], self.company),
+			"stock": _ensure_temp_user("ux1b1-stock@validation.local", ["Glass Stock User"], self.company),
+			"manager": _ensure_temp_user("ux1b1-mgr@validation.local", ["Glass Manager"], self.company),
+			"planner": _ensure_temp_user("ux1b1-plan@validation.local", ["Glass Production Planner"], self.company),
+			"sales": _ensure_temp_user("ux1b1-sales@validation.local", ["Glass Sales User"], self.company),
+			"accounts": _ensure_temp_user("ux1b1-acct@validation.local", ["Accounts User"], self.company),
+			"general": _ensure_temp_user("ux1b1-gen@validation.local", ["Stock Manager"], self.company),
+			"other_co": _ensure_temp_user("ux1b1-other@validation.local", ["Glass Manager"], other_co),
+		}
+		for k in ("cutter", "processor", "stock", "manager"):
+			roles = set(frappe.get_roles(users[k]))
+			self.assertNotIn("System Manager", roles)
+			self.assertNotIn("Stock User", roles)
+
+		def _prep_confirmed_cj():
+			frappe.set_user("Administrator")
+			_raw, _so, _soi, _bn, _rcpt, cj = self._setup_precision_job(qty_pieces=4.0, receive_qty=3.0)
+			initialize_actual_execution(cj.name, use_planned_as_actual=1, overwrite_existing=0, expected_modified=cj.modified)
+			cj.reload()
+			confirm_cutting_execution(cj.name, execution_remarks="ux1b1 non-admin", expected_modified=cj.modified)
+			cj.reload()
+			cj.submit()
+			cj.reload()
+			return cj
+
+		# 1. Glass Cutting Operator creates & submits reviewed R1 (cost-free, balanced SLE/GL, real SABB)
+		cj_cut = _prep_confirmed_cj()
+		frappe.set_user(users["cutter"])
+		cj_u = frappe.get_doc("Cutting Job", cj_cut.name)
+		se1_cut = cj_u.create_repack_stock_entry()["stock_entry"]
+		cj_u.reload()
+		se1_cut_mod = frappe.db.get_value("Stock Entry", se1_cut, "modified")
+		res1_cut = submit_reviewed_cutting_stock_movement(cj_u.name, se1_cut, str(cj_u.modified), str(se1_cut_mod))
+		self.assertTrue(res1_cut["ok"])
+		self.assertEqual(_find_cost_keys(res1_cut), [])
+		frappe.set_user("Administrator")
+		self.assertEqual(cint(frappe.db.get_value("Stock Entry", se1_cut, "docstatus")), 1)
+		self.assertTrue(frappe.db.count("Serial and Batch Bundle", {"voucher_no": se1_cut, "docstatus": 1}) > 0)
+		_run_pending_reposts_if_any([se1_cut])
+		_assert_gl_balanced(self, se1_cut)
+
+		# 2. Glass Processing Operator runs ops, creates & submits reviewed R2 (cost-free, balanced SLE/GL, real SABB)
+		cj_cut.reload()
+		pj_proc = frappe.get_doc("Glass Processing Job", cj_cut.start_processing()["processing_job"])
+		pj_proc.submit()
+		frappe.set_user(users["processor"])
+		pj_p = frappe.get_doc("Glass Processing Job", pj_proc.name)
+		for op in pj_p.operations:
+			res_s = run_processing_workspace_action(pj_p.name, f"start_operation::{op.name}", str(pj_p.modified))
+			pj_p.reload()
+			self.assertTrue(res_s["ok"])
+			res_c = run_processing_workspace_action(pj_p.name, f"complete_operation::{op.name}", str(pj_p.modified))
+			pj_p.reload()
+			self.assertTrue(res_c["ok"])
+		ws_p = get_processing_job_workspace_context(pj_p.name)
+		rev_p = get_processing_output_review(pj_p.name)
+		self.assertEqual(_find_cost_keys(ws_p), [])
+		self.assertNotIn("valuation", rev_p)
+		se2_proc = pj_p.create_repack_stock_entry()["stock_entry"]
+		pj_p.reload()
+		se2_proc_mod = frappe.db.get_value("Stock Entry", se2_proc, "modified")
+		res2_proc = submit_reviewed_processing_stock_movement(pj_p.name, se2_proc, 1, str(pj_p.modified), str(se2_proc_mod))
+		self.assertTrue(res2_proc["ok"])
+		self.assertEqual(_find_cost_keys(res2_proc), [])
+		frappe.set_user("Administrator")
+		self.assertEqual(cint(frappe.db.get_value("Stock Entry", se2_proc, "docstatus")), 1)
+		self.assertTrue(frappe.db.count("Serial and Batch Bundle", {"voucher_no": se2_proc, "docstatus": 1}) > 0)
+		_run_pending_reposts_if_any([se2_proc])
+		_assert_gl_balanced(self, se2_proc)
+
+		# 3. Glass Stock User submits R1 & R2, reads PJ workspace/review cost-free, CANNOT mutate PJ or ops
+		cj_stk = _prep_confirmed_cj()
+		frappe.set_user(users["stock"])
+		cj_su = frappe.get_doc("Cutting Job", cj_stk.name)
+		se1_stk = cj_su.create_repack_stock_entry()["stock_entry"]
+		cj_su.reload()
+		se1_stk_mod = frappe.db.get_value("Stock Entry", se1_stk, "modified")
+		res1_stk = submit_reviewed_cutting_stock_movement(cj_su.name, se1_stk, str(cj_su.modified), str(se1_stk_mod))
+		self.assertTrue(res1_stk["ok"])
+		self.assertEqual(_find_cost_keys(res1_stk), [])
+		frappe.set_user("Administrator")
+		cj_stk.reload()
+		pj_stk = frappe.get_doc("Glass Processing Job", cj_stk.start_processing()["processing_job"])
+		pj_stk.submit()
+		first_op_name = pj_stk.operations[0].name if pj_stk.operations else "op_missing"
+		for op in pj_stk.operations:
+			pj_stk.run_action(f"start_operation::{op.name}")
+			pj_stk.run_action(f"complete_operation::{op.name}")
+		pj_stk.reload()
+		frappe.set_user(users["stock"])
+		ws_stk = get_processing_job_workspace_context(pj_stk.name)
+		rev_stk = get_processing_output_review(pj_stk.name)
+		self.assertEqual(_find_cost_keys(ws_stk), [])
+		self.assertNotIn("valuation", rev_stk)
+		self.assertTrue(rev_stk["can_create_draft_movement"])
+		# Denied shop-floor & field mutations
+		with self.assertRaises(frappe.PermissionError):
+			run_processing_workspace_action(pj_stk.name, f"start_operation::{first_op_name}", str(pj_stk.modified))
+		with self.assertRaises(frappe.PermissionError):
+			pj_mut = frappe.get_doc("Glass Processing Job", pj_stk.name)
+			pj_mut.remarks = "unauthorized stock user edit"
+			pj_mut.save()
+		# Allowed R2 create + reviewed submit
+		pj_su = frappe.get_doc("Glass Processing Job", pj_stk.name)
+		se2_stk = pj_su.create_repack_stock_entry()["stock_entry"]
+		pj_su.reload()
+		se2_stk_mod = frappe.db.get_value("Stock Entry", se2_stk, "modified")
+		res2_stk = submit_reviewed_processing_stock_movement(pj_su.name, se2_stk, 1, str(pj_su.modified), str(se2_stk_mod))
+		self.assertTrue(res2_stk["ok"])
+		self.assertEqual(_find_cost_keys(res2_stk), [])
+		# Even after Final Stock Posted, read-only Glass Stock User CANNOT complete the job
+		with self.assertRaises(frappe.PermissionError):
+			frappe.get_doc("Glass Processing Job", pj_stk.name).complete_job()
+		frappe.set_user("Administrator")
+		_run_pending_reposts_if_any([se1_stk, se2_stk])
+		_assert_gl_balanced(self, se1_stk)
+		_assert_gl_balanced(self, se2_stk)
+
+		# 4. Glass Manager (no System Manager) posts R1 & R2 with costs intact and cancels in reverse order
+		cj_mgr = _prep_confirmed_cj()
+		frappe.set_user(users["manager"])
+		cj_m = frappe.get_doc("Cutting Job", cj_mgr.name)
+		se1_mgr = cj_m.create_repack_stock_entry()["stock_entry"]
+		cj_m.reload()
+		se1_mgr_mod = frappe.db.get_value("Stock Entry", se1_mgr, "modified")
+		self.assertTrue(submit_reviewed_cutting_stock_movement(cj_m.name, se1_mgr, str(cj_m.modified), str(se1_mgr_mod))["ok"])
+		cj_m.reload()
+		pj_m = frappe.get_doc("Glass Processing Job", cj_m.start_processing()["processing_job"])
+		pj_m.submit()
+		for op in pj_m.operations:
+			pj_m.run_action(f"start_operation::{op.name}")
+			pj_m.run_action(f"complete_operation::{op.name}")
+		pj_m.reload()
+		rev_mgr = get_processing_output_review(pj_m.name)
+		self.assertTrue(rev_mgr["can_view_costs"])
+		self.assertIn("valuation", rev_mgr)
+		se2_mgr = pj_m.create_repack_stock_entry()["stock_entry"]
+		pj_m.reload()
+		se2_mgr_mod = frappe.db.get_value("Stock Entry", se2_mgr, "modified")
+		self.assertTrue(submit_reviewed_processing_stock_movement(pj_m.name, se2_mgr, 1, str(pj_m.modified), str(se2_mgr_mod))["ok"])
+		for dt, nm in (
+			("Stock Entry", se2_mgr),
+			("Glass Processing Job", pj_m.name),
+			("Stock Entry", se1_mgr),
+			("Cutting Job", cj_m.name),
+		):
+			mc.cancel_glass_manufacturing_document(dt, nm, "ux1b1 manager reverse cancel")
+		frappe.set_user("Administrator")
+		_run_pending_reposts_if_any([se1_mgr, se2_mgr])
+		_assert_gl_balanced(self, se1_mgr)
+		_assert_gl_balanced(self, se2_mgr)
+
+		# 5. Negative gates on fresh draft R1 & R2
+		cj_neg = _prep_confirmed_cj()
+		se1_neg = cj_neg.create_repack_stock_entry()["stock_entry"]
+		cj_neg.reload()
+		se1_neg_mod = frappe.db.get_value("Stock Entry", se1_neg, "modified")
+		for denied_key in ("planner", "sales", "accounts", "general", "other_co"):
+			frappe.set_user(users[denied_key])
+			with self.assertRaises(frappe.PermissionError, msg=f"{denied_key} must be denied R1 submit"):
+				submit_reviewed_cutting_stock_movement(cj_neg.name, se1_neg, str(cj_neg.modified), str(se1_neg_mod))
+			with self.assertRaises(frappe.PermissionError, msg=f"{denied_key} must be denied R2 submit"):
+				submit_reviewed_processing_stock_movement(pj_stk.name, se2_stk, 1, str(pj_stk.modified), str(se2_stk_mod))
+		frappe.set_user("Administrator")
+
+	def test_08_r1_and_r2_savepoint_rollback_on_mid_submit_failure(self):
+		"""Mid-submit error rolls back cleanly to savepoint with zero partial state."""
+		from unittest.mock import patch
+
+		_raw, _so, _soi, _bn, _rcpt, cj = self._setup_precision_job(qty_pieces=4.0, receive_qty=3.0)
+		initialize_actual_execution(cj.name, use_planned_as_actual=1, overwrite_existing=0, expected_modified=cj.modified)
+		cj.reload()
+		confirm_cutting_execution(cj.name, execution_remarks="rollback test", expected_modified=cj.modified)
+		cj.reload()
+		cj.submit()
+		se1_name = cj.create_repack_stock_entry()["stock_entry"]
+		cj.reload()
+		se1_mod = str(frappe.db.get_value("Stock Entry", se1_name, "modified"))
+
+		with patch("glass_factory.glass_factory.cutting_ux.mark_posted_after_submit", side_effect=RuntimeError("boom-r1")):
+			with self.assertRaises(RuntimeError):
+				submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), se1_mod)
+		self.assertEqual(cint(frappe.db.get_value("Stock Entry", se1_name, "docstatus")), 0)
+		self.assertEqual(frappe.db.count("Stock Ledger Entry", {"voucher_no": se1_name}), 0)
+		self.assertEqual(frappe.db.count("GL Entry", {"voucher_no": se1_name}), 0)
+		self.assertEqual(frappe.db.count("Serial and Batch Bundle", {"voucher_no": se1_name}), 0)
+
+		# Frappe resets transaction_writes=0 on ROLLBACK TO SAVEPOINT even inside an outer
+		# test transaction that already wrote fixtures; restore it so lock_job() does not
+		# issue a top-level rollback wiping the outer savepoint.
+		frappe.db.transaction_writes = max(getattr(frappe.db, "transaction_writes", 0), 1)
+		# Clean retry succeeds
+		self.assertTrue(submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), se1_mod)["ok"])
+		cj.reload()
+		self.assertEqual(cint(frappe.db.get_value("Stock Entry", se1_name, "docstatus")), 1)
+
+		# Now R2 mid-submit rollback
+		pj = frappe.get_doc("Glass Processing Job", cj.start_processing()["processing_job"])
+		pj.submit()
+		for op in pj.operations:
+			pj.run_action(f"start_operation::{op.name}")
+			pj.run_action(f"complete_operation::{op.name}")
+		pj.reload()
+		se2_name = pj.create_repack_stock_entry()["stock_entry"]
+		pj.reload()
+		se2_mod = str(frappe.db.get_value("Stock Entry", se2_name, "modified"))
+
+		with patch("glass_factory.glass_factory.processing_ux.mark_posted_after_submit", side_effect=RuntimeError("boom-r2")):
+			with self.assertRaises(RuntimeError):
+				submit_reviewed_processing_stock_movement(pj.name, se2_name, 1, str(pj.modified), se2_mod)
+		self.assertEqual(cint(frappe.db.get_value("Stock Entry", se2_name, "docstatus")), 0)
+		self.assertEqual(frappe.db.count("Stock Ledger Entry", {"voucher_no": se2_name}), 0)
+		self.assertEqual(frappe.db.count("GL Entry", {"voucher_no": se2_name}), 0)
+		self.assertEqual(frappe.db.count("Serial and Batch Bundle", {"voucher_no": se2_name}), 0)
+
+		frappe.db.transaction_writes = max(getattr(frappe.db, "transaction_writes", 0), 1)
+		# Clean retry succeeds
+		self.assertTrue(submit_reviewed_processing_stock_movement(pj.name, se2_name, 1, str(pj.modified), se2_mod)["ok"])
+		self.assertEqual(cint(frappe.db.get_value("Stock Entry", se2_name, "docstatus")), 1)
+		_run_pending_reposts_if_any([se1_name, se2_name])
+		_assert_gl_balanced(self, se1_name)
+		_assert_gl_balanced(self, se2_name)
+
+	def test_09_r1_and_r2_cancel_recovery_and_replacement_parity(self):
+		"""Mid-lifecycle cancel -> recover -> replace for both R1 and R2, then full reverse cancel."""
+		raw_item, _so, _soi, _bn, _rcpt, cj = self._setup_precision_job(qty_pieces=4.0, receive_qty=3.0)
+		base_raw_qty = flt(frappe.db.get_value("Bin", {"item_code": raw_item, "warehouse": self.raw_wh}, "actual_qty"))
+		initialize_actual_execution(cj.name, use_planned_as_actual=1, overwrite_existing=0, expected_modified=cj.modified)
+		cj.reload()
+		confirm_cutting_execution(cj.name, execution_remarks="recovery test", expected_modified=cj.modified)
+		cj.reload()
+		cj.submit()
+		se1_a = cj.create_repack_stock_entry()["stock_entry"]
+		cj.reload()
+		se1_a_mod = str(frappe.db.get_value("Stock Entry", se1_a, "modified"))
+		submit_reviewed_cutting_stock_movement(cj.name, se1_a, str(cj.modified), se1_a_mod)
+		cj.reload()
+
+		# Cancel R1 -> recover -> create & submit replacement R1
+		mc.cancel_glass_manufacturing_document("Stock Entry", se1_a, "ux1b1 recover r1")
+		cj.reload()
+		cj.recover_cancelled_stock_movement()
+		cj.reload()
+		self.assertFalse(cj.linked_stock_entry)
+		se1_b = cj.create_repack_stock_entry()["stock_entry"]
+		self.assertNotEqual(se1_a, se1_b)
+		cj.reload()
+		se1_b_mod = str(frappe.db.get_value("Stock Entry", se1_b, "modified"))
+		submit_reviewed_cutting_stock_movement(cj.name, se1_b, str(cj.modified), se1_b_mod)
+		cj.reload()
+		self.assertEqual(cint(frappe.db.get_value("Stock Entry", se1_b, "docstatus")), 1)
+		self.assertEqual(
+			flt(frappe.db.get_value("Bin", {"item_code": raw_item, "warehouse": self.raw_wh}, "actual_qty")),
+			flt(base_raw_qty - 1.0),
+		)
+
+		# Start PJ, post R2, cancel R2 -> recover -> replace R2
+		pj = frappe.get_doc("Glass Processing Job", cj.start_processing()["processing_job"])
+		pj.submit()
+		for op in pj.operations:
+			pj.run_action(f"start_operation::{op.name}")
+			pj.run_action(f"complete_operation::{op.name}")
+		pj.reload()
+		se2_a = pj.create_repack_stock_entry()["stock_entry"]
+		pj.reload()
+		se2_a_mod = str(frappe.db.get_value("Stock Entry", se2_a, "modified"))
+		submit_reviewed_processing_stock_movement(pj.name, se2_a, 1, str(pj.modified), se2_a_mod)
+		pj.reload()
+
+		mc.cancel_glass_manufacturing_document("Stock Entry", se2_a, "ux1b1 recover r2")
+		pj.reload()
+		pj.recover_cancelled_stock_movement()
+		pj.reload()
+		self.assertFalse(pj.linked_stock_entry)
+		se2_b = pj.create_repack_stock_entry()["stock_entry"]
+		self.assertNotEqual(se2_a, se2_b)
+		pj.reload()
+		se2_b_mod = str(frappe.db.get_value("Stock Entry", se2_b, "modified"))
+		submit_reviewed_processing_stock_movement(pj.name, se2_b, 1, str(pj.modified), se2_b_mod)
+		pj.reload()
+		self.assertEqual(cint(frappe.db.get_value("Stock Entry", se2_b, "docstatus")), 1)
+
+		# Full reverse-order cancellation R2 -> PJ -> R1 -> CJ leaves zero active blockers and exact raw stock
+		for dt, nm in (
+			("Stock Entry", se2_b),
+			("Glass Processing Job", pj.name),
+			("Stock Entry", se1_b),
+			("Cutting Job", cj.name),
+		):
+			mc.cancel_glass_manufacturing_document(dt, nm, "ux1b1 full reverse")
+		self.assertEqual(
+			flt(frappe.db.get_value("Bin", {"item_code": raw_item, "warehouse": self.raw_wh}, "actual_qty")),
+			base_raw_qty,
+		)
+		_run_pending_reposts_if_any([se1_a, se1_b, se2_a, se2_b])
+		_assert_gl_balanced(self, se1_b)
+		_assert_gl_balanced(self, se2_b)
 
 
 class TestUX1BGenuineConcurrency(unittest.TestCase):
@@ -861,6 +1168,121 @@ class TestUX1BGenuineConcurrency(unittest.TestCase):
 			if created_fy and frappe.db.exists("Fiscal Year", created_fy):
 				gl_cnt = frappe.db.count("GL Entry", {"fiscal_year": created_fy})
 				if gl_cnt == 0:
+					frappe.delete_doc("Fiscal Year", created_fy, ignore_permissions=True, force=True)
+					frappe.db.commit()  # nosemgrep — remove unused temp FY
+			_ = pre_counts, pre_fys
+
+	def test_concurrent_reviewed_r1_submission_posts_at_most_once(self):
+		"""Real 2-connection MariaDB race on submit_reviewed_cutting_stock_movement."""
+		pre_counts = {dt: frappe.db.count(dt) for dt in TRACKED_TABLES}
+		pre_fys = sorted(frappe.get_all("Fiscal Year", pluck="name"))
+		created_fy = None
+		created = {}
+
+		frappe.set_user("Administrator")
+		year_str = str(today())[:4]
+		if not frappe.db.exists("Fiscal Year", year_str):
+			fy = frappe.new_doc("Fiscal Year")
+			fy.year = year_str
+			fy.year_start_date = f"{year_str}-01-01"
+			fy.year_end_date = f"{year_str}-12-31"
+			fy.insert(ignore_permissions=True)
+			created_fy = fy.name
+
+		helper = TestUX1ADBIntegration()
+		helper._init_site_refs()
+		try:
+			so, so_item = helper._create_so(qty_pieces=4.0)
+			created["so"] = so.name
+			raw_item = helper._ensure_raw_sheet_item(so_item.gf_raw_sheet_item, 3201.0, 2601.0)
+			pre_raw_qty = flt(frappe.db.get_value("Bin", {"item_code": raw_item, "warehouse": helper.raw_wh}, "actual_qty"))
+			batch_no, se_rcpt = helper._receive_raw_batch(raw_item, qty=2.0, rate=83258.01)
+			created["se_rcpt"] = se_rcpt if isinstance(se_rcpt, str) else se_rcpt.name
+			cj = helper._create_cj(so, so_item, raw_item=raw_item, batch_no=batch_no, qty=4.0, length_mm=3201.0, width_mm=2601.0)
+			created["cj"] = cj.name
+			helper._attach_precision_plan(cj, raw_item=raw_item, batch_no=batch_no)
+			initialize_actual_execution(cj.name, use_planned_as_actual=1, overwrite_existing=0, expected_modified=cj.modified)
+			cj.reload()
+			confirm_cutting_execution(cj.name, execution_remarks="r1 concurrency", expected_modified=cj.modified)
+			cj.reload()
+			cj.submit()
+			cj.reload()
+			se1_name = cj.create_repack_stock_entry()["stock_entry"]
+			created["se1"] = se1_name
+			cj.reload()
+			se1 = frappe.get_doc("Stock Entry", se1_name)
+			cj_mod, se1_mod = str(cj.modified), str(se1.modified)
+			frappe.db.commit()  # nosemgrep — required for genuine 2-connection MariaDB race
+
+			barrier = threading.Barrier(2)
+			outcomes: list[tuple[str, str]] = []
+			lock = threading.Lock()
+
+			def worker(idx: int):
+				frappe.init(site="glass-factory-validation.local", sites_path="/home/frappe/frappe-preprod-bench/sites")
+				frappe.connect()
+				frappe.set_user("Administrator")
+				try:
+					barrier.wait(timeout=15)
+					res = submit_reviewed_cutting_stock_movement(cj.name, se1_name, cj_mod, se1_mod)
+					frappe.db.commit()  # nosemgrep — commit winning connection
+					with lock:
+						outcomes.append(("ok", res.get("stock_entry") or ""))
+				except Exception as exc:
+					frappe.db.rollback()
+					with lock:
+						outcomes.append(("err", type(exc).__name__))
+				finally:
+					frappe.destroy()
+
+			t1 = threading.Thread(target=worker, args=(1,))
+			t2 = threading.Thread(target=worker, args=(2,))
+			t1.start()
+			t2.start()
+			t1.join(timeout=60)
+			t2.join(timeout=60)
+
+			ok_count = sum(1 for k, _ in outcomes if k == "ok")
+			err_count = sum(1 for k, _ in outcomes if k == "err")
+			self.assertEqual(ok_count, 1, f"Expected exactly 1 winning R1 submit, got {outcomes}")
+			self.assertEqual(err_count, 1, f"Expected exactly 1 losing R1 submit, got {outcomes}")
+
+			submitted_r1 = frappe.get_all(
+				"Stock Entry",
+				filters={"docstatus": 1, "gf_cutting_job": cj.name, "gf_glass_stock_flow": "Raw to Cut WIP"},
+				pluck="name",
+			)
+			self.assertEqual(submitted_r1, [se1_name])
+			# Zero double deduction: 2.0 received - 1.0 consumed = +1.0 net over pre_raw_qty
+			self.assertEqual(
+				flt(frappe.db.get_value("Bin", {"item_code": raw_item, "warehouse": helper.raw_wh}, "actual_qty")),
+				flt(pre_raw_qty + 1.0),
+			)
+		finally:
+			frappe.init(site="glass-factory-validation.local", sites_path="/home/frappe/frappe-preprod-bench/sites") if not getattr(frappe.local, "site", None) else None
+			frappe.connect() if not getattr(frappe.local, "db", None) else None
+			frappe.set_user("Administrator")
+			frappe.db.rollback()
+			for dt, key, reason in (
+				("Stock Entry", "se1", "r1 concurrency cleanup"),
+				("Cutting Job", "cj", "r1 concurrency cleanup"),
+			):
+				nm = created.get(key)
+				if nm and frappe.db.exists(dt, nm):
+					d = frappe.get_doc(dt, nm)
+					if d.docstatus == 1:
+						mc.cancel_glass_manufacturing_document(dt, nm, reason)
+			if created.get("se_rcpt") and frappe.db.exists("Stock Entry", created["se_rcpt"]):
+				rc = frappe.get_doc("Stock Entry", created["se_rcpt"])
+				if rc.docstatus == 1:
+					rc.cancel()
+			if created.get("so") and frappe.db.exists("Sales Order", created["so"]):
+				so_doc = frappe.get_doc("Sales Order", created["so"])
+				if so_doc.docstatus == 1:
+					so_doc.cancel()
+			frappe.db.commit()  # nosemgrep — clean committed concurrency fixture
+			if created_fy and frappe.db.exists("Fiscal Year", created_fy):
+				if frappe.db.count("GL Entry", {"fiscal_year": created_fy}) == 0:
 					frappe.delete_doc("Fiscal Year", created_fy, ignore_permissions=True, force=True)
 					frappe.db.commit()  # nosemgrep — remove unused temp FY
 			_ = pre_counts, pre_fys

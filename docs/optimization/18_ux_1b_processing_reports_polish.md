@@ -249,3 +249,94 @@ bench --site preprod-eagel-glass.stratos-solutions.tech clear-cache
 bench --site preprod-eagel-glass.stratos-solutions.tech clear-website-cache
 # Restart bench web/worker processes per pre-prod runbook
 ```
+
+---
+
+## 11. UX-1B.1 Pre-UAT Hardening Addendum
+
+**Engineering verdict:** **`READY FOR PREPROD DEPLOY & COMBINED TRANSACTIONAL UAT`** (pending `bench migrate`, asset rebuild, permissions check, and live browser Transactional UAT on `preprod-eagel-glass.stratos-solutions.tech`).
+
+### 11.1 P1 Fixes Closed (Base `52f5a33` → UX-1B.1)
+
+1. **Fix 1 — Repack #1 Concurrency Parity & Savepoint Safety (`cutting_ux.py`, `authorization.py`, `processing_ux.py`):**
+   - Refactored `submit_reviewed_cutting_stock_movement()` to preserve its exact signature while removing the re-entrant `locked.submit_repack_stock_entry()` call (which triggered `lock_job(..., allow_snapshot_reset=True)` → `frappe.db.rollback()` while `transaction_writes == 0`, dropping row locks).
+   - Added `guard_linked_movement(locked, flow=CUTTING_FLOW)`, company match, `submitted_movements()` duplicate check, direct `se.submit()` + SO link update + `mark_posted_after_submit()` inside a named savepoint (`frappe.db.savepoint` / `rollback(save_point=...)`), with zero auto-create fallback.
+   - Moved `check_expected_modified(se.modified, expected_stock_entry_modified)` **before** the `already_submitted` branch so concurrent losers with pre-submit timestamps fail closed (`ok_count == 1`, `err_count == 1`) while post-submit reloaded retries retain `already_submitted=True`.
+   - Added `has_stock_movement_authority(job, flow)` in `authorization.py` supporting both write-authorized operators/managers and read-only `Glass Stock User` holding real company-scoped `Stock Entry` `create`/`submit` permissions.
+   - **Scoped operator `Stock Entry` submit note (cost isolation preserved):** Because ERPNext `Stock Entry` / `Stock Entry Detail` cost fields (`basic_rate`, `valuation_rate`, `amount`, `additional_costs`) are `permlevel=0`, `Glass Cutting Operator` and `Glass Processing Operator` intentionally do NOT hold `Stock Entry` DocPerms. Both reviewed submission wrappers apply `se.flags.ignore_permissions = True` strictly on `se` **only** when `not frappe.has_permission("Stock Entry", "submit", doc=se)` **after** `require_stock_movement_authority`, `assert_movement_belongs`, and company match pass. `Glass Manager` and `Glass Stock User` run with `ignore_permissions=False`, and `Serial and Batch Bundle` / `Batch` always enforce real DocPerms.
+   - `cutting_job.py`, `glass_processing_job.py`, and `stock_movements.py` remain unmodified.
+
+2. **Fix 2 — `Serial and Batch Bundle` + Companion `Batch` Permissions (`install.py` + Patch):**
+   - Added idempotent `sync_ux1b1_stock_posting_permissions()` in `glass_factory/install.py` and registered post-model-sync patch `glass_factory.patches.v0_0.setup_ux1b1_stock_posting_permissions` in `glass_factory/patches.txt` (zero `frappe.db.commit()` inside helper or patch).
+   - **Companion permission discovered via live non-Admin R1 probe:** `erpnext.stock.doctype.batch.batch.get_batch_qty()` requires `Batch` `select` permission during Cutting Job `create_repack_stock_entry()` → `_validate_source_sheet_batches()`. Added strictly least-privilege `select=1` (`read=0, write=0, create=0, delete=0`), matching ERPNext's standard `Manufacturing User` / `Delivery User` / `Sales User` posture (`Batch` carries zero cost/rate/valuation fields).
+   - **Exact permissions granted (before → after on `glass-factory-validation.local`):**
+
+| DocType | Roles Granted | Before | After | Non-Glass / Restricted Roles |
+|---|---|---|---|---|
+| `Serial and Batch Bundle` (`permlevel=0`) | `Glass Manager`, `Glass Stock User`, `Glass Cutting Operator`, `Glass Processing Operator` | `Custom=0`, Std=16 (no Glass roles) | `Custom=20` (all 16 Std rows preserved + 4 Glass roles: `read=1, write=1, create=1, submit=1, cancel=1, delete=0`) | `Glass Sales User`, `Glass Production Planner`, `Accounts User` receive **no** write/create/submit/cancel; `Stock User` & `System Manager` preserved (`delete=1`) |
+| `Batch` (`permlevel=0`) | `Glass Manager`, `Glass Stock User`, `Glass Cutting Operator`, `Glass Processing Operator` | `Custom=0`, Std=14 (no Glass roles) | `Custom=18` (all 14 Std rows preserved + 4 Glass roles: `select=1, read=0, write=0, create=0, delete=0`) | `Item Manager` preserved (`read/write/create/delete=1`); no cost/rate exposure |
+| `Glass Processing Job` (`permlevel=0`) | `Glass Stock User` | No DocPerm row (`Custom=0`, Std=4) | Standard DocPerm reloaded (`Custom=0`, Std=5): `read=1, report=1, write=0, create=0, submit=0, cancel=0, delete=0` | `Glass Processing Job` DocType JSON updated (`glass_processing_job.json`); `sync_glass_report_permissions()` updated |
+
+   - **Idempotency verified:** Patch executed **twice** on `glass-factory-validation.local` → `SABB Custom: 20 → 20`, `Batch Custom: 18 → 18`, `PJ Custom: 0 → 0`, `DUPLICATES: ()`.
+
+3. **Fix 3 — `Glass Stock User` Read Access on `Glass Processing Job`:**
+   - **DocType JSON change confirmed:** Added `{"read": 1, "report": 1, "role": "Glass Stock User"}` to `glass_factory/glass_factory/doctype/glass_processing_job/glass_processing_job.json` (matching `cutting_job.json`). `bench migrate` is required during deployment for both the JSON reload and the patch.
+   - Verified in MariaDB (`test_05`, `test_07`) that a real non-Admin `Glass Stock User` (no `System Manager` / `Stock User`) CAN read `Glass Processing Job`, open workspace/review (cost-free), create Draft R1/R2, and submit reviewed R1/R2 with balanced SLE/GL, while receiving `PermissionError` on `start_operation`, field edits (`pj.save()`), and `complete_job()`.
+
+### 11.2 UX-1B.1 Verification Results
+
+| Suite / Check | Result |
+|---|---|
+| Node UI (all 7 `.mjs` files) | **75/75 PASS** (`621.90 ms`) |
+| Isolated `esbuild` & VM smoke (`/tmp/ux1b1_isolated_build`, deleted afterwards) | **PASS** (`258.5 kb`, SHA-256 `7ffe0d4e3241d8d2532bd33b52e6895fc73fe70f924d6b2c89b4ea9e169258cb`) |
+| Python 3.14 isolated pytest (`/tmp/glass_opt1_venv`) | **210 passed, 2 skipped** (`85.73 s`) |
+| Python 3.12 isolated pytest (`/tmp/glass_opt1_venv_py312`) | **210 passed, 2 skipped** (`85.82 s`) |
+| Existing MariaDB regression suites (cold + warm) | **83/83 OK** (`cold_test_glass_reports` 20/20, `test_glass_reports_warm` 20/20, `test_ux1a_db_integration` 9/9, `test_opt2_5_3_db_integration` non-concurrency 5/5, `test_opt2_5_staged_cancellation` 7/7, `test_opt2_5_2_remediation_integration` 4/4, `test_opt2_5_1_frappe_integration` 5/5, `test_processing_job_actions` 6/6, `test_manual_mvp_contract` 7/7) |
+| `TestUX1BDBIntegration` (savepoint, incl. non-Admin matrix `test_07`, R1/R2 savepoint rollback `test_08`, R1/R2 cancel→recover→replace + full reverse `test_09`) | **9/9 OK** (`33.927 s`, `SAVEPOINT_DELTA: {}`) |
+| `TestUX1BGenuineConcurrency` (real 2-connection MariaDB races for **both R1 and R2**) | **2/2 OK** (`6.712 s`, each `ok_count == 1, err_count == 1`, zero double deduction, `UNBALANCED_ACTIVE_GL: ()`) |
+| Live non-Admin R1 & R2 probe (no `Administrator` / `System Manager` / `Stock User`) | **6/6 OK** (`R1 cutter/stock/manager` cost_keys=`[]`; `R2 processor/stock` cost_keys=`[]` & no `valuation`; `R2 manager` `valuation` visible) |
+| Static & contract checks | Ruff (`F,E9,B,C4`) clean, JS syntax OK, **41/41** JSON valid, `git diff --check` clean, **0** new `frappe.db.commit(` in prod code, **0** diff lines across all 7 protected paths vs `dc62287` |
+
+**Validation-site final state after UX-1B.1 R1+R2 committed concurrency runs** (all vouchers cleanly cancelled in reverse order, `UNBALANCED_ACTIVE_GL: ()`, `FINAL_FYS: ['2026', '2027']`, `FINAL_USERS: 7`):
+- `CONC_DELTA` (this run): `Sales Order +2`, `Cutting Job +2`, `Glass Processing Job +1`, `Glass Cutting Plan +2`, `Glass Cutting Plan Allocation +2`, `Stock Entry +5`, `Stock Ledger Entry +28`, `GL Entry +8`, `Batch +9`, `Serial and Batch Bundle +12`.
+- `FINAL_COUNTS`: `Sales Order 303`, `Cutting Job 277`, `Glass Processing Job 241`, `Glass Cutting Plan 4`, `Glass Cutting Plan Allocation 4`, `Stock Entry 756`, `Stock Ledger Entry 2020`, `GL Entry 2655`, `Batch 958`, `Bin 35`, `Serial and Batch Bundle 1702`.
+
+**External active-checkout observation (left completely untouched by UX-1B.1):**
+- Read-only reflog/mtime check confirmed `/home/frappe/frappe-preprod-bench/apps/glass_factory` was already externally checked out to `feat/ux-1b-processing-reports-polish` @ `52f5a3378daa1109c09547667e83cbd6d3e9a1ff` at `2026-12-31 21:31:11 +0000` (prior to UX-1B.1 start at `21:46:55Z`) with `sites/assets/assets.json` SHA-256 `b012e631011e4c34e19731a4e4d394c0a4ec722cc7b4416e0ae458c7106c9d36` (`21:31:13Z`). UX-1B.1 did not modify it.
+
+### 11.3 Updated Pre-Production Deployment & Rollback Commands (REVIEW ONLY — DO NOT RUN HERE)
+
+```bash
+# 1. Backup pre-production DB & record current HEAD + assets.json checksum
+cd /home/frappe/frappe-preprod-bench
+git -C apps/glass_factory rev-parse HEAD
+sha256sum sites/assets/assets.json
+bench --site preprod-eagel-glass.stratos-solutions.tech backup --with-files
+
+# 2. Update apps/glass_factory to the reviewed UX-1B.1 commit (from feat/ux-1b-processing-reports-polish)
+git -C apps/glass_factory merge --ff-only <ux1b1-head-sha>
+
+# 3. Migrate (REQUIRED for glass_processing_job.json + setup_ux1b1_stock_posting_permissions patch)
+bench --site preprod-eagel-glass.stratos-solutions.tech migrate
+
+# 4. Rebuild app assets, enforce least-privilege nginx permissions, clear caches, and restart
+bench build --app glass_factory
+chmod 701 apps/glass_factory apps/glass_factory/glass_factory
+chmod -R a+rX apps/glass_factory/glass_factory/public
+bench --site preprod-eagel-glass.stratos-solutions.tech clear-cache
+bench --site preprod-eagel-glass.stratos-solutions.tech clear-website-cache
+bench restart
+```
+
+**Rollback:**
+```bash
+cd /home/frappe/frappe-preprod-bench
+git -C apps/glass_factory checkout 52f5a33   # or restore DB backup taken in step 1 to undo Custom DocPerm rows
+bench --site preprod-eagel-glass.stratos-solutions.tech migrate
+bench build --app glass_factory
+chmod 701 apps/glass_factory apps/glass_factory/glass_factory
+chmod -R a+rX apps/glass_factory/glass_factory/public
+bench --site preprod-eagel-glass.stratos-solutions.tech clear-cache
+bench --site preprod-eagel-glass.stratos-solutions.tech clear-website-cache
+bench restart
+```
