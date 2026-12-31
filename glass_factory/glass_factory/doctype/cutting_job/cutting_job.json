@@ -25,6 +25,29 @@
   "calculated_waste_area_m2",
   "posted_scrap_area_m2",
   "area_reconciliation_diff_m2",
+  "section_actual_execution",
+  "execution_status",
+  "execution_confirmed_by",
+  "execution_confirmed_on",
+  "execution_remarks",
+  "execution_fingerprint",
+  "column_break_exec_qty",
+  "total_planned_qty",
+  "total_actual_cut_qty",
+  "total_broken_qty",
+  "total_remaining_qty",
+  "total_unaccounted_qty",
+  "section_actual_material_reconciliation",
+  "total_actual_cut_area_m2",
+  "total_broken_area_m2",
+  "total_actual_remnant_area_m2",
+  "column_break_exec_waste",
+  "total_kerf_trim_waste_m2",
+  "total_lost_remnant_area_m2",
+  "total_other_scrap_area_m2",
+  "total_irrecoverable_waste_m2",
+  "actual_remnants",
+  "piece_sheet_allocations",
   "section_optimization",
   "optimization_status",
   "optimization_message",
@@ -190,6 +213,203 @@
    "no_copy": 1,
    "precision": "6",
    "read_only": 1
+  },
+  {
+   "collapsed": 1,
+   "collapsible": 1,
+   "fieldname": "section_actual_execution",
+   "fieldtype": "Section Break",
+   "label": "Actual Cutting Execution"
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "Not Started",
+   "fieldname": "execution_status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Execution Status",
+   "no_copy": 1,
+   "options": "Not Started\nIn Progress\nConfirmed\nLegacy",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "execution_confirmed_by",
+   "fieldtype": "Link",
+   "label": "Execution Confirmed By",
+   "no_copy": 1,
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "execution_confirmed_on",
+   "fieldtype": "Datetime",
+   "label": "Execution Confirmed On",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "execution_remarks",
+   "fieldtype": "Small Text",
+   "label": "Execution Remarks",
+   "no_copy": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "execution_fingerprint",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Execution Fingerprint",
+   "no_copy": 1,
+   "print_hide": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_exec_qty",
+   "fieldtype": "Column Break"
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "total_planned_qty",
+   "fieldtype": "Float",
+   "label": "Total Planned Qty",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "total_actual_cut_qty",
+   "fieldtype": "Float",
+   "label": "Total Actual Accepted Qty",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "total_broken_qty",
+   "fieldtype": "Float",
+   "label": "Total Broken Qty",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "total_remaining_qty",
+   "fieldtype": "Float",
+   "label": "Total Remaining Qty",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "total_unaccounted_qty",
+   "fieldtype": "Float",
+   "label": "Total Unaccounted Qty",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "collapsed": 1,
+   "collapsible": 1,
+   "fieldname": "section_actual_material_reconciliation",
+   "fieldtype": "Section Break",
+   "label": "Actual Material Reconciliation (m\u00b2)"
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "total_actual_cut_area_m2",
+   "fieldtype": "Float",
+   "label": "Actual Accepted Area (m\u00b2)",
+   "no_copy": 1,
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "total_broken_area_m2",
+   "fieldtype": "Float",
+   "label": "Broken Piece Area (m\u00b2)",
+   "no_copy": 1,
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "total_actual_remnant_area_m2",
+   "fieldtype": "Float",
+   "label": "Actual Recovered Remnant Area (m\u00b2)",
+   "no_copy": 1,
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_exec_waste",
+   "fieldtype": "Column Break"
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "total_kerf_trim_waste_m2",
+   "fieldtype": "Float",
+   "label": "Kerf & Edge Trim Waste (m\u00b2)",
+   "no_copy": 1,
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "total_lost_remnant_area_m2",
+   "fieldtype": "Float",
+   "label": "Lost / Damaged Remnant Area (m\u00b2)",
+   "no_copy": 1,
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "total_other_scrap_area_m2",
+   "fieldtype": "Float",
+   "label": "Other Physical Scrap (m\u00b2)",
+   "no_copy": 1,
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "default": "0",
+   "fieldname": "total_irrecoverable_waste_m2",
+   "fieldtype": "Float",
+   "label": "Total Irrecoverable Waste (m\u00b2)",
+   "no_copy": 1,
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "fieldname": "actual_remnants",
+   "fieldtype": "Table",
+   "label": "Actual Recovered Remnants",
+   "no_copy": 1,
+   "options": "Cutting Job Actual Remnant"
+  },
+  {
+   "depends_on": "eval:(doc.piece_sheet_allocations && doc.piece_sheet_allocations.length > 0)",
+   "fieldname": "piece_sheet_allocations",
+   "fieldtype": "Table",
+   "label": "Per-Sheet Piece Execution Breakdown",
+   "no_copy": 1,
+   "options": "Cutting Job Piece Execution Allocation"
   },
   {
    "collapsed": 1,
@@ -454,7 +674,7 @@
   }
  ],
  "is_submittable": 1,
- "modified": "2026-12-29 12:00:00.000000",
+ "modified": "2026-12-29 15:00:00.000000",
  "modified_by": "Administrator",
  "module": "Glass Factory",
  "name": "Cutting Job",

@@ -1,6 +1,13 @@
 frappe.query_reports["Remnant Inventory"] = {
 	filters: [
 		{
+			fieldname: "company",
+			label: __("Company"),
+			fieldtype: "Link",
+			options: "Company",
+			default: frappe.defaults.get_user_default("Company")
+		},
+		{
 			fieldname: "parent_item",
 			label: __("Parent Item"),
 			fieldtype: "Link",
@@ -13,7 +20,23 @@ frappe.query_reports["Remnant Inventory"] = {
 			fieldname: "warehouse",
 			label: __("Warehouse"),
 			fieldtype: "Link",
-			options: "Warehouse"
+			options: "Warehouse",
+			get_query() {
+				const company = frappe.query_report.get_filter_value("company");
+				return company ? { filters: { company } } : {};
+			}
+		},
+		{
+			fieldname: "batch_no",
+			label: __("Batch"),
+			fieldtype: "Link",
+			options: "Batch"
+		},
+		{
+			fieldname: "cutting_job",
+			label: __("Source Cutting Job"),
+			fieldtype: "Link",
+			options: "Cutting Job"
 		},
 		{
 			fieldname: "min_area_m2",
@@ -44,6 +67,9 @@ frappe.query_reports["Remnant Inventory"] = {
 		}
 		if (column.fieldname === "qty_on_hand" && data && data.qty_on_hand <= 0) {
 			return `<span style="color:#e74c3c">${out}</span>`;
+		}
+		if (column.fieldname === "source_origin" && value === "Source Unavailable") {
+			return `<span style="color:#7f8c8d;font-style:italic">${out}</span>`;
 		}
 		return out;
 	}

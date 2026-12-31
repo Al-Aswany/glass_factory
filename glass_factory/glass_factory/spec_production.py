@@ -268,7 +268,11 @@ def build_cutting_piece_from_so_item(so, item, remaining: float) -> dict:
 		"rate_per_piece": rate_per_piece,
 		"qty_required": remaining,
 		"qty_assigned": remaining,
-		"qty_cut": remaining,
+		"qty_planned": remaining,
+		"qty_cut": 0.0,
+		"qty_broken": 0.0,
+		"qty_remaining": remaining,
+		"qty_unaccounted": remaining,
 	}
 
 

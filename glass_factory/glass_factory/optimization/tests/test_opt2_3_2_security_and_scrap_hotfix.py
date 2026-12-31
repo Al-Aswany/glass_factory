@@ -604,7 +604,7 @@ class TestOpt2ScrapRoundingAndReconciliation:
 		assert recorded_db_set[0]["posted_scrap_area_m2"] == 0.144
 		assert recorded_db_set[0]["area_reconciliation_diff_m2"] == 0.000401
 
-		# Missing/zero transfer_qty: sync falls back cleanly to qty (0.412)
+		# Missing transfer_qty (None): sync falls back cleanly to qty (0.412)
 		recorded_db_set.clear()
 
 		def _fake_no_transfer_qty(se_obj, cj_obj, st):
@@ -612,13 +612,29 @@ class TestOpt2ScrapRoundingAndReconciliation:
 				"item_code": "Glass Scrap",
 				"t_warehouse": "Glass Scrap - EML",
 				"qty": 0.412,
-				"transfer_qty": 0,
+				"transfer_qty": None,
 				"gf_source_item_role": "Scrap",
 			})
 
 		monkeypatch.setattr(sp_mod, "_append_optimization_outputs", _fake_no_transfer_qty)
 		sp_mod.build_cutting_repack(cj)
 		assert recorded_db_set[0]["posted_scrap_area_m2"] == 0.412
+
+		# Explicit zero transfer_qty (OPT-2.5 Section 11.4): MUST preserve 0.0 (never fallback to qty)
+		recorded_db_set.clear()
+
+		def _fake_explicit_zero_transfer_qty(se_obj, cj_obj, st):
+			se_obj.append("items", {
+				"item_code": "Glass Scrap",
+				"t_warehouse": "Glass Scrap - EML",
+				"qty": 0.412,
+				"transfer_qty": 0.0,
+				"gf_source_item_role": "Scrap",
+			})
+
+		monkeypatch.setattr(sp_mod, "_append_optimization_outputs", _fake_explicit_zero_transfer_qty)
+		sp_mod.build_cutting_repack(cj)
+		assert recorded_db_set[0]["posted_scrap_area_m2"] == 0.0
 
 	def test_yield_report_and_historical_reconciliation_use_transfer_qty_for_opt2_and_manual(self, monkeypatch):
 		fake_frappe, _fake_se_cls, _fake_dict, fake_query_cls = _make_fake_frappe(monkeypatch, precision=3)

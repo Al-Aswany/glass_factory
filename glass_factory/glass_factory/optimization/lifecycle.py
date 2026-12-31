@@ -194,7 +194,12 @@ def compute_job_demand_fingerprint(
 				"length_mm": round(_to_float(_get(p, "length_mm")), 3),
 				"width_mm": round(_to_float(_get(p, "width_mm")), 3),
 				"qty_required": round(_to_float(_get(p, "qty_required")), 6),
-				"qty_assigned": round(_to_float(_get(p, "qty_assigned") or _get(p, "qty_required")), 6),
+				"qty_assigned": round(
+					_to_float(_get(p, "qty_required"))
+					if _get(p, "qty_assigned") in (None, "")
+					else _to_float(_get(p, "qty_assigned")),
+					6,
+				),
 				"processing_flags": str(_get(p, "processing_flags") or ""),
 				"grain_or_coating_direction": str(_get(p, "grain_or_coating_direction") or ""),
 				"allow_rotation": _get(p, "allow_rotation"),
@@ -675,10 +680,11 @@ def check_repack_contract_compatibility(
 			if pl.get("item_code"):
 				placed_by_item[str(pl["item_code"])] += 1
 
-	# Check qty_cut / qty_required alignment with stock_posting.py line 106 (qty_cut or qty_required)
+	# Verify planned placements match assigned piece quantities without forcing qty_cut pre-execution.
 	for idx, p in enumerate(_get(cutting_job, "pieces") or [], start=1):
 		ref = str(_get(p, "name") or f"PIECE-ROW-{idx:03d}")
-		expected_qty = round(_to_float(_get(p, "qty_assigned") or _get(p, "qty_required")))
+		raw_assigned = _get(p, "qty_assigned")
+		expected_qty = round(_to_float(_get(p, "qty_required")) if raw_assigned in (None, "") else _to_float(raw_assigned))
 		actual_placed = placed_by_row.get(ref, 0)
 		if actual_placed == 0 and ref.startswith("PIECE-ROW-"):
 			actual_placed = placed_by_item.get(str(_get(p, "final_item") or ""), 0)
@@ -686,15 +692,6 @@ def check_repack_contract_compatibility(
 			gaps.append(
 				f"Piece row {idx} ({ref}): plan places {actual_placed} unit(s), "
 				f"job expects {expected_qty}."
-			)
-		raw_cut = _get(p, "qty_cut")
-		raw_req = _to_float(_get(p, "qty_required"))
-		effective_repack_qty = _to_float(raw_cut) if _to_float(raw_cut) > 0 else raw_req
-		if abs(effective_repack_qty - expected_qty) > 1e-6:
-			gaps.append(
-				f"Piece row {idx} ({ref}): Repack #1 reads qty_cut or qty_required "
-				f"({effective_repack_qty:g}), which differs from assigned qty ({expected_qty}). "
-				"Align qty_cut or qty_required before Apply."
 			)
 
 	return len(gaps) == 0, gaps
@@ -1455,6 +1452,13 @@ def preview_apply_plan(
 	if not reconcile_manual_sources:
 		all_blockers.extend(rec["confirmation_blockers"])
 
+	exec_status = str(_get(cutting_job, "execution_status") or "Not Started")
+	if exec_status in ("In Progress", "Confirmed"):
+		hard_blockers.append(
+			f"Cannot apply plan while Actual Cutting Execution is {exec_status}. "
+			"Reopen/reset execution before applying a different plan."
+		)
+
 	preview_fp = _compute_preview_fingerprint(
 		job_name=job_name,
 		plan_name=plan_name,
@@ -1599,6 +1603,10 @@ def apply_plan_to_job_object(
 	# Demand-only draft pieces with explicit qty_assigned == 0 get assigned to planned qty
 	# while preserving original qty_assigned so Clear Plan restores demand-only draft cleanly.
 	piece_qty_snap = dict(prior_snap["piece_qty_assigned_before_apply"])
+	placed_qty_by_row: Counter[str] = Counter()
+	for pl in projected.get("optimization_placed_pieces") or []:
+		if pl.get("piece_id"):
+			placed_qty_by_row[str(pl["piece_id"])] += int(_to_float(pl.get("qty")))
 	for idx, piece in enumerate(_get(cutting_job, "pieces") or [], start=1):
 		pkey = str(_get(piece, "name") or f"PIECE-{idx}")
 		raw_assigned = _get(piece, "qty_assigned")
@@ -1606,6 +1614,11 @@ def apply_plan_to_job_object(
 		if raw_assigned not in (None, "") and _to_float(raw_assigned) == 0.0 and raw_req > 0:
 			piece_qty_snap.setdefault(pkey, 0.0)
 			_set(piece, "qty_assigned", raw_req)
+		effective_assigned = raw_req if raw_assigned in (None, "") else _to_float(raw_assigned)
+		if effective_assigned == 0.0 and raw_req > 0:
+			effective_assigned = raw_req
+		# Snapshot planned qty without touching qty_cut (actual accepted must be explicitly recorded!)
+		_set(piece, "qty_planned", effective_assigned)
 
 	def _replace_table(field: str, rows: list[dict[str, Any]]) -> None:
 		if hasattr(cutting_job, "set") and callable(cutting_job.set) and not isinstance(cutting_job, dict):
@@ -1782,10 +1795,31 @@ def preview_clear_plan(
 			)
 		)
 
+	exec_status = str(_get(cutting_job, "execution_status") or "Not Started")
+	has_recorded_actuals = (
+		bool(_get(cutting_job, "actual_remnants"))
+		or bool(_get(cutting_job, "piece_sheet_allocations"))
+		or any(
+			_to_float(_get(p, "qty_cut")) > 0 or _to_float(_get(p, "qty_broken")) > 0
+			for p in (_get(cutting_job, "pieces") or [])
+		)
+	)
+	can_clear = True
+	if exec_status == "Confirmed":
+		can_clear = False
+		conflicts.append(
+			"Cutting Execution is Confirmed. Reopen Execution before clearing the applied plan."
+		)
+	elif exec_status == "In Progress" and has_recorded_actuals:
+		conflicts.append(
+			"Actual execution data is recorded (In Progress). Explicit execution reset confirmation "
+			"is required before clearing the plan."
+		)
+
 	return ClearPreview(
 		cutting_job=job_name,
 		plan_name=plan_name,
-		can_clear=True,
+		can_clear=can_clear,
 		pending_runs_to_cancel=list(pending_runs),
 		allocations_to_release=int(allocations_count),
 		rows_to_remove=to_remove,
@@ -1795,11 +1829,11 @@ def preview_clear_plan(
 	)
 
 
-def _restore_manual_row_from_snapshot(snap: Mapping[str, Any]) -> dict[str, Any]:
+def _restore_manual_row_from_snapshot(snap: Mapping[str, Any], *, preserve_name: bool = True) -> dict[str, Any]:
 	restored = {
 		k: v
 		for k, v in snap.items()
-		if k in MANUAL_ROW_SNAPSHOT_FIELDS and k != "idx" and (k != "name" or v)
+		if k in MANUAL_ROW_SNAPSHOT_FIELDS and k != "idx" and (k != "name" or (preserve_name and v))
 	}
 	restored["gf_generated_by_plan"] = ""
 	restored["gf_plan_row_digest"] = ""
@@ -1808,10 +1842,70 @@ def _restore_manual_row_from_snapshot(snap: Mapping[str, Any]) -> dict[str, Any]
 	return restored
 
 
+def _sync_cleared_job_area_totals(cutting_job: Any) -> None:
+	"""Immediately refresh draft Cutting Job area reconciliation fields after clearing a plan."""
+	if int(_to_float(_get(cutting_job, "docstatus"))) != 0:
+		return
+
+	def _set_if_present(field: str, value: float) -> None:
+		if isinstance(cutting_job, dict):
+			cutting_job[field] = value
+		elif hasattr(cutting_job, "meta") and cutting_job.meta.has_field(field):
+			_set(cutting_job, field, value)
+
+	sources = list(_get(cutting_job, "source_sheets") or [])
+	pieces = list(_get(cutting_job, "pieces") or [])
+
+	try:
+		from glass_factory.glass_factory.cutting_area import compute_cutting_job_area_balance
+
+		bal = compute_cutting_job_area_balance(cutting_job)
+		_set_if_present("total_raw_area_m2", _to_float(bal.get("total_raw_area_m2")))
+		_set_if_present("total_required_area_m2", _to_float(bal.get("total_required_area_m2")))
+		_set_if_present("total_produced_area_m2", _to_float(bal.get("total_produced_area_m2")))
+		_set_if_present("total_remnant_area_m2", _to_float(bal.get("total_remnant_area_m2")))
+		_set_if_present("calculated_waste_area_m2", _to_float(bal.get("calculated_waste_area_m2")))
+		_set_if_present("area_reconciliation_diff_m2", _to_float(bal.get("area_reconciliation_diff_m2")))
+		return
+	except Exception:
+		pass
+
+	# Pure-Python fallback for isolated unit tests without Frappe installed.
+	raw_area = 0.0
+	for src in sources:
+		qty_raw = _get(src, "qty_consumed")
+		qty = 1.0 if qty_raw in (None, "") else _to_float(qty_raw)
+		length = _to_float(_get(src, "length_mm"))
+		width = _to_float(_get(src, "width_mm"))
+		if length > 0 and width > 0 and qty > 0:
+			raw_area += (length * width / 1_000_000.0) * qty
+	req_area = 0.0
+	for p in pieces:
+		p_qty = _to_float(_get(p, "qty_required"))
+		pl = _to_float(_get(p, "length_mm"))
+		pw = _to_float(_get(p, "width_mm"))
+		if pl > 0 and pw > 0 and p_qty > 0:
+			req_area += (pl * pw / 1_000_000.0) * p_qty
+
+	_set_if_present("total_raw_area_m2", round(raw_area, 6))
+	_set_if_present("total_required_area_m2", round(req_area, 6))
+	if not sources:
+		_set_if_present("total_produced_area_m2", 0.0)
+		_set_if_present("total_remnant_area_m2", 0.0)
+		_set_if_present("calculated_waste_area_m2", 0.0)
+		_set_if_present("area_reconciliation_diff_m2", 0.0)
+
+
 def clear_plan_from_job_object(cutting_job: Any) -> ClearPreview:
 	"""Detach OPT-2 plan, remove unchanged generated rows, and restore adopted/replaced manual rows."""
 	preview = preview_clear_plan(cutting_job)
 	snap = _load_reconciled_snapshot(cutting_job)
+	is_frappe_doc = hasattr(cutting_job, "set") and callable(cutting_job.set) and not isinstance(cutting_job, dict)
+	live_source_names = {
+		str(_get(r, "name") or "")
+		for r in (_get(cutting_job, "source_sheets") or [])
+		if _get(r, "name")
+	}
 	kept_sources: list[Any] = []
 	restored_sigs: set[str] = set()
 
@@ -1835,7 +1929,11 @@ def clear_plan_from_job_object(cutting_job: Any) -> ClearPreview:
 			if orig_raw:
 				try:
 					orig_snap = json.loads(str(orig_raw))
-					restored = _restore_manual_row_from_snapshot(orig_snap)
+					orig_name = str(orig_snap.get("name") or "")
+					restored = _restore_manual_row_from_snapshot(
+						orig_snap,
+						preserve_name=(not is_frappe_doc) or (orig_name in live_source_names),
+					)
 					kept_sources.append(restored)
 					restored_sigs.add(_sha256(orig_snap))
 					continue
@@ -1852,10 +1950,18 @@ def clear_plan_from_job_object(cutting_job: Any) -> ClearPreview:
 		sig = _sha256(r_snap)
 		if sig in restored_sigs:
 			continue
-		kept_sources.append(_restore_manual_row_from_snapshot(r_snap))
+		r_name = str(r_snap.get("name") or "")
+		# On a real Frappe Document, deleted replaced rows are absent from live_source_names;
+		# omitting `name` forces db_insert() instead of a silent 0-row UPDATE in update_child_table().
+		kept_sources.append(
+			_restore_manual_row_from_snapshot(
+				r_snap,
+				preserve_name=(not is_frappe_doc) or (r_name in live_source_names),
+			)
+		)
 		restored_sigs.add(sig)
 
-	if hasattr(cutting_job, "set") and callable(cutting_job.set) and not isinstance(cutting_job, dict):
+	if is_frappe_doc:
 		cutting_job.set("source_sheets", [])
 		for r in kept_sources:
 			cutting_job.append("source_sheets", r if isinstance(r, dict) else _snapshot_source_row(r, 1))
@@ -1889,6 +1995,7 @@ def clear_plan_from_job_object(cutting_job: Any) -> ClearPreview:
 	_set(cutting_job, "applied_rows_digest", "")
 	_set(cutting_job, "cutting_plan_yield_pct", 0.0)
 	_set(cutting_job, "cutting_plan_utilization_pct", 0.0)
+	_sync_cleared_job_area_totals(cutting_job)
 	return preview
 
 
@@ -1932,6 +2039,21 @@ def check_applied_job_integrity(
 	return len(issues) == 0, issues
 
 
+def _opt2_field_matches(curr: Any, prev: Any, fieldname: str) -> bool:
+	"""Field-aware comparison for server-managed OPT-2 fields across JSON/DB round-trips."""
+	if fieldname == "applied_plan_revision":
+		return int(_to_float(curr)) == int(_to_float(prev))
+	if fieldname in ("cutting_plan_yield_pct", "cutting_plan_utilization_pct"):
+		return abs(_to_float(curr) - _to_float(prev)) <= 1e-6
+	curr_empty = curr is None or (isinstance(curr, str) and not curr.strip())
+	prev_empty = prev is None or (isinstance(prev, str) and not prev.strip())
+	if curr_empty and prev_empty:
+		return True
+	if curr_empty or prev_empty:
+		return False
+	return str(curr) == str(prev)
+
+
 def validate_cutting_job_opt2_integrity(job: Any, *, for_handoff: bool = False) -> None:
 	"""Frappe controller hook guarding server-managed fields and OPT-2 handoff integrity.
 
@@ -1944,11 +2066,14 @@ def validate_cutting_job_opt2_integrity(job: Any, *, for_handoff: bool = False) 
 		before = job.get_doc_before_save() if hasattr(job, "get_doc_before_save") else None
 		if before:
 			for fieldname in SERVER_MANAGED_CJ_FIELDS:
-				if job.meta.has_field(fieldname) and _get(job, fieldname) != _get(before, fieldname):
-					frappe.throw(
-						f"Field '{fieldname}' is managed by the cutting optimization workflow and cannot be edited directly.",
-						frappe.PermissionError,
-					)
+				if job.meta.has_field(fieldname):
+					prev_val = _get(before, fieldname)
+					if not _opt2_field_matches(_get(job, fieldname), prev_val, fieldname):
+						frappe.throw(
+							f"Field '{fieldname}' is managed by the cutting optimization workflow and cannot be edited directly.",
+							frappe.PermissionError,
+						)
+					_set(job, fieldname, prev_val)
 			before_src = list(before.get("source_sheets") or [])
 			curr_src = list(job.get("source_sheets") or [])
 			before_by_name = {r.name: r for r in before_src if getattr(r, "name", None)}
@@ -1962,11 +2087,13 @@ def validate_cutting_job_opt2_integrity(job: Any, *, for_handoff: bool = False) 
 						)
 				else:
 					for f in SERVER_MANAGED_SOURCE_ROW_FIELDS:
-						if _get(r, f) != _get(prev, f):
+						prev_val = _get(prev, f)
+						if not _opt2_field_matches(_get(r, f), prev_val, f):
 							frappe.throw(
 								f"Source sheet field '{f}' is server-managed and cannot be edited directly.",
 								frappe.PermissionError,
 							)
+						_set(r, f, prev_val)
 
 	# 2. Purely Manual and COP jobs pass straight through untouched.
 	applied_plan = job.get("applied_cutting_plan")
@@ -2142,20 +2269,252 @@ def check_print_eligibility(
 
 
 # ---------------------------------------------------------------------------
+# Submitted Consumption Netting & Allocation Lifecycle Sync (OPT-2.5.3)
+# ---------------------------------------------------------------------------
+
+
+def compute_outstanding_allocation_qty(allocated_qty: float, consumed_qty: float) -> float:
+	"""Pure helper: return remaining unconsumed soft allocation qty (never negative)."""
+	alloc = max(0.0, _to_float(allocated_qty))
+	cons = max(0.0, _to_float(consumed_qty))
+	return max(0.0, round(alloc - cons, 6))
+
+
+def get_submitted_cutting_consumption_by_job_source(
+	cutting_job_names: Sequence[str],
+	*,
+	exclude_stock_entry: str | None = None,
+) -> dict[tuple[str, str, str, str], float]:
+	"""Return submitted Repack #1 physical consumption per ``(cutting_job, item_code, warehouse, batch_no)``.
+
+	Handles BOTH ERPNext v16 ``Serial and Batch Bundle`` outward entries AND legacy direct
+	``Stock Entry Detail.batch_no`` rows (mutually exclusive to prevent double counting).
+	Draft (``docstatus=0``) and Cancelled (``docstatus=2``) Stock Entries contribute 0.
+	"""
+	import frappe
+
+	clean = sorted({str(n) for n in cutting_job_names if n})
+	if not clean:
+		return {}
+
+	params: dict[str, Any] = {"jobs": tuple(clean)}
+	excl_sql = ""
+	if exclude_stock_entry:
+		excl_sql = "AND se.name != %(exclude_se)s"
+		params["exclude_se"] = exclude_stock_entry
+
+	sabb_rows = frappe.db.sql(
+		f"""
+		SELECT se.gf_cutting_job AS cutting_job,
+		       sed.item_code,
+		       COALESCE(NULLIF(sbe.warehouse, ''), sed.s_warehouse) AS warehouse,
+		       sbe.batch_no,
+		       SUM(ABS(sbe.qty)) AS qty
+		FROM `tabStock Entry` se
+		INNER JOIN `tabStock Entry Detail` sed
+		        ON sed.parent = se.name AND sed.parenttype = 'Stock Entry'
+		INNER JOIN `tabSerial and Batch Bundle` sabb
+		        ON sabb.name = sed.serial_and_batch_bundle
+		INNER JOIN `tabSerial and Batch Entry` sbe
+		        ON sbe.parent = sabb.name AND sbe.parenttype = 'Serial and Batch Bundle'
+		WHERE se.docstatus = 1
+		  AND se.gf_created_by_glass_factory = 1
+		  AND se.gf_glass_stock_flow = 'Raw to Cut WIP'
+		  AND se.gf_cutting_job IN %(jobs)s
+		  {excl_sql}
+		  AND IFNULL(sed.s_warehouse, '') != ''
+		  AND IFNULL(sed.t_warehouse, '') = ''
+		  AND sabb.docstatus = 1
+		  AND sabb.is_cancelled = 0
+		  AND sbe.qty < 0
+		  AND IFNULL(sbe.batch_no, '') != ''
+		GROUP BY se.gf_cutting_job, sed.item_code, COALESCE(NULLIF(sbe.warehouse, ''), sed.s_warehouse), sbe.batch_no
+		""",
+		params,
+		as_dict=True,
+	)
+
+	legacy_rows = frappe.db.sql(
+		f"""
+		SELECT se.gf_cutting_job AS cutting_job,
+		       sed.item_code,
+		       sed.s_warehouse AS warehouse,
+		       sed.batch_no,
+		       SUM(ABS(COALESCE(NULLIF(sed.transfer_qty, 0), sed.qty))) AS qty
+		FROM `tabStock Entry` se
+		INNER JOIN `tabStock Entry Detail` sed
+		        ON sed.parent = se.name AND sed.parenttype = 'Stock Entry'
+		WHERE se.docstatus = 1
+		  AND se.gf_created_by_glass_factory = 1
+		  AND se.gf_glass_stock_flow = 'Raw to Cut WIP'
+		  AND se.gf_cutting_job IN %(jobs)s
+		  {excl_sql}
+		  AND IFNULL(sed.s_warehouse, '') != ''
+		  AND IFNULL(sed.t_warehouse, '') = ''
+		  AND IFNULL(sed.serial_and_batch_bundle, '') = ''
+		  AND IFNULL(sed.batch_no, '') != ''
+		GROUP BY se.gf_cutting_job, sed.item_code, sed.s_warehouse, sed.batch_no
+		""",
+		params,
+		as_dict=True,
+	)
+
+	totals: dict[tuple[str, str, str, str], float] = {}
+	for r in list(sabb_rows) + list(legacy_rows):
+		key = (
+			str(r.get("cutting_job") or ""),
+			str(r.get("item_code") or ""),
+			str(r.get("warehouse") or ""),
+			str(r.get("batch_no") or ""),
+		)
+		if all(key):
+			totals[key] = round(totals.get(key, 0.0) + _to_float(r.get("qty")), 6)
+	return totals
+
+
+def sync_cutting_job_plan_allocations(
+	cutting_job_name: str,
+	*,
+	exclude_stock_entry: str | None = None,
+) -> dict[str, Any]:
+	"""Atomically and idempotently synchronize ``Glass Cutting Plan Allocation.is_active``.
+
+	Called inside the existing DB transaction of Repack #1 ``on_submit`` and ``on_cancel``
+	(never commits). Preserves allocation row history and ``qty_allocated`` verbatim.
+
+	- Cancelled Cutting Job: all allocations ``is_active = 0``.
+	- Active/Submitted Cutting Job with Applied plan: each allocation row becomes
+	  ``is_active = 0`` once fully covered by submitted Repack #1 consumption, and
+	  returns to ``is_active = 1`` if that Repack #1 is subsequently cancelled while
+	  the Cutting Job remains active.
+	- Never touches Superseded, Cleared, Stale, or other jobs' plans.
+	"""
+	import frappe
+
+	if not cutting_job_name:
+		return {"updated": 0, "deactivated": 0, "reactivated": 0}
+	if not frappe.db.exists("DocType", "Glass Cutting Plan") or not frappe.db.exists(
+		"DocType", "Glass Cutting Plan Allocation"
+	):
+		return {"updated": 0, "deactivated": 0, "reactivated": 0}
+	cj_row = frappe.db.get_value("Cutting Job", cutting_job_name, ["docstatus", "status"], as_dict=True)
+	if not cj_row:
+		return {"updated": 0, "deactivated": 0, "reactivated": 0}
+
+	cj_cancelled = int(cj_row.get("docstatus") or 0) == 2 or str(cj_row.get("status") or "") == "Cancelled"
+	if cj_cancelled:
+		plans = frappe.get_all(
+			"Glass Cutting Plan",
+			filters={"cutting_job": cutting_job_name},
+			pluck="name",
+		)
+		if not plans:
+			return {"updated": 0, "deactivated": 0, "reactivated": 0}
+		active_names = frappe.get_all(
+			"Glass Cutting Plan Allocation",
+			filters={"parent": ["in", plans], "parenttype": "Glass Cutting Plan", "is_active": 1},
+			pluck="name",
+		)
+		if active_names:
+			frappe.db.set_value(
+				"Glass Cutting Plan Allocation",
+				{"name": ["in", active_names]},
+				"is_active",
+				0,
+				update_modified=False,
+			)
+		return {"updated": len(active_names), "deactivated": len(active_names), "reactivated": 0}
+
+	applied_plans = frappe.get_all(
+		"Glass Cutting Plan",
+		filters={"cutting_job": cutting_job_name, "plan_status": ["in", [PlanStatus.APPROVED.value, PlanStatus.APPLIED.value]]},
+		pluck="name",
+	)
+	if not applied_plans:
+		return {"updated": 0, "deactivated": 0, "reactivated": 0}
+
+	consumed_pool = get_submitted_cutting_consumption_by_job_source(
+		[cutting_job_name],
+		exclude_stock_entry=exclude_stock_entry,
+	)
+	alloc_rows = frappe.get_all(
+		"Glass Cutting Plan Allocation",
+		filters={"parent": ["in", applied_plans], "parenttype": "Glass Cutting Plan"},
+		fields=["name", "parent", "item_code", "warehouse", "batch_no", "qty_allocated", "is_active"],
+		order_by="parent asc, idx asc, name asc",
+	)
+	deactivated = 0
+	reactivated = 0
+	for row in alloc_rows:
+		key = (
+			cutting_job_name,
+			str(row.get("item_code") or ""),
+			str(row.get("warehouse") or ""),
+			str(row.get("batch_no") or ""),
+		)
+		qty_alloc = max(0.0, _to_float(row.get("qty_allocated")))
+		avail_consumed = max(0.0, consumed_pool.get(key, 0.0))
+		used_here = min(qty_alloc, avail_consumed)
+		consumed_pool[key] = max(0.0, round(avail_consumed - used_here, 6))
+		outstanding = compute_outstanding_allocation_qty(qty_alloc, used_here)
+		desired_active = 1 if outstanding > 1e-6 else 0
+		curr_active = 1 if int(row.get("is_active") or 0) else 0
+		if desired_active != curr_active:
+			frappe.db.set_value(
+				"Glass Cutting Plan Allocation",
+				row["name"],
+				"is_active",
+				desired_active,
+				update_modified=False,
+			)
+			if desired_active == 0:
+				deactivated += 1
+			else:
+				reactivated += 1
+	return {"updated": deactivated + reactivated, "deactivated": deactivated, "reactivated": reactivated}
+
+
+# ---------------------------------------------------------------------------
 # Transactional Lock & Persistence Helpers (Frappe DB path)
 # ---------------------------------------------------------------------------
 
 
 def lock_cutting_job_and_competing_plans(cutting_job_name: str, resource_keys: Sequence[tuple[str, str, str]] = ()):
-	"""Acquire row locks in deterministic order: Cutting Job first, then sorted competing plans."""
+	"""Acquire row locks in global deterministic order to serialize concurrent planning.
+
+	Locks physical stock rows (``Batch``, then ``Bin``) strictly BEFORE any plain
+	``SELECT`` so under MariaDB ``REPEATABLE READ`` a competing transaction blocks
+	before creating its MVCC consistent-read snapshot and sees 100% of committed
+	``Glass Cutting Plan Allocation`` rows once unlocked.
+	"""
 	import frappe
 
-	from glass_factory.glass_factory.stock_movements import lock_job
+	if not cutting_job_name:
+		frappe.throw("Cutting Job must be saved before locking cutting plans.")
 
-	locked_job = lock_job("Cutting Job", cutting_job_name)
-	competing_names: list[str] = []
-	if resource_keys:
-		sorted_keys = sorted(set(resource_keys))
+	can_rollback = not getattr(frappe.db, "_disable_transaction_control", 0)
+	sorted_keys = sorted({(str(ic or ""), str(wh or ""), str(bn or "")) for ic, wh, bn in (resource_keys or ())})
+	batch_nos = sorted({bn for _ic, _wh, bn in sorted_keys if bn})
+	bin_pairs = sorted({(ic, wh) for ic, wh, _bn in sorted_keys if ic and wh})
+
+	def _acquire():
+		if can_rollback and not getattr(frappe.db, "transaction_writes", 0):
+			frappe.db.rollback()
+		# 1. Lock physical stock resources before any plain SELECT (creates lock barrier prior to MVCC snapshot)
+		if batch_nos:
+			frappe.db.sql(
+				"SELECT name FROM `tabBatch` WHERE name IN %s ORDER BY name FOR UPDATE",
+				(tuple(batch_nos),),
+			)
+		for ic, wh in bin_pairs:
+			frappe.db.sql(
+				"SELECT name FROM `tabBin` WHERE item_code = %s AND warehouse = %s FOR UPDATE",
+				(ic, wh),
+			)
+		# 2. Lock target Cutting Job
+		locked_job = frappe.get_doc("Cutting Job", cutting_job_name, for_update=True)
+		# 3. Lock active competing Glass Cutting Plan rows in sorted order
+		competing_names: list[str] = []
 		for item_code, warehouse, batch_no in sorted_keys:
 			rows = frappe.get_all(
 				"Glass Cutting Plan Allocation",
@@ -2169,10 +2528,19 @@ def lock_cutting_job_and_competing_plans(cutting_job_name: str, resource_keys: S
 				pluck="parent",
 			)
 			competing_names.extend(rows)
-	for pname in sorted(set(competing_names)):
-		if frappe.db.exists("Glass Cutting Plan", pname):
-			frappe.get_doc("Glass Cutting Plan", pname, for_update=True)
-	return locked_job
+		for pname in sorted(set(competing_names)):
+			if frappe.db.exists("Glass Cutting Plan", pname):
+				frappe.get_doc("Glass Cutting Plan", pname, for_update=True)
+		return locked_job
+
+	try:
+		return _acquire()
+	except frappe.QueryDeadlockError:
+		if not can_rollback:
+			raise
+		frappe.flags.gf_lock_retries = int(getattr(frappe.flags, "gf_lock_retries", 0) or 0) + 1
+		frappe.db.rollback()
+		return _acquire()
 
 
 def raise_for_opt_error(exc: Exception) -> None:

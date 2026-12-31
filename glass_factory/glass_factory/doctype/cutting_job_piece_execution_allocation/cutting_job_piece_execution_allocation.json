@@ -1,0 +1,39 @@
+{
+ "actions": [],
+ "creation": "2026-12-29 15:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "piece_row_ref",
+  "piece_id",
+  "sales_order_item",
+  "source_sheet_ref",
+  "source_sheet_instance_uid",
+  "placement_ids_json",
+  "qty_planned",
+  "qty_cut",
+  "qty_broken",
+  "broken_reason"
+ ],
+ "fields": [
+  {"fieldname": "piece_row_ref", "fieldtype": "Data", "in_list_view": 1, "label": "Piece Row", "read_only": 1, "reqd": 1},
+  {"fieldname": "piece_id", "fieldtype": "Data", "in_list_view": 1, "label": "Piece ID", "read_only": 1},
+  {"fieldname": "sales_order_item", "fieldtype": "Data", "label": "Sales Order Item", "read_only": 1},
+  {"fieldname": "source_sheet_ref", "fieldtype": "Data", "in_list_view": 1, "label": "Source Sheet", "read_only": 1, "reqd": 1},
+  {"fieldname": "source_sheet_instance_uid", "fieldtype": "Data", "label": "Sheet Instance UID", "read_only": 1},
+  {"fieldname": "placement_ids_json", "fieldtype": "Small Text", "hidden": 1, "label": "Placement IDs", "read_only": 1},
+  {"fieldname": "qty_planned", "fieldtype": "Float", "in_list_view": 1, "label": "Planned Qty", "read_only": 1},
+  {"default": "0", "fieldname": "qty_cut", "fieldtype": "Float", "in_list_view": 1, "label": "Accepted Qty"},
+  {"default": "0", "fieldname": "qty_broken", "fieldtype": "Float", "in_list_view": 1, "label": "Broken Qty"},
+  {"fieldname": "broken_reason", "fieldtype": "Small Text", "in_list_view": 1, "label": "Broken Reason", "mandatory_depends_on": "eval:flt(doc.qty_broken) > 0"}
+ ],
+ "istable": 1,
+ "modified": "2026-12-29 15:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Glass Factory",
+ "name": "Cutting Job Piece Execution Allocation",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_order": 50,
+ "track_changes": 1
+}

@@ -174,6 +174,7 @@ doc_events = {
 		"on_update": "glass_factory.glass_factory.design_attachments.on_document_update_sync_design_attachments",
 	},
 	"Sales Order": {
+		"before_insert": "glass_factory.glass_factory.selling_validations.reset_new_sales_order_production_fields",
 		"before_validate": [
 			"glass_factory.glass_factory.selling_validations.resolve_glass_items",
 			"glass_factory.glass_factory.selling_uom.snap_area_quantities",
@@ -235,7 +236,10 @@ doc_events = {
 	"Stock Entry": {
 		"before_validate": "glass_factory.glass_factory.stock_entry_hooks.prepare_glass_stock_entry",
 		"validate": "glass_factory.glass_factory.selling_validations.validate_stock_entry",
-		"before_submit": "glass_factory.glass_factory.payment_controls.validate_cutting_stock_entry_payment_before_submit",
+		"before_submit": [
+			"glass_factory.glass_factory.stock_entry_hooks.before_submit_glass_stock_entry",
+			"glass_factory.glass_factory.payment_controls.validate_cutting_stock_entry_payment_before_submit",
+		],
 		"on_submit": "glass_factory.glass_factory.stock_entry_hooks.on_submit_glass_stock_entry",
 		"before_cancel": "glass_factory.glass_factory.stock_entry_hooks.before_cancel_glass_stock_entry",
 		"on_cancel": "glass_factory.glass_factory.stock_entry_hooks.on_cancel_glass_stock_entry",
@@ -287,9 +291,10 @@ extend_doctype_class = {
 # Overriding Methods
 # ------------------------------
 #
-# override_whitelisted_methods = {
-# 	"frappe.desk.doctype.event.event.get_events": "glass_factory.event.get_events"
-# }
+override_whitelisted_methods = {
+	"frappe.desk.form.linked_with.get_submitted_linked_docs": "glass_factory.glass_factory.manufacturing_cancellation.get_submitted_linked_docs",
+	"frappe.desk.form.linked_with.cancel_all_linked_docs": "glass_factory.glass_factory.manufacturing_cancellation.cancel_all_linked_docs",
+}
 #
 # each overriding function accepts a `data` argument;
 # generated from the base implementation of the doctype dashboard,

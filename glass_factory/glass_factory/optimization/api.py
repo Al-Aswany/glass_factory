@@ -628,6 +628,7 @@ def clear_cutting_plan(
 	cutting_job_name: str,
 	confirmed: int = 0,
 	expected_modified: str | None = None,
+	reset_execution: int = 0,
 ) -> dict[str, Any]:
 	"""Explicitly clear an OPT-2 plan while preserving manual/edited rows and audit history."""
 	if not cint(confirmed):
@@ -640,11 +641,51 @@ def clear_cutting_plan(
 		check_expected_modified(initial_job.modified, expected_modified)
 
 		locked_job = lock_cutting_job_and_competing_plans(cutting_job_name)
+		exec_status = str(locked_job.get("execution_status") or "Not Started")
+		if exec_status == "Confirmed":
+			frappe.throw(
+				"Cannot clear cutting plan while Actual Cutting Execution is Confirmed. "
+				"Reopen Execution first."
+			)
+		has_recorded_actuals = (
+			bool(locked_job.get("actual_remnants"))
+			or bool(locked_job.get("piece_sheet_allocations"))
+			or any(
+				float(p.get("qty_cut") or 0) > 0 or float(p.get("qty_broken") or 0) > 0
+				for p in (locked_job.get("pieces") or [])
+			)
+		)
+		if exec_status == "In Progress" and has_recorded_actuals and not cint(reset_execution):
+			frappe.throw(
+				"Cannot clear cutting plan while in-progress actual execution results exist. "
+				"Confirm explicit execution reset before clearing."
+			)
+
 		now = now_datetime()
 		user = frappe.session.user or "Administrator"
 
 		frappe.db.savepoint(savepoint_name)
 		try:
+			if exec_status == "In Progress":
+				from glass_factory.glass_factory.cutting_execution import (
+					build_execution_audit_comment,
+					reset_execution_on_job,
+				)
+
+				reset_execution_on_job(locked_job)
+				locked_job.flags.gf_exec_server_write = True
+				if hasattr(locked_job, "add_comment"):
+					locked_job.add_comment(
+						"Info",
+						build_execution_audit_comment(
+							"Execution Reset on Clear Plan",
+							locked_job,
+							user=user,
+							timestamp=str(now),
+							detail="In-progress execution data explicitly reset during Clear Plan.",
+						),
+					)
+
 			pending = frappe.get_all(
 				"Glass Cutting Optimization Run",
 				filters={
@@ -689,6 +730,8 @@ def clear_cutting_plan(
 			preview = clear_plan_from_job_object(locked_job)
 			locked_job.flags.gf_opt2_server_write = True
 			locked_job.save(ignore_permissions=True)
+			if hasattr(locked_job, "reload"):
+				locked_job.reload()
 		except Exception:
 			frappe.db.rollback(save_point=savepoint_name)
 			raise
@@ -698,6 +741,14 @@ def clear_cutting_plan(
 			"cleared_plans": active_plans,
 			"cancelled_runs": pending,
 			"preview": preview.to_public_dict(),
+			"area_summary": {
+				"total_raw_area_m2": float(locked_job.get("total_raw_area_m2") or 0.0),
+				"total_required_area_m2": float(locked_job.get("total_required_area_m2") or 0.0),
+				"total_produced_area_m2": float(locked_job.get("total_produced_area_m2") or 0.0),
+				"total_remnant_area_m2": float(locked_job.get("total_remnant_area_m2") or 0.0),
+				"calculated_waste_area_m2": float(locked_job.get("calculated_waste_area_m2") or 0.0),
+				"source_sheets_count": len(locked_job.get("source_sheets") or []),
+			},
 			"message": "Cutting plan detached; human edits, restored manual rows, and historical audit records preserved.",
 		}
 	except Exception as exc:

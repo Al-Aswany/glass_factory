@@ -28,6 +28,13 @@ PROCESSING_STOCK_ROLES = (
 
 COST_VIEW_ROLES = ("System Manager", "Glass Manager", "Glass Production Planner")
 OPTIMIZATION_PLANNER_ROLES = ("System Manager", "Glass Manager", "Glass Production Planner")
+EXECUTION_OPERATOR_ROLES = (
+	"System Manager",
+	"Glass Manager",
+	"Glass Production Planner",
+	"Glass Cutting Operator",
+)
+EXECUTION_REOPEN_ROLES = ("System Manager", "Glass Manager", "Glass Production Planner")
 
 
 def can_view_costs() -> bool:
@@ -44,11 +51,47 @@ def can_manage_optimization() -> bool:
 	return bool(set(frappe.get_roles()).intersection(OPTIMIZATION_PLANNER_ROLES))
 
 
+def can_record_execution() -> bool:
+	"""Initializing, recording breakage/remnants, and confirming execution."""
+	if frappe.session.user == "Administrator":
+		return True
+	return bool(set(frappe.get_roles()).intersection(EXECUTION_OPERATOR_ROLES))
+
+
+def can_reopen_execution() -> bool:
+	"""Reopening a confirmed cutting execution requires planner/manager role."""
+	if frappe.session.user == "Administrator":
+		return True
+	return bool(set(frappe.get_roles()).intersection(EXECUTION_REOPEN_ROLES))
+
+
 def require_optimization_planner_access(doc=None, *, ptype: str = "write") -> None:
 	"""Require planner/manager role and optional document write permission."""
 	if not can_manage_optimization():
 		frappe.throw(
 			_("You do not have permission to manage cutting optimization plans."),
+			frappe.PermissionError,
+		)
+	if doc is not None:
+		require_doc_permission(doc, ptype)
+
+
+def require_execution_access(doc=None, *, ptype: str = "write") -> None:
+	"""Require execution role and optional document write permission."""
+	if not can_record_execution():
+		frappe.throw(
+			_("You do not have permission to record or confirm actual cutting execution."),
+			frappe.PermissionError,
+		)
+	if doc is not None:
+		require_doc_permission(doc, ptype)
+
+
+def require_execution_reopen_access(doc=None, *, ptype: str = "write") -> None:
+	"""Require planner/manager role and optional document write permission to reopen execution."""
+	if not can_reopen_execution():
+		frappe.throw(
+			_("You do not have permission to reopen confirmed cutting execution."),
 			frappe.PermissionError,
 		)
 	if doc is not None:

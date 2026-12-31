@@ -366,3 +366,78 @@ test("openApplyPreview disables Apply until confirmation checkbox checked", () =
 	assert.equal(applyCalls[0].reconcile_manual_sources, 1);
 	assert.ok(applyCalls[0].reconciliation.includes("SHEET-001"));
 });
+
+test("openClearDialog awaits reload_doc on both standard confirm and reset_execution branches", async () => {
+	for (const needsReset of [false, true]) {
+		const events = [];
+		let dlgOpts = null;
+		let resolveReload;
+		const reloadPromise = new Promise((res) => {
+			resolveReload = () => {
+				events.push("reloaded");
+				res();
+			};
+		});
+		const frm = {
+			doc: { name: "GF-CUT-2026-00007", docstatus: 0, modified: "2026-12-29 19:00:00" },
+			is_new: () => false,
+			is_dirty: () => false,
+			reload_doc: () => {
+				events.push("reload_start");
+				return reloadPromise;
+			},
+		};
+		const clearResp = { ok: true, message: "Cleared" };
+		const previewResp = {
+			can_clear: true,
+			rows_to_remove: [],
+			rows_to_restore: [],
+			rows_preserved: [],
+			conflicts: needsReset ? ["Execution reset confirmation required (In Progress)."] : [],
+		};
+		let clearCb = null;
+		const sandbox = {
+			window: { glass_factory: {} },
+			__: (s, args) => (args ? s.replace(/\{0\}/g, args[0]) : s),
+			frappe: {
+				realtime: { on: () => {} },
+				call: (opts) => {
+					if (opts.method.endsWith(".preview_clear_cutting_plan")) {
+						opts.callback({ message: previewResp });
+					} else if (opts.method.endsWith(".clear_cutting_plan")) {
+						clearCb = opts.callback;
+					}
+				},
+				show_alert: () => events.push("alerted"),
+				msgprint: () => {},
+				confirm: (_html, yes) => yes(),
+				ui: {
+					Dialog: function (opts) {
+						dlgOpts = opts;
+						this.fields_dict = { html: { $wrapper: { html: () => {} } } };
+						this.show = () => {};
+						this.hide = () => events.push("hidden");
+					},
+				},
+			},
+			console,
+		};
+		sandbox.window.frappe = sandbox.frappe;
+		vm.createContext(sandbox);
+		vm.runInContext(OPT_JS_SRC, sandbox);
+
+		sandbox.window.glass_factory.cutting_optimization.openClearDialog(frm);
+		if (needsReset) {
+			dlgOpts.primary_action({ confirm_reset: 1 });
+		}
+		assert.equal(typeof clearCb, "function");
+		clearCb({ message: clearResp });
+		assert.equal(events.includes("alerted"), false);
+		resolveReload();
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(events[0], "reload_start");
+		assert.equal(events[1], "reloaded");
+		assert.ok(events.includes("alerted"));
+		if (needsReset) assert.ok(events.includes("hidden"));
+	}
+});

@@ -303,13 +303,7 @@ def create_glass_custom_fields():
 		"Sales Order": _glass_piece_parent_fields() + _sales_order_payment_policy_fields(),
 		"Customer": _customer_payment_policy_fields(),
 		"Quotation Item": quotation_item_glass_fields,
-		"Sales Order Item": common_selling_fields + [
-			{"fieldname": "gf_cutting_job", "label": "Cutting Job", "fieldtype": "Link", "options": "Cutting Job", "read_only": 1, "insert_after": "gf_transaction_rate_overridden"},
-			{"fieldname": "gf_processing_job", "label": "Glass Processing Job", "fieldtype": "Link", "options": "Glass Processing Job", "read_only": 1, "insert_after": "gf_cutting_job"},
-			{"fieldname": "gf_cut_qty", "label": "Cut Qty", "fieldtype": "Float", "read_only": 1, "insert_after": "gf_processing_job"},
-			{"fieldname": "gf_processed_qty", "label": "Processed Qty", "fieldtype": "Float", "read_only": 1, "insert_after": "gf_cut_qty"},
-			{"fieldname": "gf_delivered_qty", "label": "Glass Delivered Qty", "fieldtype": "Float", "read_only": 1, "insert_after": "gf_processed_qty"},
-		],
+		"Sales Order Item": common_selling_fields + _sales_order_item_production_tracking_fields(),
 		"Delivery Note Item": [
 			{"fieldname": "gf_is_glass_item", "label": "Is Glass Item", "fieldtype": "Check", "insert_after": "item_code"},
 			{"fieldname": "gf_sales_order_item", "label": "Sales Order Item Row", "fieldtype": "Data", "read_only": 1, "insert_after": "gf_is_glass_item"},
@@ -489,6 +483,28 @@ def _sales_order_payment_policy_fields():
 			"insert_after": "gf_credit_delivery_exemption",
 		},
 	]
+
+
+def _sales_order_item_production_tracking_fields():
+	"""Operational manufacturing tracking fields on Sales Order Item that must never be copied."""
+	return [
+		{"fieldname": "gf_cutting_job", "label": "Cutting Job", "fieldtype": "Link", "options": "Cutting Job", "read_only": 1, "no_copy": 1, "insert_after": "gf_transaction_rate_overridden"},
+		{"fieldname": "gf_processing_job", "label": "Glass Processing Job", "fieldtype": "Link", "options": "Glass Processing Job", "read_only": 1, "no_copy": 1, "insert_after": "gf_cutting_job"},
+		{"fieldname": "gf_cut_qty", "label": "Cut Qty", "fieldtype": "Float", "read_only": 1, "no_copy": 1, "insert_after": "gf_processing_job"},
+		{"fieldname": "gf_processed_qty", "label": "Processed Qty", "fieldtype": "Float", "read_only": 1, "no_copy": 1, "insert_after": "gf_cut_qty"},
+		{"fieldname": "gf_delivered_qty", "label": "Glass Delivered Qty", "fieldtype": "Float", "read_only": 1, "no_copy": 1, "insert_after": "gf_processed_qty"},
+	]
+
+
+def sync_sales_order_item_production_field_hygiene():
+	"""Idempotently set no_copy=1 on Sales Order Item operational production tracking fields."""
+	create_custom_fields(
+		{"Sales Order Item": _sales_order_item_production_tracking_fields()},
+		update=True,
+		ignore_validate=True,
+	)
+	frappe.clear_cache(doctype="Sales Order Item")
+	frappe.clear_cache(doctype="Sales Order")
 
 
 def create_payment_control_custom_fields():
