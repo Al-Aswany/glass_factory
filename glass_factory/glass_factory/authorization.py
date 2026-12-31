@@ -128,11 +128,48 @@ def require_doctype_permission(doctype: str, ptype: str, *, company: str | None 
 	)
 
 
-def require_stock_movement_authority(job, flow: str) -> None:
-	"""Authorize a Stock Entry bypass for a job the user can already write."""
-	require_doc_permission(job, "write")
+def has_stock_movement_authority(job, flow: str) -> bool:
+	"""Return True if the caller may post Glass Factory stock for ``job`` and ``flow``.
+
+	Supports both:
+	- Operators/managers with ``write`` permission on the job (e.g. Glass Cutting Operator
+	  on Cutting Job, Glass Processing Operator on Glass Processing Job, Glass Manager).
+	- Glass Stock User, who holds read-only access on jobs plus real Stock Entry
+	  create/submit permissions scoped to the job's company.
+	"""
+	if frappe.session.user == "Administrator":
+		return True
 	allowed = set(CUTTING_STOCK_ROLES if flow == "Raw to Cut WIP" else PROCESSING_STOCK_ROLES)
-	if set(frappe.get_roles()).intersection(allowed):
+	if not set(frappe.get_roles()).intersection(allowed):
+		return False
+	if frappe.has_permission(job.doctype, "write", doc=job):
+		return True
+	if not frappe.has_permission(job.doctype, "read", doc=job):
+		return False
+	company = job.get("company") if hasattr(job, "get") else getattr(job, "company", None)
+	se_probe = None
+	if hasattr(frappe, "new_doc"):
+		try:
+			se_probe = frappe.new_doc("Stock Entry")
+			if company and hasattr(se_probe, "meta") and se_probe.meta.has_field("company"):
+				se_probe.company = company
+		except Exception:
+			se_probe = None
+	if se_probe is not None:
+		return bool(
+			frappe.has_permission("Stock Entry", "create", doc=se_probe)
+			and frappe.has_permission("Stock Entry", "submit", doc=se_probe)
+		)
+	return bool(
+		frappe.has_permission("Stock Entry", "create")
+		and frappe.has_permission("Stock Entry", "submit")
+	)
+
+
+def require_stock_movement_authority(job, flow: str) -> None:
+	"""Authorize stock movement creation/submission for a readable job and valid role."""
+	require_doc_permission(job, "read")
+	if has_stock_movement_authority(job, flow):
 		return
 	frappe.throw(
 		_("You do not have permission to post stock for {0} {1}.").format(job.doctype, job.name),

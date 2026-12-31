@@ -23,8 +23,8 @@ from frappe import _
 from frappe.utils import cint, flt
 
 from glass_factory.glass_factory.authorization import (
-	PROCESSING_STOCK_ROLES,
 	can_view_costs,
+	has_stock_movement_authority,
 	require_doc_permission,
 	require_stock_movement_authority,
 )
@@ -70,11 +70,7 @@ _CONFIRMED_TRUE_STRINGS = frozenset({"1", "true", "yes"})
 
 def _can_post_processing_stock(job) -> bool:
 	try:
-		if not frappe.has_permission(job.doctype, "write", doc=job):
-			return False
-		if frappe.session.user == "Administrator":
-			return True
-		return bool(set(frappe.get_roles()).intersection(PROCESSING_STOCK_ROLES))
+		return bool(has_stock_movement_authority(job, PROCESSING_FLOW))
 	except Exception:
 		return False
 
@@ -1174,6 +1170,12 @@ def submit_reviewed_processing_stock_movement(
 	sp_name = f"gf_proc_r2_{frappe.generate_hash(length=8)}"
 	frappe.db.savepoint(sp_name)
 	try:
+		# Glass Processing Operator intentionally lacks Stock Entry DocPerms because
+		# Stock Entry cost fields are permlevel=0. Set ignore_permissions strictly on
+		# `se` ONLY after require_stock_movement_authority + belonging + company match
+		# succeeded; Serial and Batch Bundle and Batch remain under real DocPerms.
+		if not frappe.has_permission("Stock Entry", "submit", doc=se):
+			se.flags.ignore_permissions = True
 		se.submit()
 		se.reload()
 		if cint(se.docstatus) != 1:

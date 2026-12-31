@@ -25,11 +25,11 @@ from frappe import _
 from frappe.utils import cint, flt
 
 from glass_factory.glass_factory.authorization import (
-	CUTTING_STOCK_ROLES,
 	can_manage_optimization,
 	can_record_execution,
 	can_reopen_execution,
 	can_view_costs,
+	has_stock_movement_authority,
 	require_doc_permission,
 	require_execution_access,
 	require_stock_movement_authority,
@@ -68,7 +68,10 @@ from glass_factory.glass_factory.stock_movements import (
 	CUTTING_OUTPUT_ROLE,
 	PROCESSING_FLOW,
 	assert_movement_belongs,
+	guard_linked_movement,
 	lock_job,
+	mark_posted_after_submit,
+	submitted_movements,
 )
 
 # Forbidden substrings stripped recursively when caller lacks cost access or endpoint is cost-free.
@@ -164,11 +167,7 @@ def _can_create_doctype(doctype: str, company: str | None = None) -> bool:
 
 def _can_post_cutting_stock(job) -> bool:
 	try:
-		if not frappe.has_permission(job.doctype, "write", doc=job):
-			return False
-		if frappe.session.user == "Administrator":
-			return True
-		return bool(set(frappe.get_roles()).intersection(CUTTING_STOCK_ROLES))
+		return bool(has_stock_movement_authority(job, CUTTING_FLOW))
 	except Exception:
 		return False
 
@@ -2319,6 +2318,8 @@ def submit_reviewed_cutting_stock_movement(
 
 	Never auto-creates a draft, never adds flags to legacy endpoints, and rejects
 	stale reviews when either the Cutting Job or the draft Stock Entry changed.
+	Submits directly under the already-held FOR UPDATE row locks inside a named
+	savepoint so we never re-enter lock_job() with allow_snapshot_reset=True.
 	"""
 	from glass_factory.glass_factory.optimization.lifecycle import (
 		assert_cutting_job_handoff_valid,
@@ -2328,8 +2329,11 @@ def submit_reviewed_cutting_stock_movement(
 
 	if not stock_entry_name:
 		frappe.throw(_("Create and review a draft cutting stock movement before submitting."))
+	if not str(expected_stock_entry_modified or "").strip():
+		frappe.throw(_("Refresh and review the draft Stock Entry before submitting."))
 
 	job = frappe.get_doc("Cutting Job", cutting_job_name)
+	require_doc_permission(job, "read")
 	require_stock_movement_authority(job, CUTTING_FLOW)
 	locked = lock_job("Cutting Job", cutting_job_name)
 	require_stock_movement_authority(locked, CUTTING_FLOW)
@@ -2346,13 +2350,27 @@ def submit_reviewed_cutting_stock_movement(
 	except Exception as exc:
 		raise_for_opt_error(exc)
 		raise
+	guard_linked_movement(locked, flow=CUTTING_FLOW)
 	assert_cutting_job_handoff_valid(locked)
 	assert_execution_confirmed_for_posting(locked)
 
 	se = frappe.get_doc("Stock Entry", stock_entry_name, for_update=True)
+	if str(se.company or "") != str(locked.company or ""):
+		frappe.throw(
+			_("Stock Entry company ({0}) does not match Cutting Job company ({1}).").format(
+				se.company, locked.company
+			)
+		)
 	assert_movement_belongs(se, flow=CUTTING_FLOW, cutting_job=locked.name)
 	if cint(se.docstatus) == 2:
 		frappe.throw(_("Stock Entry {0} is cancelled and cannot be submitted.").format(se.name))
+	# Check reviewed Stock Entry revision BEFORE the idempotent already_submitted branch so
+	# concurrent losers carrying pre-submit timestamps fail closed instead of returning ok.
+	try:
+		check_expected_modified(se.modified, expected_stock_entry_modified)
+	except Exception as exc:
+		raise_for_opt_error(exc)
+		raise
 	if cint(se.docstatus) == 1:
 		return {
 			"ok": True,
@@ -2360,19 +2378,47 @@ def submit_reviewed_cutting_stock_movement(
 			"stock_entry": se.name,
 			"message": _("Cutting stock movement {0} is already submitted.").format(se.name),
 		}
-	if not expected_stock_entry_modified:
-		frappe.throw(_("Refresh and review the draft Stock Entry before submitting."))
-	try:
-		check_expected_modified(se.modified, expected_stock_entry_modified)
-	except Exception as exc:
-		raise_for_opt_error(exc)
-		raise
+	if cint(se.docstatus) != 0:
+		frappe.throw(_("Stock Entry {0} is not a draft movement.").format(se.name))
 
-	res = locked.submit_repack_stock_entry()
+	other_submitted = [
+		n for n in submitted_movements(flow=CUTTING_FLOW, cutting_job=locked.name) if n != se.name
+	]
+	if other_submitted:
+		frappe.throw(
+			_("Submitted cutting stock movement {0} already exists for Cutting Job {1}.").format(
+				", ".join(other_submitted), locked.name
+			)
+		)
+
+	# Submit directly under the already-held row locks inside a named savepoint.
+	# Stock Entry cost fields are permlevel=0, so Glass Cutting Operator intentionally
+	# lacks Stock Entry DocPerms; apply ignore_permissions strictly on `se` ONLY after
+	# require_stock_movement_authority + belonging + company checks passed. Never bypass
+	# Serial and Batch Bundle or Batch permissions.
+	sp_name = f"gf_cut_r1_{frappe.generate_hash(length=8)}"
+	frappe.db.savepoint(sp_name)
+	try:
+		if not frappe.has_permission("Stock Entry", "submit", doc=se):
+			se.flags.ignore_permissions = True
+		se.submit()
+		se.reload()
+		if cint(se.docstatus) != 1:
+			frappe.throw(
+				_("Stock Entry {0} is not submitted, so the Cutting Job was not marked as posted.").format(se.name)
+			)
+		for piece in locked.get("pieces") or []:
+			if piece.sales_order_item:
+				locked._update_so_item(piece.sales_order_item, {"gf_cutting_job": locked.name})
+		mark_posted_after_submit(locked, se.name)
+	except Exception:
+		frappe.db.rollback(save_point=sp_name)
+		raise
+	locked.reload()
 	return omit_cost_fields(
 		{
 			"ok": True,
-			"stock_entry": res.get("stock_entry") or se.name,
-			"message": res.get("message") or _("Cutting stock movement submitted."),
+			"stock_entry": se.name,
+			"message": _("Cutting stock movement submitted."),
 		}
 	)
