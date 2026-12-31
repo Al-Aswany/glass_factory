@@ -810,7 +810,7 @@ class TestOPT25StagedCancellation(unittest.TestCase):
 		self.assertEqual(flt(frappe.db.get_value("Sales Order Item", so_item.name, "gf_cut_qty")), 0.0)
 		r, _ds, _ss = self._progress_snapshot(so_item)
 		self.assertEqual((r["qty_accepted"], r["qty_awaiting_repack"], r["qty_posted_cut_wip"], r["qty_ready_for_processing"]), (4.0, 4.0, 0.0, 0.0))
-		self.assertEqual(r["current_stage"], "Cutting Submitted — Awaiting Repack")
+		self.assertEqual(r["current_stage"], "Cutting Repack Cancelled")
 
 		# Step 4: Cancel Cutting Job independently
 		mc.cancel_glass_manufacturing_document("Cutting Job", cj.name, reason="UAT reversal step 4")

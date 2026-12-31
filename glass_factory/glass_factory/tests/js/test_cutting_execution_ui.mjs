@@ -664,3 +664,118 @@ test("OPT-2.5.2: cancellation ignore lists apply only to Glass repacks and cance
 	assert.equal(h.calls.length - beforeCount, 1);
 	assert.equal(dlg.primaryDisabled, true);
 });
+
+// ---------------------------------------------------------------------------
+// OPT-2.5.3 — A1.4 cancellation dialog recovery & OPT252-OBS-002 guard check
+// ---------------------------------------------------------------------------
+
+test("OPT-2.5.3 A1.4: cancel dialog recovers via always() when error() is skipped", () => {
+	const ctx = makeSandbox({ roles: ["System Manager"] });
+	const frm = ctx.makeFrm({ doctype: "Stock Entry", name: "MAT-STE-R1", docstatus: 1 });
+	let capturedOpts = null;
+	ctx.sandbox.frappe.call = (opts) => {
+		capturedOpts = opts;
+	};
+	ctx.sandbox.window.glass_factory.cutting_execution.openCancelWithReasonDialog(frm);
+	const dlg = ctx.getLastDialog();
+	dlg.values.reason = "Deadlock retry test";
+	dlg.opts.primary_action(dlg.values);
+	assert.equal(dlg.primaryDisabled, true);
+
+	// Simulate Frappe request.js returning early without calling error() (e.g. deadlock/401/403)
+	assert.equal(typeof capturedOpts.always, "function");
+	capturedOpts.always();
+	assert.equal(dlg.primaryDisabled, false);
+
+	// Retry MUST succeed without duplicate lock
+	capturedOpts = null;
+	dlg.opts.primary_action(dlg.values);
+	assert.ok(capturedOpts);
+	assert.equal(dlg.primaryDisabled, true);
+});
+
+test("OPT-2.5.3 A1.4: cancel dialog forces reload_doc even when frm.is_dirty() is true", async () => {
+	const ctx = makeSandbox({ roles: ["System Manager"] });
+	let reloaded = 0;
+	const frm = ctx.makeFrm({ doctype: "Stock Entry", name: "MAT-STE-R1", docstatus: 1 });
+	frm.is_dirty = () => true;
+	frm.reload_doc = () => {
+		reloaded += 1;
+		return Promise.resolve();
+	};
+	ctx.sandbox.frappe.call = (opts) => {
+		opts.callback({ message: { ok: true, message: "Cancelled." } });
+	};
+	ctx.sandbox.window.glass_factory.cutting_execution.openCancelWithReasonDialog(frm);
+	const dlg = ctx.getLastDialog();
+	dlg.values.reason = "Valid reversal";
+	dlg.opts.primary_action(dlg.values);
+	await new Promise((r) => setTimeout(r, 15));
+	assert.equal(reloaded, 1);
+	assert.equal(dlg.hidden, true);
+});
+
+test("OPT-2.5.3 A1.4: cancel dialog shows msgprint on non-ok response and allows retry", () => {
+	const ctx = makeSandbox({ roles: ["System Manager"] });
+	const frm = ctx.makeFrm({ doctype: "Stock Entry", name: "MAT-STE-R1", docstatus: 1 });
+	let calls = 0;
+	ctx.sandbox.frappe.call = (opts) => {
+		calls += 1;
+		opts.callback({ message: { ok: false, message: "Blocked by dependency." } });
+	};
+	ctx.sandbox.window.glass_factory.cutting_execution.openCancelWithReasonDialog(frm);
+	const dlg = ctx.getLastDialog();
+	dlg.values.reason = "Attempt 1";
+	dlg.opts.primary_action(dlg.values);
+	assert.equal(dlg.primaryDisabled, false);
+	assert.equal(ctx.msgprints.length, 1);
+	assert.match(ctx.msgprints[0].message, /Blocked by dependency/);
+	assert.equal(dlg.hidden, undefined);
+
+	// Retry is permitted
+	dlg.opts.primary_action(dlg.values);
+	assert.equal(calls, 2);
+});
+
+test("OPT-2.5.3 OBS-002: persistence guards never consume primary-action events and Ctrl+S flushes text", () => {
+	const h = makeGridHarness();
+	const p1 = h.piecesGrid.grid_rows_by_docname.P1;
+	p1.show_form();
+	const ta = p1.grid_form.fields_dict.broken_reason.$input;
+	ta.val("Edge chip on save");
+
+	const fakeBtn = makeFakeElement();
+	let prevented = false;
+	let stopped = false;
+	const docHandlers = {};
+	h.frm.page = {
+		wrapper: {
+			find: () => fakeBtn,
+			on: () => {},
+		},
+	};
+	const origDoc = h.sandbox.document;
+	h.sandbox.document = {
+		addEventListener: (ev, fn) => { docHandlers[ev] = fn; },
+		removeEventListener: () => {},
+	};
+	try {
+		h.frm._gf_persistence_guards_bound = false;
+		h.api.bindFormPersistenceGuards(h.frm);
+		const ev = {
+			key: "s",
+			ctrlKey: true,
+			preventDefault: () => { prevented = true; },
+			stopPropagation: () => { stopped = true; },
+		};
+		if (docHandlers.keydown) docHandlers.keydown(ev);
+		if (fakeBtn._handlers && fakeBtn._handlers.mousedown) {
+			fakeBtn._handlers.mousedown.forEach((fn) => fn(ev));
+		}
+		assert.equal(prevented, false);
+		assert.equal(stopped, false);
+		assert.equal(h.frm.doc.pieces[0].broken_reason, "Edge chip on save");
+	} finally {
+		h.sandbox.document = origDoc;
+	}
+});

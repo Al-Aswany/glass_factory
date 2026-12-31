@@ -365,7 +365,7 @@ class TestOPT251FrappeIntegration(unittest.TestCase):
 		se_res = cj.create_repack_stock_entry()
 		r = _snap()
 		self.assertEqual((r["qty_accepted"], r["qty_awaiting_repack"], r["qty_posted_cut_wip"], r["qty_ready_for_processing"]), (3.0, 3.0, 0.0, 0.0))
-		self.assertEqual(r["current_stage"], "Cutting Submitted — Awaiting Repack")
+		self.assertEqual(r["current_stage"], "Cutting Repack Draft")
 
 		# Submit Repack #1 — now 3 posted WIP & 3 ready for processing!
 		cj.submit_repack_stock_entry()
@@ -391,7 +391,7 @@ class TestOPT251FrappeIntegration(unittest.TestCase):
 		se1.cancel()
 		r = _snap()
 		self.assertEqual((r["qty_accepted"], r["qty_awaiting_repack"], r["qty_posted_cut_wip"], r["qty_ready_for_processing"]), (3.0, 3.0, 0.0, 0.0))
-		self.assertEqual(r["current_stage"], "Cutting Submitted — Awaiting Repack")
+		self.assertEqual(r["current_stage"], "Cutting Repack Cancelled")
 
 	def test_clear_plan_refreshes_area_and_restores_replaced_manual_row_in_db(self):
 		so, so_item = self._create_synthetic_so(qty_pieces=1.0)
