@@ -93,7 +93,6 @@ def _safe_plan_summary(plan_doc_or_dict: Any, *, include_costs: bool = False) ->
 		"utilization_percent",
 		"waste_percent",
 		"duration_sec",
-		"cost_basis",
 		"input_fingerprint",
 		"plan_digest",
 		"approved_by",
@@ -108,6 +107,7 @@ def _safe_plan_summary(plan_doc_or_dict: Any, *, include_costs: bool = False) ->
 	]
 	data = {f: plan_doc_or_dict.get(f) for f in fields}
 	if include_costs:
+		data["cost_basis"] = plan_doc_or_dict.get("cost_basis")
 		data["cost_basis_notes"] = plan_doc_or_dict.get("cost_basis_notes") or ""
 	return data
 
@@ -132,6 +132,7 @@ def suggest_sources(
 		allow_rotation = bool(opt_cfg.allow_piece_rotation)
 	except Exception:
 		pass
+	allow_costs = bool(can_view_costs())
 	try:
 		res = suggest_available_sources(
 			job,
@@ -139,14 +140,20 @@ def suggest_sources(
 			include_remnants=bool(cint(include_remnants)),
 			posting_date=p_date,
 			posting_time=p_time,
-			include_costs=can_view_costs(),
+			include_costs=allow_costs,
 			edge_trim_mm=edge_trim_mm,
 			allow_rotation=allow_rotation,
 		)
 	except Exception as exc:
 		raise_for_opt_error(exc)
 		raise
-	out = res.to_public_dict(include_costs=can_view_costs())
+	out = res.to_public_dict(include_costs=allow_costs)
+	out["can_view_costs"] = allow_costs
+	if not allow_costs:
+		out.pop("cost_basis_by_material", None)
+		for cand in out.get("candidates") or []:
+			if isinstance(cand, dict):
+				cand.pop("valuation", None)
 	if not res.candidates and not res.errors:
 		out["status"] = "no_eligible_sources"
 	elif res.errors:
@@ -245,6 +252,10 @@ def get_optimization_status(cutting_job_name: str) -> dict[str, Any]:
 		],
 		order_by="revision_number desc",
 	)
+	if not include_costs:
+		for pr in plan_rows:
+			if isinstance(pr, dict):
+				pr.pop("cost_basis", None)
 	settings_info = {
 		"enable_builtin_optimization": 0,
 		"default_optimization_provider": "Manual",

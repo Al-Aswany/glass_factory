@@ -166,6 +166,7 @@
 						);
 						return;
 					}
+					const showCosts = Boolean(message.can_view_costs);
 					const body = rows
 						.map((c) => {
 							const disabled = c.eligible ? "" : "disabled";
@@ -180,12 +181,13 @@
 							const conflictTxt = (c.conflicts || [])
 								.map((cf) => `${esc(cf.conflict_level)}: ${esc(cf.reference_label)} (${cf.qty_committed})`)
 								.join("<br>");
-							const valTxt =
-								c.valuation && c.valuation.source !== "redacted"
-									? `${esc(c.valuation.rate_per_sheet ?? "—")} ${esc(c.valuation.currency || "")} (${esc(c.valuation.source)})`
-									: c.valuation
-										? __("Restricted")
-										: "—";
+							const valCell = showCosts
+								? `<td>${
+									c.valuation && c.valuation.source !== "redacted"
+										? `${esc(c.valuation.rate_per_sheet ?? "—")} ${esc(c.valuation.currency || "")} (${esc(c.valuation.source)})`
+										: "—"
+								}</td>`
+								: "";
 							return `<tr data-candidate-id="${esc(c.candidate_id)}" data-suitable="${unsuitable ? "0" : "1"}"${rowStyle}>
 								<td><input type="checkbox" class="gf-src-pick" ${disabled}
 									data-cid="${esc(c.candidate_id)}"
@@ -203,14 +205,14 @@
 									class="form-control input-xs gf-src-qty" style="width:70px"
 									data-cid="${esc(c.candidate_id)}" value="${defaultQty}" ${disabled}></td>
 								<td>${suitBadge}${conflictTxt || c.ineligible_reason ? `<br>${conflictTxt || esc(c.ineligible_reason)}` : ""}</td>
-								<td>${valTxt}</td>
+								${valCell}
 							</tr>`;
 						})
 						.join("");
 					dlg.fields_dict.candidates_html.$wrapper.html(`
 						<div style="max-height:360px;overflow:auto">
 						<table class="table table-bordered table-condensed" style="font-size:12px">
-							<thead><tr><th></th><th>${__("Item")}</th><th>${__("Batch")}</th><th>${__("Type")}</th><th>${__("Dims (mm)")}</th><th>${__("Phys")}</th><th>${__("Avail")}</th><th>${__("Use")}</th><th>${__("Suitability / Status")}</th><th>${__("Valuation")}</th></tr></thead>
+							<thead><tr><th></th><th>${__("Item")}</th><th>${__("Batch")}</th><th>${__("Type")}</th><th>${__("Dims (mm)")}</th><th>${__("Phys")}</th><th>${__("Avail")}</th><th>${__("Use")}</th><th>${__("Suitability / Status")}</th>${showCosts ? `<th>${__("Valuation")}</th>` : ""}</tr></thead>
 							<tbody>${body}</tbody>
 						</table></div>
 					`);
@@ -638,7 +640,8 @@
 					const appliedPlan = message.applied_plan;
 					const plans = message.plans || [];
 
-					if (canManage && builtinEnabled) {
+					const runInFlight = Boolean(activeRun && ["Queued", "Running"].includes(activeRun.run_status));
+					if (canManage && builtinEnabled && !runInFlight) {
 						trackBtn(__("Select Sources"), () => openSourceSelector(frm));
 						trackBtn(
 							plans.length ? __("Re-optimize") : __("Run Optimization"),

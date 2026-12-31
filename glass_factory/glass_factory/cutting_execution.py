@@ -1978,28 +1978,71 @@ def allocated_processing_qty_by_so_item(
 	*,
 	exclude_processing_job: str | None = None,
 ) -> dict[str, float]:
-	"""Sum Cut WIP input qty across non-cancelled Processing Jobs for one Cutting Job."""
+	"""Sum Cut WIP input qty across active non-cancelled Processing Jobs and Repack #2s for one Cutting Job.
+
+	Uses ``max(processing_job_input_qty, repack2_consumed_qty)`` per ``(sales_order_item, processing_job)``
+	so submitted Repack #2 consumption is never double-counted or undercounted, and excludes
+	both ``docstatus=2`` and ``status='Cancelled'`` Processing Jobs.
+	"""
 	if not cutting_job_name:
 		return {}
-	pj_names = frappe.get_all(
+	pj_rows = frappe.get_all(
 		"Glass Processing Job",
 		filters={"cutting_job": cutting_job_name, "docstatus": ["!=", 2]},
-		pluck="name",
+		fields=["name", "status"],
 	)
-	if exclude_processing_job:
-		pj_names = [n for n in pj_names if n != exclude_processing_job]
+	pj_names = [
+		str(r["name"])
+		for r in (pj_rows or [])
+		if r.get("name")
+		and str(r.get("status") or "") != "Cancelled"
+		and (not exclude_processing_job or str(r["name"]) != exclude_processing_job)
+	]
 	if not pj_names:
 		return {}
+	pji_by_key: dict[tuple[str, str], float] = defaultdict(float)
 	rows = frappe.get_all(
 		"Glass Processing Job Input",
 		filters={"parent": ["in", pj_names], "parenttype": "Glass Processing Job"},
-		fields=["sales_order_item", "qty"],
+		fields=["parent", "sales_order_item", "qty"],
 	)
-	totals: dict[str, float] = {}
-	for r in rows:
+	for r in rows or []:
 		soi = str(r.get("sales_order_item") or "")
-		if soi:
-			totals[soi] = flt(totals.get(soi, 0.0) + flt(r.get("qty")), 6)
+		pj = str(r.get("parent") or "")
+		if soi and pj:
+			pji_by_key[(soi, pj)] = flt(pji_by_key[(soi, pj)] + flt(r.get("qty")), 6)
+
+	repack2_by_key: dict[tuple[str, str], float] = defaultdict(float)
+	se2_rows = frappe.get_all(
+		"Stock Entry",
+		filters={
+			"docstatus": 1,
+			"gf_created_by_glass_factory": 1,
+			"gf_glass_stock_flow": "Cut WIP to Final",
+			"gf_processing_job": ["in", pj_names],
+		},
+		fields=["name", "gf_processing_job"],
+	)
+	se2_to_pj = {str(s["name"]): str(s["gf_processing_job"]) for s in (se2_rows or []) if s.get("name")}
+	if se2_to_pj:
+		sed2_rows = frappe.get_all(
+			"Stock Entry Detail",
+			filters={"parent": ["in", sorted(se2_to_pj.keys())], "parenttype": "Stock Entry"},
+			fields=["parent", "s_warehouse", "gf_source_item_role", "gf_sales_order_item", "qty"],
+		)
+		for r in sed2_rows or []:
+			if str(r.get("gf_source_item_role") or "") != "Cut WIP" or not r.get("s_warehouse"):
+				continue
+			soi = str(r.get("gf_sales_order_item") or "")
+			pj = se2_to_pj.get(str(r.get("parent") or ""), "")
+			if soi and pj:
+				repack2_by_key[(soi, pj)] = flt(repack2_by_key[(soi, pj)] + flt(r.get("qty")), 6)
+
+	totals: dict[str, float] = {}
+	for soi, pj in set(pji_by_key.keys()) | set(repack2_by_key.keys()):
+		eff = max(flt(pji_by_key.get((soi, pj), 0.0)), flt(repack2_by_key.get((soi, pj), 0.0)))
+		if eff > 0:
+			totals[soi] = flt(totals.get(soi, 0.0) + eff, 6)
 	return totals
 
 

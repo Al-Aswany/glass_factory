@@ -59,6 +59,14 @@ frappe.ui.form.on("Sales Order", {
 				"[glass_factory] Missing window.glass_factory.payment_controls; verify glass_factory.bundle.js."
 			);
 		}
+
+		if (
+			window.glass_factory &&
+			window.glass_factory.cutting_ux &&
+			typeof window.glass_factory.cutting_ux.renderSalesOrderGlassHint === "function"
+		) {
+			window.glass_factory.cutting_ux.renderSalesOrderGlassHint(frm);
+		}
 	},
 
 	set_warehouse(frm) {
