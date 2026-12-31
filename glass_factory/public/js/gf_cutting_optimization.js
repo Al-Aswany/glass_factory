@@ -167,55 +167,81 @@
 						return;
 					}
 					const showCosts = Boolean(message.can_view_costs);
-					const body = rows
-						.map((c) => {
-							const disabled = c.eligible ? "" : "disabled";
-							const unsuitable = c.physically_suitable === false;
-							const rowStyle = unsuitable ? ' style="background:#f8fafc;color:#64748b"' : "";
-							const defaultQty = c.eligible && !unsuitable ? Math.min(1, Math.floor(c.available_qty)) : 0;
-							const suitBadge = unsuitable
-								? `<span class="text-warning" style="font-weight:600">${esc(c.suitability_note || __("Cannot fit any required piece."))}</span>`
-								: c.suitability_status === "fits_partial"
-									? `<span class="text-info">${esc(c.suitability_note || __("Partial fit"))}</span>`
-									: `<span class="text-success">${__("Suitable")}</span>`;
-							const conflictTxt = (c.conflicts || [])
-								.map((cf) => `${esc(cf.conflict_level)}: ${esc(cf.reference_label)} (${cf.qty_committed})`)
-								.join("<br>");
-							const valCell = showCosts
-								? `<td>${
-									c.valuation && c.valuation.source !== "redacted"
-										? `${esc(c.valuation.rate_per_sheet ?? "—")} ${esc(c.valuation.currency || "")} (${esc(c.valuation.source)})`
-										: "—"
-								}</td>`
-								: "";
-							return `<tr data-candidate-id="${esc(c.candidate_id)}" data-suitable="${unsuitable ? "0" : "1"}"${rowStyle}>
-								<td><input type="checkbox" class="gf-src-pick" ${disabled}
-									data-cid="${esc(c.candidate_id)}"
-									data-item="${esc(c.item_code)}"
-									data-wh="${esc(c.warehouse)}"
-									data-batch="${esc(c.batch_no)}"
-									data-role="${esc(c.source_type)}"></td>
-								<td>${esc(c.item_code)}</td>
-								<td>${esc(c.batch_no)}</td>
-								<td>${esc(c.source_type)}</td>
-								<td>${c.length_mm}x${c.width_mm}</td>
-								<td>${c.physical_qty}</td>
-								<td>${c.available_qty}</td>
-								<td><input type="number" min="0" max="${Math.floor(c.available_qty)}" step="1"
-									class="form-control input-xs gf-src-qty" style="width:70px"
-									data-cid="${esc(c.candidate_id)}" value="${defaultQty}" ${disabled}></td>
-								<td>${suitBadge}${conflictTxt || c.ineligible_reason ? `<br>${conflictTxt || esc(c.ineligible_reason)}` : ""}</td>
-								${valCell}
-							</tr>`;
-						})
-						.join("");
-					dlg.fields_dict.candidates_html.$wrapper.html(`
-						<div style="max-height:360px;overflow:auto">
-						<table class="table table-bordered table-condensed" style="font-size:12px">
-							<thead><tr><th></th><th>${__("Item")}</th><th>${__("Batch")}</th><th>${__("Type")}</th><th>${__("Dims (mm)")}</th><th>${__("Phys")}</th><th>${__("Avail")}</th><th>${__("Use")}</th><th>${__("Suitability / Status")}</th>${showCosts ? `<th>${__("Valuation")}</th>` : ""}</tr></thead>
-							<tbody>${body}</tbody>
-						</table></div>
-					`);
+					const renderGroup = (groupTitle, items) => {
+						if (!items.length) return "";
+						const body = items
+							.map((c) => {
+								const disabled = c.eligible ? "" : "disabled";
+								const unsuitable = c.physically_suitable === false;
+								const phys = Number(c.physical_qty || 0);
+								const heldOther = Number(c.committed_firm_qty || 0);
+								const ownHeld = Number(c.own_committed_qty || 0);
+								const avail = Number(c.available_qty || 0);
+								const isPartial = c.eligible && avail > 0 && avail < phys;
+								const rowStyle = unsuitable ? ' style="background:#f8fafc;color:#64748b"' : "";
+								const defaultQty = c.eligible && !unsuitable ? Math.min(1, Math.floor(avail)) : 0;
+								let statusHtml = "";
+								if (unsuitable) {
+									statusHtml = `<span class="text-warning" style="font-weight:600">${esc(c.suitability_note || __("Unsuitable — cannot fit any required piece."))}</span>`;
+								} else if (!c.eligible || avail <= 0) {
+									statusHtml = `<span class="text-danger" style="font-weight:600">${esc(c.ineligible_reason || __("Unavailable"))}</span>`;
+								} else if (isPartial) {
+									statusHtml = `<span class="text-warning" style="font-weight:600">${__("Partially Reserved ({0} of {1} available)", [avail, phys])}</span>`;
+								} else if (c.suitability_status === "fits_partial") {
+									statusHtml = `<span class="text-info">${esc(c.suitability_note || __("Partial fit"))}</span>`;
+								} else {
+									statusHtml = `<span class="text-success">${__("Suitable & Available")}</span>`;
+								}
+								if (ownHeld > 0) {
+									statusHtml += `<div class="text-info" style="font-size:11px">${__("Own job hold: {0}", [ownHeld])}</div>`;
+								}
+								const conflictTxt = (c.conflicts || [])
+									.map((cf) => `${esc(cf.conflict_level)}: ${esc(cf.reference_label)} (${cf.qty_committed})`)
+									.join("<br>");
+								const matLabel = c.material ? `${esc(c.material.glass_type || "")} · ${esc(c.material.thickness_mm || "")}mm` : "—";
+								const valCell = showCosts
+									? `<td>${
+										c.valuation && c.valuation.source !== "redacted"
+											? `${esc(c.valuation.rate_per_sheet ?? "—")} ${esc(c.valuation.currency || "")} (${esc(c.valuation.source)})`
+											: "—"
+									}</td>`
+									: "";
+								return `<tr data-candidate-id="${esc(c.candidate_id)}" data-suitable="${unsuitable ? "0" : "1"}" data-source-type="${esc(c.source_type)}"${rowStyle}>
+									<td><input type="checkbox" class="gf-src-pick" ${disabled} style="width:20px;height:20px"
+										data-cid="${esc(c.candidate_id)}"
+										data-item="${esc(c.item_code)}"
+										data-wh="${esc(c.warehouse)}"
+										data-batch="${esc(c.batch_no)}"
+										data-role="${esc(c.source_type)}"></td>
+									<td><strong>${esc(c.item_code)}</strong><div class="text-muted" style="font-size:11px">${matLabel}</div></td>
+									<td>${esc(c.batch_no)}</td>
+									<td>${c.length_mm}×${c.width_mm}</td>
+									<td>${phys}</td>
+									<td>${heldOther}${ownHeld > 0 ? `<div class="text-info" style="font-size:10px">+${ownHeld} own</div>` : ""}</td>
+									<td><strong>${avail}</strong></td>
+									<td><input type="number" min="0" max="${Math.floor(avail)}" step="1"
+										class="form-control input-xs gf-src-qty" style="width:72px;min-height:44px"
+										data-cid="${esc(c.candidate_id)}" value="${defaultQty}" ${disabled}></td>
+									<td>${statusHtml}${conflictTxt ? `<br>${conflictTxt}` : ""}</td>
+									${valCell}
+								</tr>`;
+							})
+							.join("");
+						return `<div style="margin-bottom:14px">
+							<h5 style="margin:6px 0">${esc(groupTitle)} (${items.length})</h5>
+							<div style="max-height:280px;overflow:auto">
+							<table class="table table-bordered table-condensed" style="font-size:12px;margin:0">
+								<thead><tr><th></th><th>${__("Item / Material")}</th><th>${__("Batch")}</th><th>${__("Dims (mm)")}</th><th>${__("Physical")}</th><th>${__("Held")}</th><th>${__("Available")}</th><th>${__("Use")}</th><th>${__("Suitability / Status")}</th>${showCosts ? `<th>${__("Valuation")}</th>` : ""}</tr></thead>
+								<tbody>${body}</tbody>
+							</table></div>
+						</div>`;
+					};
+					const remnants = rows.filter((c) => c.source_type === "Remnant");
+					const fullSheets = rows.filter((c) => c.source_type !== "Remnant");
+					dlg.fields_dict.candidates_html.$wrapper.html(
+						renderGroup(__("Reusable Remnants"), remnants) +
+						renderGroup(__("Full Sheets (Raw Sheets)"), fullSheets)
+					);
 				},
 				error() {
 					dlg.fields_dict.candidates_html.$wrapper.html(
@@ -275,6 +301,100 @@
 		});
 	}
 
+	function buildCandidatePlansHtml(plans, { canManage = false } = {}) {
+		const fmtPct = (v) => `${Number(v || 0).toFixed(2)}%`;
+		const rows = (plans || []).map((p) => {
+			const srcArea = Number(p.total_source_area_m2 || 0);
+			const remArea = Number(p.total_reusable_remnant_area_m2 || 0);
+			const recPct = p.remnant_recovery_percent !== undefined
+				? Number(p.remnant_recovery_percent)
+				: (srcArea > 0 ? (remArea / srcArea) * 100 : 0);
+			const btns = [
+				`<button type="button" class="btn btn-default btn-xs" style="min-height:44px;min-width:44px" data-gf-plan-layout="${esc(p.name)}">${__("View Layout")}</button>`,
+			];
+			if (canManage && p.plan_status === "Candidate" && p.shop_floor_ready) {
+				btns.push(`<button type="button" class="btn btn-primary btn-xs" style="min-height:44px;min-width:44px" data-gf-plan-approve="${esc(p.name)}">${__("Approve Plan")}</button>`);
+			}
+			if (canManage && p.plan_status === "Approved") {
+				btns.push(`<button type="button" class="btn btn-primary btn-xs" style="min-height:44px;min-width:44px" data-gf-plan-apply="${esc(p.name)}">${__("Apply Plan Preview")}</button>`);
+			}
+			return `<tr data-plan-name="${esc(p.name)}">
+				<td><strong>Rev ${esc(p.revision_number)}</strong><div class="text-muted" style="font-size:11px">${esc(p.name)} · ${esc(p.plan_status)}</div></td>
+				<td>${esc(p.sheets_consumed ?? 0)}</td>
+				<td>${fmtPct(p.yield_percent)}</td>
+				<td>${fmtPct(recPct)}</td>
+				<td>${fmtPct(p.waste_percent)}</td>
+				<td style="display:flex;flex-wrap:wrap;gap:6px">${btns.join("")}</td>
+			</tr>`;
+		}).join("");
+		return `<div style="max-width:100%;overflow-x:auto">
+			<table class="table table-bordered table-condensed" style="font-size:12px;margin:0">
+				<thead><tr>
+					<th>${__("Plan / Revision")}</th>
+					<th>${__("Sheets")}</th>
+					<th>${__("Planned Finished Yield %")}</th>
+					<th>${__("Reusable Recovery %")}</th>
+					<th>${__("Irrecoverable Waste %")}</th>
+					<th>${__("Actions")}</th>
+				</tr></thead>
+				<tbody>${rows || `<tr><td colspan="6" class="text-muted">${__("No cutting plan candidates yet.")}</td></tr>`}</tbody>
+			</table>
+		</div>`;
+	}
+
+	function openCandidatePlansDialog(frm, statusMessage) {
+		const plans = (statusMessage && statusMessage.plans) || [];
+		const canManage = Boolean(statusMessage && statusMessage.can_manage);
+		const dlg = new frappe.ui.Dialog({
+			title: __("Review Cutting Plan Candidates — {0}", [frm.doc.name]),
+			size: "extra-large",
+			fields: [{ fieldname: "plans_html", fieldtype: "HTML" }],
+			primary_action_label: __("Close"),
+			primary_action() {
+				dlg.hide();
+			},
+		});
+		dlg.fields_dict.plans_html.$wrapper.html(buildCandidatePlansHtml(plans, { canManage }));
+		const root = dlg.fields_dict.plans_html.$wrapper[0] || dlg.fields_dict.plans_html.$wrapper;
+		if (root && typeof root.querySelectorAll === "function") {
+			root.querySelectorAll("[data-gf-plan-layout]").forEach((btn) => {
+				btn.addEventListener("click", () => {
+					const planName = btn.getAttribute("data-gf-plan-layout");
+					frappe.route_options = { cutting_job: frm.doc.name, cutting_plan: planName };
+					frappe.set_route("query-report", "Layout Visualizer");
+				});
+			});
+			root.querySelectorAll("[data-gf-plan-approve]").forEach((btn) => {
+				btn.addEventListener("click", () => {
+					if (!ensureSaved(frm, __("approving"))) return;
+					const planName = btn.getAttribute("data-gf-plan-approve");
+					btn.disabled = true;
+					frappe.call({
+						method: `${API_PREFIX}.approve_cutting_plan`,
+						args: { cutting_job_name: frm.doc.name, plan_name: planName, expected_modified: frm.doc.modified },
+						freeze: true,
+						callback({ message: res }) {
+							frappe.show_alert({ message: res.message, indicator: "green" });
+							dlg.hide();
+							frm.reload_doc();
+						},
+						error() {
+							btn.disabled = false;
+						},
+					});
+				});
+			});
+			root.querySelectorAll("[data-gf-plan-apply]").forEach((btn) => {
+				btn.addEventListener("click", () => {
+					const planName = btn.getAttribute("data-gf-plan-apply");
+					dlg.hide();
+					openApplyPreview(frm, planName);
+				});
+			});
+		}
+		dlg.show();
+	}
+
 	function openCompareDialog(frm, plans) {
 		if (!plans || plans.length < 2) {
 			frappe.msgprint(__("Generate at least two revisions before comparing."));
@@ -299,8 +419,10 @@
 						const rows = ["sheets_consumed", "total_source_area_m2", "total_reusable_remnant_area_m2", "total_scrap_area_m2", "yield_percent", "utilization_percent", "waste_percent"]
 							.map((k) => `<tr><td>${esc(k)}</td><td>${esc(message.plan_a[k])}</td><td>${esc(message.plan_b[k])}</td><td>${esc(message.deltas[k])}</td></tr>`)
 							.join("");
+						const recPct = (p) => (Number(p.total_source_area_m2) > 0 ? ((Number(p.total_reusable_remnant_area_m2 || 0) / Number(p.total_source_area_m2)) * 100).toFixed(2) : "0.00");
+						const recRow = `<tr><td>reusable_recovery_percent</td><td>${recPct(message.plan_a)}%</td><td>${recPct(message.plan_b)}%</td><td>${(Number(recPct(message.plan_b)) - Number(recPct(message.plan_a))).toFixed(2)}%</td></tr>`;
 						dlg.fields_dict.diff_html.$wrapper.html(
-							`${warnHtml}<table class="table table-bordered" style="font-size:12px"><thead><tr><th>Metric</th><th>Rev ${message.plan_a.revision_number}</th><th>Rev ${message.plan_b.revision_number}</th><th>Delta</th></tr></thead><tbody>${rows}</tbody></table>`
+							`${warnHtml}<table class="table table-bordered" style="font-size:12px"><thead><tr><th>Metric</th><th>Rev ${message.plan_a.revision_number}</th><th>Rev ${message.plan_b.revision_number}</th><th>Delta</th></tr></thead><tbody>${rows}${recRow}</tbody></table>`
 						);
 					},
 				});
@@ -623,6 +745,8 @@
 		openApplyPreview,
 		openSourceSelector,
 		openClearDialog,
+		openCandidatePlansDialog,
+		buildCandidatePlansHtml,
 		buildApplyPreviewHtml,
 		buildReconciliationPayload,
 		render(frm) {
@@ -671,6 +795,9 @@
 							frappe.route_options = { cutting_job: frm.doc.name, cutting_plan: appliedPlan || activePlan };
 							frappe.set_route("query-report", "Layout Visualizer");
 						});
+					}
+					if (plans.length >= 1) {
+						trackBtn(__("Review Candidate Plans"), () => openCandidatePlansDialog(frm, message));
 					}
 					if (plans.length >= 2) {
 						trackBtn(__("Compare Plans"), () => openCompareDialog(frm, plans));

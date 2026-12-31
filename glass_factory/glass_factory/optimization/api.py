@@ -149,6 +149,37 @@ def suggest_sources(
 		raise
 	out = res.to_public_dict(include_costs=allow_costs)
 	out["can_view_costs"] = allow_costs
+	# Annotate read-only own-job active plan allocations so planners see held vs other-job commitments.
+	own_allocs: dict[tuple[str, str, str], float] = {}
+	try:
+		own_plans = frappe.get_all(
+			"Glass Cutting Plan",
+			filters={"cutting_job": job.name, "plan_status": ["in", ["Approved", "Applied"]]},
+			pluck="name",
+		)
+		if own_plans:
+			from glass_factory.glass_factory.optimization.lifecycle import (
+				compute_outstanding_allocation_qty,
+				get_submitted_cutting_consumption_by_job_source,
+			)
+
+			consumed_map = get_submitted_cutting_consumption_by_job_source([job.name])
+			for ar in frappe.get_all(
+				"Glass Cutting Plan Allocation",
+				filters={"parent": ["in", own_plans], "parenttype": "Glass Cutting Plan", "is_active": 1},
+				fields=["item_code", "warehouse", "batch_no", "qty_allocated"],
+			):
+				k = (str(ar.get("item_code") or ""), str(ar.get("warehouse") or ""), str(ar.get("batch_no") or ""))
+				consumed = consumed_map.get((job.name, k[0], k[1], k[2]), 0.0)
+				own_qty = compute_outstanding_allocation_qty(float(ar.get("qty_allocated") or 0.0), consumed)
+				if own_qty > 0:
+					own_allocs[k] = round(own_allocs.get(k, 0.0) + own_qty, 6)
+	except Exception:
+		own_allocs = {}
+	for cand in out.get("candidates") or []:
+		if isinstance(cand, dict):
+			k = (str(cand.get("item_code") or ""), str(cand.get("warehouse") or ""), str(cand.get("batch_no") or ""))
+			cand["own_committed_qty"] = own_allocs.get(k, 0.0)
 	if not allow_costs:
 		out.pop("cost_basis_by_material", None)
 		for cand in out.get("candidates") or []:
@@ -241,6 +272,10 @@ def get_optimization_status(cutting_job_name: str) -> dict[str, Any]:
 			"sheets_consumed",
 			"total_required_pieces",
 			"total_placed_pieces",
+			"total_source_area_m2",
+			"total_piece_area_m2",
+			"total_reusable_remnant_area_m2",
+			"total_scrap_area_m2",
 			"yield_percent",
 			"utilization_percent",
 			"waste_percent",
@@ -252,10 +287,14 @@ def get_optimization_status(cutting_job_name: str) -> dict[str, Any]:
 		],
 		order_by="revision_number desc",
 	)
-	if not include_costs:
-		for pr in plan_rows:
-			if isinstance(pr, dict):
-				pr.pop("cost_basis", None)
+	for pr in plan_rows:
+		if not isinstance(pr, dict):
+			continue
+		src_area = float(pr.get("total_source_area_m2") or 0.0)
+		rem_area = float(pr.get("total_reusable_remnant_area_m2") or 0.0)
+		pr["remnant_recovery_percent"] = round((rem_area / src_area) * 100.0, 2) if src_area > 0 else 0.0
+		if not include_costs:
+			pr.pop("cost_basis", None)
 	settings_info = {
 		"enable_builtin_optimization": 0,
 		"default_optimization_provider": "Manual",
