@@ -211,6 +211,11 @@
    "role": "Glass Processing Operator",
    "share": 1,
    "write": 1
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "role": "Glass Stock User"
   }
  ],
  "search_fields": "status,cutting_job,company",
