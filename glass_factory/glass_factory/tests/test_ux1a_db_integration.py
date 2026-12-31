@@ -104,6 +104,16 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		frappe.db.savepoint(self.sp)
 		self.pre_counts = {dt: frappe.db.count(dt) for dt in TRACKED_TABLES}
 		self._init_site_refs()
+		self._ensure_savepoint_fiscal_year()
+
+	def _ensure_savepoint_fiscal_year(self):
+		year_str = str(today())[:4]
+		if not frappe.db.exists("Fiscal Year", year_str):
+			fy = frappe.new_doc("Fiscal Year")
+			fy.year = year_str
+			fy.year_start_date = f"{year_str}-01-01"
+			fy.year_end_date = f"{year_str}-12-31"
+			fy.insert(ignore_permissions=True)
 
 	def tearDown(self):
 		frappe.set_user("Administrator")
@@ -798,3 +808,283 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		blk_admin = get_cancellation_blockers("Cutting Job", cj.name)
 		self.assertTrue(blk_admin["blocked"])
 		self.assertTrue(any(b["name"] == se1_name and b["readable"] for b in blk_admin["blockers"]))
+
+	def _create_savepoint_user(self, email: str, roles: list[str], *, company: str | None = None):
+		if frappe.db.exists("User", email):
+			return frappe.get_doc("User", email)
+		user = frappe.new_doc("User")
+		user.email = email
+		user.first_name = "UX1A1"
+		user.last_name = "Test"
+		user.send_welcome_email = 0
+		for r in roles:
+			user.append("roles", {"role": r})
+		user.insert(ignore_permissions=True)
+		if company:
+			up = frappe.new_doc("User Permission")
+			up.user = email
+			up.allow = "Company"
+			up.for_value = company
+			up.insert(ignore_permissions=True)
+		return user
+
+	def test_ux1a1_applied_workspace_roles_and_premature_submit_blocked(self):
+		raw_item, so, so_item, batch_no, _se_rcpt, cj = self._setup_job(qty_pieces=4.0, receive_qty=3.0)
+		cj.pieces[0].length_mm = 1200.0
+		cj.pieces[0].width_mm = 800.0
+		cj.pieces[0].area_m2 = 0.96
+		cj.save(ignore_permissions=True)
+		cj.reload()
+		self._attach_precision_plan(cj, raw_item=raw_item, batch_no=batch_no)
+		# Also ensure applied_rows_digest matches current rows so validation passes cleanly
+		from glass_factory.glass_factory.optimization.lifecycle import compute_applied_rows_digest
+
+		frappe.db.set_value(
+			"Cutting Job",
+			cj.name,
+			"applied_rows_digest",
+			compute_applied_rows_digest(cj),
+			update_modified=False,
+		)
+		cj.reload()
+
+		# Premature submit MUST be rejected before execution confirmation
+		with self.assertRaises(frappe.ValidationError):
+			cj.submit()
+
+		# 1. Elevated general UAT persona (System Manager, NO Glass roles!)
+		elev_email = f"ux1a1-elev-{frappe.generate_hash(length=6)}@validation.local"
+		self._create_savepoint_user(elev_email, ["System Manager", "Stock User", "Sales User"])
+		frappe.set_user(elev_email)
+		try:
+			ws_elev = get_cutting_job_workspace_context(cj.name)
+			self.assertEqual(ws_elev["states"], {
+				"document": "Draft",
+				"plan": "Applied",
+				"execution": "Not Started",
+				"stock": "Not Posted",
+			})
+			self.assertTrue(ws_elev["capabilities"]["can_record_execution"])
+			self.assertEqual(ws_elev["primary_action"]["key"], "record_results")
+			self.assertTrue(ws_elev["primary_action"]["enabled"])
+		finally:
+			frappe.set_user("Administrator")
+
+		# 2. Permitted Glass Cutting Operator
+		frappe.set_user("gf-operator@validation.local")
+		try:
+			ws_op = get_cutting_job_workspace_context(cj.name)
+			self.assertEqual(ws_op["states"]["plan"], "Applied")
+			self.assertTrue(ws_op["capabilities"]["can_record_execution"])
+			self.assertEqual(ws_op["primary_action"]["key"], "record_results")
+			self.assertTrue(ws_op["primary_action"]["enabled"])
+			self.assertEqual(_find_cost_keys(ws_op), [])
+		finally:
+			frappe.set_user("Administrator")
+
+		# 3. Read-only Glass Stock User -> handoff, NOT record_results button enabled
+		ro_email = f"ux1a1-ro-{frappe.generate_hash(length=6)}@validation.local"
+		self._create_savepoint_user(ro_email, ["Glass Stock User"], company=self.company)
+		frappe.set_user(ro_email)
+		try:
+			ws_ro = get_cutting_job_workspace_context(cj.name)
+			self.assertFalse(ws_ro["capabilities"]["can_record_execution"])
+			self.assertEqual(ws_ro["primary_action"]["key"], "record_results")
+			self.assertFalse(ws_ro["primary_action"]["enabled"])
+			self.assertTrue(ws_ro["primary_action"]["handoff_message"])
+			self.assertEqual(_find_cost_keys(ws_ro), [])
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_ux1a1_clear_plan_both_intents_observer_reload_and_protections(self):
+		from glass_factory.glass_factory.optimization.api import clear_cutting_plan
+		from glass_factory.glass_factory.optimization.lifecycle import (
+			compute_applied_rows_digest,
+			compute_source_row_digest,
+		)
+		from glass_factory.glass_factory.report.glass_production_progress_report import (
+			glass_production_progress_report as progress_rep,
+		)
+
+		backend = FrappeStockBackend()
+		snap_date = add_days(today(), 1)
+		snap_time = "23:59:59"
+
+		# Create 6-piece SO: CJ1 gets 4 pieces (clear/re-optimize/release), CJ_OTHER keeps 2 pieces intact!
+		raw_item, so, so_item, batch_no, _se_rcpt, cj_other = self._setup_job(qty_pieces=6.0, receive_qty=3.0)
+		cj_other.pieces[0].qty_required = 6.0
+		cj_other.pieces[0].qty_assigned = 2.0
+		cj_other.pieces[0].qty_planned = 0.0
+		cj_other.pieces[0].length_mm = 1200.0
+		cj_other.pieces[0].width_mm = 800.0
+		cj_other.pieces[0].area_m2 = 0.96
+		cj_other.save(ignore_permissions=True)
+
+		# Create CJ1 with 4 pieces from the same SO line (no source sheet initially)
+		cj1 = self._create_cj(so, so_item, raw_item=raw_item, batch_no=batch_no, qty=4.0, include_source=False)
+		cj1.pieces[0].qty_required = 6.0
+		cj1.pieces[0].qty_assigned = 4.0
+		cj1.pieces[0].qty_planned = 0.0
+		cj1.pieces[0].length_mm = 1200.0
+		cj1.pieces[0].width_mm = 800.0
+		cj1.pieces[0].area_m2 = 0.96
+		cj1.save(ignore_permissions=True)
+		cj1.reload()
+
+		def _avail():
+			so_obs, soi_obs = self._create_so(qty_pieces=4.0)
+			cj_obs = self._create_cj(so_obs, soi_obs, raw_item=raw_item, batch_no=batch_no, qty=4.0, include_source=False)
+			res = suggest_available_sources(cj_obs, backend=backend, include_remnants=False, posting_date=snap_date, posting_time=snap_time)
+			cand = next(c for c in res.candidates if c.item_code == raw_item and c.batch_no == batch_no)
+			return flt(cand.physical_qty), flt(cand.available_qty)
+
+		def _rem_demand():
+			return flt(get_sales_order_item_demand_summary([so_item.name])[so_item.name]["remaining_qty"])
+
+		# BEFORE Apply: stock 3/3, remaining demand 0 (4 on CJ1 + 2 on CJ_OTHER)
+		self.assertEqual(_avail(), (3.0, 3.0))
+		self.assertEqual(_rem_demand(), 0.0)
+		self.assertEqual(flt(cj1.pieces[0].qty_planned), 0.0)
+		self.assertEqual(flt(cj1.pieces[0].qty_assigned), 4.0)
+
+		# Apply plan with generated source row reserving 1 sheet -> stock 3/2, qty_planned=4
+		plan1 = self._attach_precision_plan(cj1, raw_item=raw_item, batch_no=batch_no)
+		cj1.append(
+			"source_sheets",
+			{
+				"item_code": raw_item,
+				"source_role": "Raw Sheet",
+				"warehouse": self.raw_wh,
+				"batch_no": batch_no,
+				"length_mm": 3201.0,
+				"width_mm": 2601.0,
+				"qty_consumed": 1.0,
+				"gf_generated_by_plan": plan1.name,
+				"gf_source_ownership": "generated",
+			},
+		)
+		cj1.source_sheets[0].gf_plan_row_digest = compute_source_row_digest(cj1.source_sheets[0])
+		cj1.pieces[0].qty_planned = 4.0
+		cj1.flags.gf_opt2_server_write = True
+		cj1.save(ignore_permissions=True)
+		frappe.db.set_value("Cutting Job", cj1.name, "applied_rows_digest", compute_applied_rows_digest(cj1), update_modified=False)
+		cj1.reload()
+		self.assertEqual(_avail(), (3.0, 2.0))
+		self.assertEqual(_rem_demand(), 0.0)
+		self.assertEqual(flt(cj1.pieces[0].qty_planned), 4.0)
+
+		# Negative protections while plan is Applied
+		with self.assertRaises(frappe.ValidationError):
+			cj1.pieces[0].qty_assigned = 0.0
+			cj1.save(ignore_permissions=True)
+		cj1.reload()
+		# Stale expected_modified rejected
+		with self.assertRaises(frappe.ValidationError):
+			clear_cutting_plan(cj1.name, confirmed=1, expected_modified="2000-01-01 00:00:00")
+		# Unauthorized user rejected
+		ro_email = f"ux1a1-clr-ro-{frappe.generate_hash(length=6)}@validation.local"
+		self._create_savepoint_user(ro_email, ["Glass Stock User"], company=self.company)
+		frappe.set_user(ro_email)
+		try:
+			with self.assertRaises(frappe.PermissionError):
+				clear_cutting_plan(cj1.name, confirmed=1, expected_modified=str(cj1.modified))
+		finally:
+			frappe.set_user("Administrator")
+		frappe.set_user("gf-other@validation.local")
+		try:
+			with self.assertRaises(frappe.PermissionError):
+				clear_cutting_plan(cj1.name, confirmed=1, expected_modified=str(cj1.modified))
+		finally:
+			frappe.set_user("Administrator")
+
+		# INTENT 1: Clear Plan to re-optimize -> sheet released (3/3), qty_assigned retained (4), qty_planned reset (0)!
+		clr = clear_cutting_plan(cj1.name, confirmed=1, expected_modified=str(cj1.modified))
+		self.assertTrue(clr["ok"])
+		cj1.reload()
+		self.assertEqual(len(cj1.source_sheets), 0)
+		self.assertEqual(flt(cj1.pieces[0].qty_planned), 0.0)
+		self.assertEqual(flt(cj1.pieces[0].qty_assigned), 4.0)
+		self.assertEqual(flt(cj1.pieces[0].qty_remaining), 4.0)
+		self.assertEqual(flt(cj1.pieces[0].qty_unaccounted), 0.0)
+		self.assertEqual(cj1.execution_status, "Not Started")
+		self.assertEqual(_avail(), (3.0, 3.0))
+		self.assertEqual(_rem_demand(), 0.0)
+
+		# Re-apply a plan does NOT duplicate demand
+		self._attach_precision_plan(cj1, raw_item=raw_item, batch_no=batch_no)
+		self.assertEqual(_rem_demand(), 0.0)
+		self.assertEqual(_avail(), (3.0, 2.0))
+
+		# Clear again for Intent 2
+		cj1.reload()
+		clear_cutting_plan(cj1.name, confirmed=1, expected_modified=str(cj1.modified))
+		cj1.reload()
+
+		# INTENT 2: Explicitly release unstarted assignment (zero-assignment edit on source-less unstarted draft)
+		cj1.pieces[0].qty_assigned = 0.0
+		cj1.save(ignore_permissions=True)
+		cj1.reload()
+		self.assertEqual(flt(cj1.pieces[0].qty_planned), 0.0)
+		self.assertEqual(flt(cj1.pieces[0].qty_assigned), 0.0)
+		self.assertEqual(_rem_demand(), 4.0)
+		self.assertEqual(_avail(), (3.0, 3.0))
+
+		# Progress report confirms released demand=4 while CJ_OTHER keeps 2 intact
+		_cols, prog_rows = progress_rep.execute({"company": self.company})
+		match_row = next((r for r in prog_rows if r.get("sales_order") == so.name), None)
+		self.assertIsNotNone(match_row)
+		self.assertEqual(flt(match_row["qty_remaining_demand"]), 4.0)
+		cj_other.reload()
+		self.assertEqual(flt(cj_other.pieces[0].qty_assigned), 2.0)
+
+		# Negative protection: cannot set qty_assigned=0 once a source sheet exists
+		cj1.append("source_sheets", {"item_code": raw_item, "source_role": "Raw Sheet", "warehouse": self.raw_wh, "batch_no": batch_no, "length_mm": 3201.0, "width_mm": 2601.0, "qty_consumed": 1.0})
+		with self.assertRaises(frappe.ValidationError):
+			cj1.save(ignore_permissions=True)
+
+	def test_ux1a1_progress_report_planned_vs_submitted_cut_wip_db(self):
+		from glass_factory.glass_factory.report.glass_production_progress_report import (
+			glass_production_progress_report as progress_rep,
+		)
+
+		_raw_item, so, so_item, _batch_no, _se_rcpt, cj = self._setup_job(qty_pieces=4.0, receive_qty=3.0)
+		# Planned-only negative case (before any submitted Repack #1)
+		_cols, rows_before = progress_rep.execute({"company": self.company})
+		r_before = next((r for r in rows_before if r.get("sales_order") == so.name), None)
+		self.assertIsNotNone(r_before)
+		self.assertEqual(r_before["current_stage"], "Planned")
+		self.assertEqual(flt(r_before["qty_posted_cut_wip"]), 0.0)
+
+		# Submit confirmed Cut WIP receipt
+		initialize_actual_execution(cj.name, use_planned_as_actual=1)
+		cj.reload()
+		confirm_cutting_execution(cj.name, expected_modified=str(cj.modified))
+		cj.reload()
+		cj.submit()
+		cj.submit_repack_stock_entry()
+		cj.reload()
+		se1_name = cj.linked_stock_entry
+
+		# Verify actual Cut WIP receipt linkage in Stock Entry Detail
+		sed_wip = frappe.db.get_value(
+			"Stock Entry Detail",
+			{"parent": se1_name, "gf_source_item_role": "Cut WIP", "gf_sales_order_item": so_item.name},
+			["item_code", "qty", "t_warehouse"],
+			as_dict=True,
+		)
+		self.assertIsNotNone(sed_wip)
+		self.assertEqual(flt(sed_wip["qty"]), 4.0)
+
+		# Progress report positive case -> Cut WIP
+		_cols, rows_after = progress_rep.execute({"company": self.company})
+		r_after = next((r for r in rows_after if r.get("sales_order") == so.name), None)
+		self.assertIsNotNone(r_after)
+		self.assertEqual(r_after["current_stage"], "Cut WIP")
+		self.assertEqual(flt(r_after["qty_posted_cut_wip"]), 4.0)
+		self.assertEqual(r_after["cutting_stock_entry"], se1_name)
+
+		# Traceability historical processing_eligible == "Yes" alongside live ready_to_process_qty == 4
+		_tcols, trace_rows = trace_rep.execute({"sales_order": so.name, "cutting_job": cj.name})
+		self.assertTrue(trace_rows)
+		self.assertEqual(trace_rows[0]["processing_eligible"], "Yes")
+		self.assertEqual(get_processing_start_eligibility(cutting_job_name=cj.name)["ready_to_process_qty"], 4.0)

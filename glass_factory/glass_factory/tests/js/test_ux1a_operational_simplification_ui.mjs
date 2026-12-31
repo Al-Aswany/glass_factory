@@ -101,9 +101,10 @@ function makeNode(tag = "div") {
 		disabled: false,
 		style: {},
 		_attrs: attrs,
+		parentNode: null,
 		classList: {
-			add: (c) => classes.add(c),
-			remove: (c) => classes.delete(c),
+			add: (...cs) => cs.filter(Boolean).forEach((c) => classes.add(c)),
+			remove: (...cs) => cs.filter(Boolean).forEach((c) => classes.delete(c)),
 			toggle: (c, force) => {
 				if (force === undefined) {
 					if (classes.has(c)) classes.delete(c);
@@ -124,8 +125,31 @@ function makeNode(tag = "div") {
 		get textContent() { return textContent; },
 		setAttribute: (k, v) => attrs.set(k, String(v)),
 		getAttribute: (k) => attrs.get(k) ?? null,
-		appendChild: (c) => { children.push(c); return c; },
-		remove: () => {},
+		appendChild: (c) => {
+			if (c) c.parentNode = node;
+			children.push(c);
+			return c;
+		},
+		prepend: (c) => {
+			if (c) c.parentNode = node;
+			children.unshift(c);
+			return c;
+		},
+		insertBefore: (c, ref) => {
+			if (c) c.parentNode = node;
+			const idx = ref ? children.indexOf(ref) : -1;
+			if (idx === -1) children.push(c);
+			else children.splice(idx, 0, c);
+			return c;
+		},
+		get firstChild() { return children[0] || null; },
+		remove: () => {
+			if (node.parentNode && Array.isArray(node.parentNode._children)) {
+				const idx = node.parentNode._children.indexOf(node);
+				if (idx !== -1) node.parentNode._children.splice(idx, 1);
+			}
+			node.parentNode = null;
+		},
 		addEventListener: (ev, fn) => {
 			const list = listeners.get(ev) || [];
 			list.push(fn);
@@ -317,10 +341,50 @@ function createEnv({ roles = ["Glass Cutting Operator"], user = "op@validation.l
 	vm.runInContext(CJ_JS, sandbox);
 	vm.runInContext(SO_JS, sandbox);
 
+	function makeFakeSection(fieldname, { collapsible = 0, expanded_by_user = false, missing_mandatory = false } = {}) {
+		const head = makeNode("div");
+		head.className = collapsible ? "section-head collapsible" : "section-head";
+		const body = makeNode("div");
+		body.className = "section-body";
+		const wrapper = makeNode("div");
+		wrapper.className = "form-section";
+		wrapper.appendChild(head);
+		wrapper.appendChild(body);
+		return {
+			df: { fieldname, fieldtype: "Section Break", collapsible },
+			head,
+			body,
+			wrapper,
+			expanded_by_user,
+			collapseCalled: 0,
+			collapseArgs: [],
+			has_missing_mandatory: () => missing_mandatory,
+			is_collapsed: () => body.classList.contains("hide"),
+			collapse(hide) {
+				this.collapseCalled += 1;
+				this.collapseArgs.push(hide);
+				body.classList.toggle("hide", Boolean(hide));
+				head.classList.toggle("collapsed", Boolean(hide));
+			},
+		};
+	}
+
 	function makeFrm(docOverrides = {}) {
+		// Model REAL Frappe v16 FormDashboard: `.parent` (`<div class="form-dashboard empty-section">`), NO `.wrapper`!
 		const dashRoot = makeNode("div");
-		const dashWrap = makeFakeJq("");
-		dashWrap[0] = dashRoot;
+		dashRoot.className = "form-dashboard empty-section";
+		const dashParentJq = makeFakeJq("");
+		dashParentJq[0] = dashRoot;
+		dashParentJq.removeClass = (cls) => {
+			String(cls || "").split(/\s+/).filter(Boolean).forEach((c) => dashRoot.classList.remove(c));
+			return dashParentJq;
+		};
+		dashParentJq.addClass = (cls) => {
+			String(cls || "").split(/\s+/).filter(Boolean).forEach((c) => dashRoot.classList.add(c));
+			return dashParentJq;
+		};
+
+		let dashShown = 0;
 		const fieldDisplays = {};
 		const fields_dict = {};
 		const derivedNames = sandbox.window.glass_factory.cutting_ux.DERIVED_AREA_FIELDS;
@@ -329,6 +393,26 @@ function createEnv({ roles = ["Glass Cutting Operator"], user = "op@validation.l
 			fieldDisplays[fn] = disp;
 			fields_dict[fn] = { $wrapper: disp };
 		});
+
+		// Essential sections (non-collapsible in cutting_job.json!)
+		const sections = {};
+		["section_pieces", "section_source_sheets", "section_area_reconciliation"].forEach((sn) => {
+			sections[sn] = makeFakeSection(sn, { collapsible: 0 });
+			fields_dict[sn] = sections[sn];
+		});
+		// Optional advanced sections (collapsible: 1 in cutting_job.json)
+		[
+			"section_actual_execution",
+			"section_actual_material_reconciliation",
+			"section_optimization",
+			"section_cutting_plan",
+			"section_optimization_results",
+			"section_cop",
+		].forEach((sn) => {
+			sections[sn] = makeFakeSection(sn, { collapsible: 1 });
+			fields_dict[sn] = sections[sn];
+		});
+
 		const pieces = docOverrides.pieces || [
 			{ name: "P1", idx: 1, length_mm: 1200, width_mm: 800, qty_required: 4, qty_assigned: 4, qty_planned: 4, qty_cut: 4, qty_broken: 0, broken_reason: "", execution_notes: "" },
 		];
@@ -338,6 +422,20 @@ function createEnv({ roles = ["Glass Cutting Operator"], user = "op@validation.l
 		];
 		locals["Cutting Job Piece"] = Object.fromEntries(pieces.map((p) => [p.name, p]));
 		locals["Cutting Job Actual Remnant"] = Object.fromEntries(actual_remnants.map((r) => [r.name, r]));
+
+		const primaryBtnState = { label: docOverrides._toolbarStatus || "", cleared: 0 };
+		const page = {
+			btn_primary: {
+				attr: (k) => (k === "data-label" ? primaryBtnState.label : ""),
+			},
+			clear_primary_action: () => {
+				primaryBtnState.cleared += 1;
+				primaryBtnState.label = "";
+			},
+		};
+		const toolbar = {
+			current_status: docOverrides._toolbarStatus || null,
+		};
 
 		return {
 			doctype: docOverrides.doctype || "Cutting Job",
@@ -359,13 +457,27 @@ function createEnv({ roles = ["Glass Cutting Operator"], user = "op@validation.l
 				...docOverrides,
 			},
 			dashboard: {
-				wrapper: dashWrap,
+				parent: dashParentJq,
+				show: () => {
+					dashShown += 1;
+					dashRoot.classList.remove("empty-section");
+					dashRoot.classList.add("visible-section");
+				},
+				hide: () => {
+					dashRoot.classList.remove("visible-section");
+					dashRoot.classList.add("empty-section");
+				},
 				set_headline_alert: (msg, tone) => headlines.push({ msg, tone }),
 			},
+			page,
+			toolbar,
 			fields_dict,
+			_sections: sections,
 			_fieldDisplays: fieldDisplays,
 			_dashRoot: dashRoot,
-			is_new: () => false,
+			_dashShown: () => dashShown,
+			_primaryBtnState: primaryBtnState,
+			is_new: docOverrides.is_new || (() => false),
 			is_dirty: docOverrides.is_dirty || (() => false),
 			dirty: () => {},
 			reload_doc: docOverrides.reload_doc || (() => Promise.resolve()),
@@ -705,13 +817,14 @@ test("Sales Order Glass hint computes reliable pieces & m2 without mutating doc 
 	};
 	const snapshot = JSON.stringify(doc);
 	const hint = env.ux.computeSalesOrderGlassHint(doc);
-	assert.deepEqual({ ...hint }, {
-		glassRowCount: 1,
-		reliableCount: 1,
-		unreliableCount: 0,
-		totalPieces: 4,
-		totalAreaM2: 3.84,
-	});
+	assert.equal(hint.glassRowCount, 1);
+	assert.equal(hint.reliableCount, 1);
+	assert.equal(hint.unreliableCount, 0);
+	assert.equal(hint.totalPieces, 4);
+	assert.equal(hint.totalAreaM2, 3.84);
+	assert.equal(hint.stockUom, "Nos");
+	assert.equal(hint.rows.length, 1);
+	assert.equal(hint.rows[0].label, "4 Nos · 3.84 m²");
 	assert.equal(JSON.stringify(doc), snapshot, "Sales Order doc must remain completely untouched");
 	assert.equal(env.ux.computeSalesOrderGlassHint({ items: [{ item_code: "ORDINARY-BOX", qty: 2 }] }), null);
 });
@@ -1127,4 +1240,350 @@ test("Review Cutting Output dialog omits valuation for non-cost roles, shows pro
 	assert.match(costRoot.innerHTML, /83258\.01 TZS/);
 	assert.ok(costRoot.querySelector("[data-gf-rev-create='1']"));
 	assert.equal(costRoot.querySelector("[data-gf-rev-submit='1']"), null);
+});
+
+// ---------------------------------------------------------------------------
+// 10. UX-1A.1 Regressions — Frappe v16 dashboard.parent, section safety,
+//     error/retry, route switch dedup, Submit prominence, SO hint, Clear Plan
+// ---------------------------------------------------------------------------
+
+function makeAppliedWorkspaceContext(jobName, { canRecord = true, primaryKey = "record_results" } = {}) {
+	return {
+		cutting_job: jobName,
+		modified: "2026-12-31 17:21:25.000000",
+		states: { document: "Draft", plan: "Applied", execution: "Not Started", stock: "Not Posted" },
+		orders: [{ sales_order: "SAL-ORD-2026-00007", sales_order_readable: true, customer: "CUST-EML", customer_readable: true }],
+		pieces: [{ length_mm: 1200, width_mm: 800, thickness_mm: 8, qty_planned: 4 }],
+		sources: [{ item_code: "GLS-CLEAR-8MM-3201X2601", batch_no: "Glass-8mm00002", qty_consumed: 1 }],
+		total_commercial_area_m2: 3.84,
+		remaining_order_demand_qty: 0,
+		capabilities: { can_record_execution: canRecord, can_cancel: false },
+		area_preview: {
+			preview_supported: true,
+			is_unsaved_preview: false,
+			is_posted: false,
+			total_actual_cut_area_m2: 0,
+			total_broken_area_m2: 0,
+			total_actual_remnant_area_m2: 0,
+			total_irrecoverable_waste_m2: 0,
+			expected_posted_scrap_m2: 0,
+		},
+		primary_action: canRecord
+			? {
+				key: primaryKey,
+				label: primaryKey === "record_results" ? "Record Cutting Results" : "Optimize Cutting",
+				description: "Open the guided cutting results dialog to record good pieces, breakage, and reusable off-cuts.",
+				indicator: "blue",
+				enabled: true,
+			}
+			: {
+				key: "record_results",
+				label: "Awaiting Cutting Operator",
+				description: "Hand off to a Cutting Operator to record actual results.",
+				indicator: "blue",
+				enabled: false,
+				handoff_message: "Hand off to a Cutting Operator to record actual results.",
+			},
+	};
+}
+
+test("UX-1A.1 P1: mounts on real Frappe v16 dashboard.parent (no .wrapper), reveals dashboard, keeps essential sections open, and opens Record Cutting Results in 1 click without duplicates", () => {
+	// Test elevated persona (System Manager, NO Glass roles) AND Glass Cutting Operator
+	for (const roleSet of [["System Manager"], ["Glass Cutting Operator"]]) {
+		const env = createEnv({
+			roles: roleSet,
+			callImpl: (opts) => {
+				if (opts.method.endsWith(".get_cutting_job_workspace_context")) {
+					opts.callback({ message: makeAppliedWorkspaceContext(opts.args.cutting_job_name, { canRecord: true }) });
+				} else if (opts.method.endsWith(".preview_cutting_execution")) {
+					opts.callback({
+						message: {
+							preview_supported: true,
+							authoritative_revision: "2026-12-31 17:21:25.000000",
+							execution_status: "Not Started",
+							pieces: [],
+							remnants: [],
+						},
+					});
+				}
+			},
+		});
+		const frm = env.makeFrm({
+			name: "GF-CUT-2026-00015",
+			execution_status: "Not Started",
+			cutting_plan_status: "Applied",
+			_toolbarStatus: "Submit",
+		});
+		assert.equal(frm.dashboard.wrapper, undefined, "Real Frappe v16 FormDashboard has no .wrapper");
+		assert.equal(frm._dashRoot.classList.contains("empty-section"), true);
+
+		env.ux.render(frm);
+
+		// Dashboard revealed & workspace mounted with all 4 badges
+		assert.ok(frm._dashShown() >= 1);
+		assert.equal(frm._dashRoot.classList.contains("empty-section"), false);
+		assert.equal(frm._dashRoot.classList.contains("visible-section"), true);
+		const wsNodes = frm._dashRoot.querySelectorAll(".gf-ux-workspace");
+		assert.equal(wsNodes.length, 1);
+		const html = wsNodes[0].innerHTML;
+		assert.match(html, /Doc:\s*Draft/);
+		assert.match(html, /Plan:\s*Applied/);
+		assert.match(html, /Execution:\s*Not Started/);
+		assert.match(html, /Stock:\s*Not Posted/);
+
+		// Strictly ONE Record Cutting Results button (no duplicate secondary button!)
+		const actionBtns = wsNodes[0].querySelectorAll("[data-gf-ux-action]");
+		assert.equal(actionBtns.filter((b) => /record_results|open_results_secondary/.test(b.getAttribute("data-gf-ux-action"))).length, 1);
+
+		// Essential non-collapsible sections are NEVER collapsed!
+		for (const sn of ["section_pieces", "section_source_sheets", "section_area_reconciliation"]) {
+			assert.equal(frm._sections[sn].collapseCalled, 0, `${sn} must never be collapsed`);
+			assert.equal(frm._sections[sn].is_collapsed(), false, `${sn} must stay expanded`);
+		}
+		// Optional collapsible advanced sections collapse AFTER mount
+		assert.equal(frm._sections.section_actual_execution.collapseCalled, 1);
+		assert.equal(frm._sections.section_actual_execution.is_collapsed(), true);
+
+		// Premature Submit button cleared on unconfirmed clean draft
+		assert.equal(frm._primaryBtnState.cleared, 1);
+		assert.equal(frm.toolbar.current_status, null);
+
+		// 1-click opens Record Cutting Results dialog
+		wsNodes[0].querySelector("[data-gf-ux-action='record_results']").click();
+		assert.equal(env.dialogs.length, 1);
+		assert.match(env.dialogs[0].opts.title, /Record Cutting Results/);
+	}
+
+	// Read-only Stock User sees handoff without Record Cutting Results action
+	const envRo = createEnv({
+		roles: ["Glass Stock User"],
+		callImpl: (opts) => {
+			if (opts.method.endsWith(".get_cutting_job_workspace_context")) {
+				opts.callback({ message: makeAppliedWorkspaceContext(opts.args.cutting_job_name, { canRecord: false }) });
+			}
+		},
+	});
+	const frmRo = envRo.makeFrm({ name: "GF-CUT-2026-00015", execution_status: "Not Started" });
+	envRo.ux.render(frmRo);
+	assert.match(frmRo._dashRoot.querySelector(".gf-ux-workspace").innerHTML, /Awaiting Cutting Operator/);
+	assert.equal(frmRo._dashRoot.querySelector("[data-gf-ux-action='record_results']"), null);
+});
+
+test("UX-1A.1 P1: failed/malformed workspace request leaves ALL sections expanded with actionable Retry button, and respects expanded_by_user", () => {
+	let attempt = 0;
+	const env = createEnv({
+		callImpl: (opts) => {
+			if (!opts.method.endsWith(".get_cutting_job_workspace_context")) return;
+			attempt += 1;
+			if (attempt === 1) {
+				opts.error({ responseJSON: { exception: "Server unavailable" } });
+			} else if (attempt === 2) {
+				opts.callback({ message: { incomplete: true } });
+			} else {
+				opts.callback({ message: makeAppliedWorkspaceContext(opts.args.cutting_job_name) });
+			}
+		},
+	});
+	const frm = env.makeFrm({ name: "GF-CUT-ERR", execution_status: "Not Started" });
+	frm._sections.section_optimization.expanded_by_user = true;
+
+	// Attempt 1: server error -> error card with Retry, ZERO sections collapsed
+	env.ux.render(frm);
+	const ws1 = frm._dashRoot.querySelector(".gf-ux-workspace");
+	assert.ok(ws1);
+	assert.equal(ws1.classList.contains("gf-ux-workspace-error"), true);
+	assert.match(ws1.innerHTML, /Server unavailable/);
+	Object.values(frm._sections).forEach((sec) => {
+		assert.equal(sec.collapseCalled, 0, `${sec.df.fieldname} must not collapse on error`);
+	});
+
+	// Attempt 2: click Retry -> malformed payload -> still error card, ZERO sections collapsed
+	ws1.querySelector("[data-gf-ux-retry='1']").click();
+	const ws2 = frm._dashRoot.querySelector(".gf-ux-workspace");
+	assert.equal(ws2.classList.contains("gf-ux-workspace-error"), true);
+	assert.match(ws2.innerHTML, /incomplete data/i);
+	Object.values(frm._sections).forEach((sec) => {
+		assert.equal(sec.collapseCalled, 0);
+	});
+
+	// Attempt 3: click Retry -> valid context -> workspace renders, expanded_by_user respected
+	ws2.querySelector("[data-gf-ux-retry='1']").click();
+	const ws3 = frm._dashRoot.querySelector(".gf-ux-workspace");
+	assert.equal(ws3.classList.contains("gf-ux-workspace-error"), false);
+	assert.match(ws3.innerHTML, /Plan:\s*Applied/);
+	assert.equal(frm._sections.section_optimization.collapseCalled, 0, "Respect expanded_by_user");
+	assert.equal(frm._sections.section_actual_execution.collapseCalled, 1);
+	assert.equal(frm._dashRoot.querySelectorAll(".gf-ux-workspace").length, 1);
+});
+
+test("UX-1A.1 P1: repeat refresh, route switch CJ-1 -> CJ-2 -> New CJ, and stale response discard keep strictly one workspace", () => {
+	const pending = [];
+	const env = createEnv({
+		callImpl: (opts) => {
+			if (opts.method.endsWith(".get_cutting_job_workspace_context")) pending.push(opts);
+		},
+	});
+	const frm = env.makeFrm({ name: "CJ-1", execution_status: "Not Started" });
+
+	// Two rapid refreshes on CJ-1
+	env.ux.render(frm);
+	env.ux.render(frm);
+	pending[1].callback({ message: makeAppliedWorkspaceContext("CJ-1") });
+	pending[0].callback({ message: makeAppliedWorkspaceContext("CJ-1-STALE") });
+	assert.equal(frm._dashRoot.querySelectorAll(".gf-ux-workspace").length, 1);
+	assert.equal(frm._gf_ux_context.cutting_job, "CJ-1");
+
+	// Route switch to CJ-2 -> placeholder replaces CJ-1 immediately, stale CJ-1 ignored
+	frm.doc.name = "CJ-2";
+	env.ux.render(frm);
+	assert.equal(frm._dashRoot.querySelectorAll(".gf-ux-workspace").length, 1);
+	assert.match(frm._dashRoot.querySelector(".gf-ux-workspace").innerHTML, /Loading/);
+	pending[2].callback({ message: makeAppliedWorkspaceContext("CJ-2") });
+	assert.equal(frm._gf_ux_context.cutting_job, "CJ-2");
+
+	// Route switch to New unsaved doc -> workspace cleared completely
+	frm.is_new = () => true;
+	frm.doc.name = "New Cutting Job 1";
+	env.ux.render(frm);
+	assert.equal(frm._dashRoot.querySelectorAll(".gf-ux-workspace").length, 0);
+	assert.equal(frm._gf_ux_context, null);
+});
+
+test("UX-1A.1 P1: preserves Save when dirty and legitimate Submit when execution is Confirmed", () => {
+	const env = createEnv();
+
+	// Dirty draft with Save primary button -> NOT cleared
+	const dirtyFrm = env.makeFrm({
+		execution_status: "Not Started",
+		is_dirty: () => true,
+		_toolbarStatus: "Save",
+	});
+	assert.equal(env.ux.syncSubmitButtonProminence(dirtyFrm), false);
+	assert.equal(dirtyFrm._primaryBtnState.cleared, 0);
+
+	// Clean Confirmed draft with Submit primary button -> PRESERVED!
+	const confFrm = env.makeFrm({
+		execution_status: "Confirmed",
+		_toolbarStatus: "Submit",
+	});
+	assert.equal(env.ux.syncSubmitButtonProminence(confFrm), false);
+	assert.equal(confFrm._primaryBtnState.cleared, 0);
+	assert.equal(confFrm.toolbar.current_status, "Submit");
+});
+
+test("UX-1A.1 P2: Sales Order hint mounts above Items grid and on Glass rows for SAL-ORD-2026-00007 (submitted & draft), ignores ordinary items, and preserves doc", () => {
+	const env = createEnv();
+	const itemsWrapRoot = makeNode("div");
+	const gridEl = makeNode("div");
+	gridEl.className = "form-grid";
+	itemsWrapRoot.appendChild(gridEl);
+	const itemsWrapJq = makeFakeJq("");
+	itemsWrapJq[0] = itemsWrapRoot;
+
+	const glassRowDoc = {
+		name: "h077f3re0c",
+		idx: 1,
+		item_code: "GLS-CLEAR-8MM-1200X800-POL-HOL02-TMP",
+		gf_is_glass_item: 1,
+		gf_from_glass_specification: 1,
+		qty: 3.84,
+		uom: "Square Meter",
+		stock_uom: "Nos",
+		conversion_factor: 1.041666667,
+		stock_qty: 4.0,
+		gf_area_m2: 0.96,
+		gf_total_area_m2: 0.96, // stale single-piece value from live preprod!
+		rate: 50000,
+	};
+	const ordinaryRowDoc = {
+		name: "ord0001",
+		idx: 2,
+		item_code: "ORDINARY-CRATE",
+		gf_is_glass_item: 0,
+		gf_from_glass_specification: 0,
+		qty: 2,
+		uom: "Nos",
+		stock_uom: "Nos",
+		stock_qty: 2,
+		rate: 15000,
+	};
+
+	function makeGridRow(doc) {
+		const rowEl = makeNode("div");
+		const qtyCol = makeNode("div");
+		const staticArea = makeNode("div");
+		staticArea.className = "static-area";
+		qtyCol.appendChild(staticArea);
+		rowEl.appendChild(qtyCol);
+		return { doc, row: rowEl, columns: { qty: qtyCol }, _static: staticArea };
+	}
+
+	const gRow = makeGridRow(glassRowDoc);
+	const oRow = makeGridRow(ordinaryRowDoc);
+
+	const soFrm = env.makeFrm({
+		doctype: "Sales Order",
+		name: "SAL-ORD-2026-00007",
+		docstatus: 1, // submitted read-only!
+		items: [glassRowDoc, ordinaryRowDoc],
+	});
+	// Connections tab dashboard has NO `.wrapper` AND shouldn't receive the banner!
+	soFrm.fields_dict.items = {
+		$wrapper: itemsWrapJq,
+		grid: { grid_rows: [gRow, oRow] },
+	};
+	soFrm.$wrapper = makeFakeJq("");
+
+	const snapshot = JSON.stringify(soFrm.doc);
+	env.registered["Sales Order"].refresh(soFrm);
+
+	// Form-level banner sits above Items grid on Details tab with exact "4 Nos · 3.84 m²"
+	const banner = itemsWrapRoot.querySelector(".gf-ux-so-hint");
+	assert.ok(banner, "Banner must mount above Items grid");
+	assert.match(banner.innerHTML, /4 Nos · 3\.84 m²/);
+	assert.equal(soFrm._dashRoot.querySelector(".gf-ux-so-hint"), null, "Must NOT hide in Connections dashboard tab");
+
+	// Glass row gets display-only pill; ordinary row gets NONE
+	const gPill = gRow._static.querySelector(".gf-ux-so-row-hint");
+	assert.ok(gPill, "Glass row must display row hint");
+	assert.equal(gPill.textContent, "4 Nos · 3.84 m²");
+	assert.equal(oRow._static.querySelector(".gf-ux-so-row-hint"), null, "Ordinary row must have NO glass hint");
+
+	// Re-render grid row event does not duplicate pills
+	soFrm.$wrapper.trigger("grid-row-render");
+	assert.equal(gRow._static.querySelectorAll(".gf-ux-so-row-hint").length, 1);
+
+	// Document untouched byte-for-byte
+	assert.equal(JSON.stringify(soFrm.doc), snapshot);
+
+	// Editable draft row update triggers hint refresh cleanly
+	soFrm.doc.docstatus = 0;
+	glassRowDoc.qty = 4.8;
+	glassRowDoc.stock_qty = 5.0;
+	env.registered["Sales Order Item"].qty(soFrm);
+	assert.match(itemsWrapRoot.querySelector(".gf-ux-so-hint").innerHTML, /5 Nos · 4\.80 m²/);
+	assert.equal(gRow._static.querySelector(".gf-ux-so-row-hint").textContent, "5 Nos · 4.80 m²");
+});
+
+test("UX-1A.1 P2: Clear Plan dialog explicitly explains retained Qty Assigned and supported draft release path", () => {
+	const env = createEnv({
+		callImpl: (opts) => {
+			if (opts.method.endsWith(".preview_clear_cutting_plan")) {
+				opts.callback({
+					message: {
+						can_clear: true,
+						rows_to_remove: [{ row_key: "SHEET-001", reason: "Generated" }],
+						rows_to_restore: [],
+						rows_preserved: [],
+						conflicts: [],
+					},
+				});
+			}
+		},
+	});
+	const frm = env.makeFrm({ execution_status: "Not Started" });
+	env.opt.openClearDialog(frm);
+	assert.equal(env.confirms.length, 1);
+	assert.match(env.confirms[0].msg, /Qty Assigned.*retained/i);
+	assert.match(env.confirms[0].msg, /set Qty Assigned to 0/i);
 });

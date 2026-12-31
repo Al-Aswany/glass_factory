@@ -382,3 +382,116 @@ def test_action_map_precedence(monkeypatch):
 	# Remnants only with authorized replacement -> Plan Replacement
 	rp = resolve_cutting_job_primary_action({"docstatus": 1, "linked_stock_entry": "SE-1", "movement_docstatus": 1, "is_remnants_only": True, "remaining_order_demand_qty": 4, "can_create_cutting_job": True, "processing_eligibility": {"state": "remnants_only"}})
 	assert rp["key"] == "plan_replacement"
+
+
+def test_clear_plan_resets_stale_qty_planned_and_preserves_qty_assigned(monkeypatch):
+	_install_fake_frappe(monkeypatch)
+	from glass_factory.glass_factory.optimization.lifecycle import (
+		clear_plan_from_job_object,
+		compute_source_row_digest,
+	)
+
+	gen_row = {
+		"name": "gen1",
+		"item_code": "RAW-1",
+		"source_role": "Raw Sheet",
+		"warehouse": "Raw - Co",
+		"batch_no": "B-1",
+		"length_mm": 3201.0,
+		"width_mm": 2601.0,
+		"qty_consumed": 1.0,
+		"gf_generated_by_plan": "GF-CPLAN-1",
+		"gf_source_ownership": "generated",
+		"gf_plan_row_digest": "",
+	}
+	gen_row["gf_plan_row_digest"] = compute_source_row_digest(gen_row)
+
+	job = {
+		"name": "GF-CUT-UX1A1-CLR",
+		"company": "EML",
+		"docstatus": 0,
+		"status": "Planned",
+		"execution_status": "Not Started",
+		"applied_cutting_plan": "GF-CPLAN-1",
+		"active_cutting_plan": "GF-CPLAN-1",
+		"optimization_status": "Imported",
+		"source_sheets": [gen_row],
+		"pieces": [
+			{
+				"name": "P1",
+				"length_mm": 1200.0,
+				"width_mm": 800.0,
+				"qty_required": 4.0,
+				"qty_assigned": 4.0,
+				"qty_planned": 4.0,
+				"qty_cut": 0.0,
+				"qty_broken": 0.0,
+				"qty_remaining": 4.0,
+				"qty_unaccounted": 4.0,
+			}
+		],
+		"optimization_used_sheets": [{"sheet_id": "SHEET-001", "used_qty": 1.0}],
+		"optimization_placed_pieces": [],
+		"optimization_remnants": [],
+	}
+	clear_plan_from_job_object(job)
+	# Physical sheet removed, assignment retained for re-optimization, stale plan-derived qty_planned cleared!
+	assert job["source_sheets"] == []
+	assert job["pieces"][0]["qty_assigned"] == 4.0
+	assert job["pieces"][0]["qty_planned"] == 0.0
+	assert job["pieces"][0]["qty_remaining"] == 4.0
+	assert job["pieces"][0]["qty_unaccounted"] == 0.0
+
+	# Explicit zero qty_assigned stays 0.0 (never falls back to qty_required)
+	job_zero = {
+		**job,
+		"applied_cutting_plan": "GF-CPLAN-2",
+		"active_cutting_plan": "GF-CPLAN-2",
+		"pieces": [
+			{
+				"name": "P1",
+				"length_mm": 1200.0,
+				"width_mm": 800.0,
+				"qty_required": 4.0,
+				"qty_assigned": 0.0,
+				"qty_planned": 4.0,
+				"qty_cut": 0.0,
+				"qty_broken": 0.0,
+			}
+		],
+	}
+	clear_plan_from_job_object(job_zero)
+	assert job_zero["pieces"][0]["qty_assigned"] == 0.0
+	assert job_zero["pieces"][0]["qty_planned"] == 0.0
+	assert job_zero["pieces"][0]["qty_remaining"] == 0.0
+	assert job_zero["pieces"][0]["qty_unaccounted"] == 0.0
+
+
+def test_build_cutting_piece_from_so_item_initializes_qty_planned_zero(monkeypatch):
+	ff = _install_fake_frappe(monkeypatch)
+	from glass_factory.glass_factory.spec_production import build_cutting_piece_from_so_item
+
+	so = types.SimpleNamespace(name="SAL-ORD-TEST", customer="CUST-1", customer_name="Test Customer")
+	item = ff._dict(
+		{
+			"name": "SOI-1",
+			"idx": 1,
+			"item_code": "GLS-FINAL",
+			"gf_final_item": "GLS-FINAL",
+			"gf_cut_wip_item": "GLS-WIP",
+			"gf_raw_sheet_item": "GLS-RAW",
+			"gf_from_glass_specification": 0,
+			"gf_length_mm": 1200.0,
+			"gf_width_mm": 800.0,
+			"gf_thickness_mm": 8.0,
+			"gf_area_m2": 0.96,
+			"gf_total_area_m2": 0.96,
+			"rate": 50000.0,
+		}
+	)
+	row = build_cutting_piece_from_so_item(so, item, 4.0)
+	assert row["qty_required"] == 4.0
+	assert row["qty_assigned"] == 4.0
+	assert row["qty_planned"] == 0.0
+	assert row["qty_remaining"] == 4.0
+	assert row["qty_unaccounted"] == 0.0
