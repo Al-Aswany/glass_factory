@@ -518,10 +518,17 @@ class FrappeStockBackend:
 	) -> list[dict[str, Any]]:
 		import frappe
 
+		from glass_factory.glass_factory.optimization.lifecycle import (
+			compute_outstanding_allocation_qty,
+			get_submitted_cutting_consumption_by_job_source,
+		)
+
 		commitments: list[dict[str, Any]] = []
 		jobs_with_active_plan: set[str] = set()
 
 		# 1. Active soft allocations on Approved / Applied Glass Cutting Plans (firm).
+		plan_rows_raw: list[dict[str, Any]] = []
+		plan_map: dict[str, dict[str, Any]] = {}
 		if frappe.db.exists("DocType", "Glass Cutting Plan") and frappe.db.exists(
 			"DocType", "Glass Cutting Plan Allocation"
 		):
@@ -535,42 +542,25 @@ class FrappeStockBackend:
 				filters=plan_filters,
 				fields=["name", "cutting_job", "plan_status"],
 			)
-			plan_map = {p["name"]: p for p in plans}
+			plan_map = {p["name"]: dict(p) for p in plans}
 			if plan_map:
-				alloc_rows = frappe.get_all(
-					"Glass Cutting Plan Allocation",
-					filters={
-						"parent": ["in", list(plan_map.keys())],
-						"parenttype": "Glass Cutting Plan",
-						"is_active": 1,
-					},
-					fields=["parent", "item_code", "warehouse", "batch_no", "qty_allocated"],
-				)
-				for row in alloc_rows:
-					plan = plan_map.get(row["parent"])
-					if not plan:
-						continue
-					jobs_with_active_plan.add(plan["cutting_job"])
-					source = "applied_plan" if plan["plan_status"] == "Applied" else "approved_plan"
-					commitments.append(
-						{
-							"cutting_job": plan["cutting_job"],
-							"plan_name": plan["name"],
-							"item_code": row["item_code"],
-							"warehouse": row["warehouse"],
-							"batch_no": row["batch_no"],
-							"qty": _to_float(row["qty_allocated"]),
-							"conflict_level": "firm",
-							"conflict_source": source,
-						}
+				plan_rows_raw = list(
+					frappe.get_all(
+						"Glass Cutting Plan Allocation",
+						filters={
+							"parent": ["in", list(plan_map.keys())],
+							"parenttype": "Glass Cutting Plan",
+							"is_active": 1,
+						},
+						fields=["parent", "item_code", "warehouse", "batch_no", "qty_allocated"],
+						order_by="parent asc, idx asc, name asc",
 					)
+				)
 
-		# 2. Open Cutting Job source_sheets not already represented by an active plan allocation.
-		#    Submitted (docstatus == 1) without posted Stock Entry -> firm.
-		#    Draft (docstatus == 0) -> advisory only.
+		# 2. Open Cutting Jobs (both plan-backed status checks and non-plan source_sheets).
 		cj_filters: dict[str, Any] = {
 			"docstatus": ["in", [0, 1]],
-			"status": ["not in", ["Cut Stock Posted", "Processing Started", "Completed", "Cancelled"]],
+			"status": ["not in", ["Cancelled"]],
 		}
 		if company:
 			cj_filters["company"] = company
@@ -579,36 +569,94 @@ class FrappeStockBackend:
 		open_jobs = frappe.get_all(
 			"Cutting Job",
 			filters=cj_filters,
-			fields=["name", "docstatus", "linked_stock_entry"],
+			fields=["name", "docstatus", "status", "linked_stock_entry"],
 		)
-		open_map = {
-			j["name"]: j
-			for j in open_jobs
-			if j["name"] not in jobs_with_active_plan and not j.get("linked_stock_entry")
+		open_job_meta = {str(j["name"]): dict(j) for j in open_jobs}
+
+		# Include any Cutting Job referenced by an active plan so we exclude cancelled jobs
+		# and net out actual submitted Repack #1 consumption in ONE batched query.
+		all_cj_names = sorted(
+			set(open_job_meta.keys())
+			| {str(p["cutting_job"]) for p in plan_map.values() if p.get("cutting_job")}
+		)
+		consumed_pool = get_submitted_cutting_consumption_by_job_source(all_cj_names)
+
+		# Process Part 1: Approved/Applied plan allocations netted against submitted consumption
+		for row in plan_rows_raw:
+			plan = plan_map.get(row["parent"])
+			if not plan:
+				continue
+			cj_name = str(plan.get("cutting_job") or "")
+			if not cj_name:
+				continue
+			cj_meta = open_job_meta.get(cj_name)
+			if not cj_meta or int(cj_meta.get("docstatus") or 0) == 2 or str(cj_meta.get("status") or "") == "Cancelled":
+				# Stale allocation pointing at a cancelled Cutting Job — never double-deduct!
+				continue
+			jobs_with_active_plan.add(cj_name)
+			qty_alloc = _to_float(row["qty_allocated"])
+			key = (cj_name, str(row["item_code"]), str(row["warehouse"]), str(row["batch_no"]))
+			avail_consumed = max(0.0, consumed_pool.get(key, 0.0))
+			used_here = min(qty_alloc, avail_consumed)
+			consumed_pool[key] = max(0.0, round(avail_consumed - used_here, 6))
+			outstanding = compute_outstanding_allocation_qty(qty_alloc, used_here)
+			if outstanding <= 1e-6:
+				continue
+			source = "applied_plan" if plan["plan_status"] == "Applied" else "approved_plan"
+			commitments.append(
+				{
+					"cutting_job": cj_name,
+					"plan_name": plan["name"],
+					"item_code": row["item_code"],
+					"warehouse": row["warehouse"],
+					"batch_no": row["batch_no"],
+					"qty": outstanding,
+					"conflict_level": "firm",
+					"conflict_source": source,
+				}
+			)
+
+		# Process Part 2: Non-plan Cutting Jobs (including those with Draft Repack #1!)
+		# netted against actual submitted Repack #1 consumption.
+		open_non_plan_map = {
+			name: j
+			for name, j in open_job_meta.items()
+			if name not in jobs_with_active_plan
+			and str(j.get("status") or "") not in ("Completed", "Cancelled")
 		}
-		if open_map:
+		if open_non_plan_map:
 			src_rows = frappe.get_all(
 				"Cutting Job Source Sheet",
 				filters={
-					"parent": ["in", list(open_map.keys())],
+					"parent": ["in", list(open_non_plan_map.keys())],
 					"parenttype": "Cutting Job",
 					"batch_no": ["is", "set"],
 				},
 				fields=["parent", "item_code", "warehouse", "batch_no", "qty_consumed"],
+				order_by="parent asc, idx asc, name asc",
 			)
 			for row in src_rows:
-				job = open_map.get(row["parent"])
+				cj_name = str(row["parent"])
+				job = open_non_plan_map.get(cj_name)
 				if not job:
+					continue
+				qty_req = _to_float(row["qty_consumed"])
+				key = (cj_name, str(row["item_code"]), str(row["warehouse"]), str(row["batch_no"]))
+				avail_consumed = max(0.0, consumed_pool.get(key, 0.0))
+				used_here = min(qty_req, avail_consumed)
+				consumed_pool[key] = max(0.0, round(avail_consumed - used_here, 6))
+				outstanding = compute_outstanding_allocation_qty(qty_req, used_here)
+				if outstanding <= 1e-6:
 					continue
 				is_submitted = int(job["docstatus"] or 0) == 1
 				commitments.append(
 					{
-						"cutting_job": job["name"],
+						"cutting_job": cj_name,
 						"plan_name": "",
 						"item_code": row["item_code"],
 						"warehouse": row["warehouse"],
 						"batch_no": row["batch_no"],
-						"qty": _to_float(row["qty_consumed"]),
+						"qty": outstanding,
 						"conflict_level": "firm" if is_submitted else "advisory",
 						"conflict_source": "submitted_cutting_job" if is_submitted else "draft_cutting_job",
 					}

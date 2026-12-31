@@ -2269,20 +2269,252 @@ def check_print_eligibility(
 
 
 # ---------------------------------------------------------------------------
+# Submitted Consumption Netting & Allocation Lifecycle Sync (OPT-2.5.3)
+# ---------------------------------------------------------------------------
+
+
+def compute_outstanding_allocation_qty(allocated_qty: float, consumed_qty: float) -> float:
+	"""Pure helper: return remaining unconsumed soft allocation qty (never negative)."""
+	alloc = max(0.0, _to_float(allocated_qty))
+	cons = max(0.0, _to_float(consumed_qty))
+	return max(0.0, round(alloc - cons, 6))
+
+
+def get_submitted_cutting_consumption_by_job_source(
+	cutting_job_names: Sequence[str],
+	*,
+	exclude_stock_entry: str | None = None,
+) -> dict[tuple[str, str, str, str], float]:
+	"""Return submitted Repack #1 physical consumption per ``(cutting_job, item_code, warehouse, batch_no)``.
+
+	Handles BOTH ERPNext v16 ``Serial and Batch Bundle`` outward entries AND legacy direct
+	``Stock Entry Detail.batch_no`` rows (mutually exclusive to prevent double counting).
+	Draft (``docstatus=0``) and Cancelled (``docstatus=2``) Stock Entries contribute 0.
+	"""
+	import frappe
+
+	clean = sorted({str(n) for n in cutting_job_names if n})
+	if not clean:
+		return {}
+
+	params: dict[str, Any] = {"jobs": tuple(clean)}
+	excl_sql = ""
+	if exclude_stock_entry:
+		excl_sql = "AND se.name != %(exclude_se)s"
+		params["exclude_se"] = exclude_stock_entry
+
+	sabb_rows = frappe.db.sql(
+		f"""
+		SELECT se.gf_cutting_job AS cutting_job,
+		       sed.item_code,
+		       COALESCE(NULLIF(sbe.warehouse, ''), sed.s_warehouse) AS warehouse,
+		       sbe.batch_no,
+		       SUM(ABS(sbe.qty)) AS qty
+		FROM `tabStock Entry` se
+		INNER JOIN `tabStock Entry Detail` sed
+		        ON sed.parent = se.name AND sed.parenttype = 'Stock Entry'
+		INNER JOIN `tabSerial and Batch Bundle` sabb
+		        ON sabb.name = sed.serial_and_batch_bundle
+		INNER JOIN `tabSerial and Batch Entry` sbe
+		        ON sbe.parent = sabb.name AND sbe.parenttype = 'Serial and Batch Bundle'
+		WHERE se.docstatus = 1
+		  AND se.gf_created_by_glass_factory = 1
+		  AND se.gf_glass_stock_flow = 'Raw to Cut WIP'
+		  AND se.gf_cutting_job IN %(jobs)s
+		  {excl_sql}
+		  AND IFNULL(sed.s_warehouse, '') != ''
+		  AND IFNULL(sed.t_warehouse, '') = ''
+		  AND sabb.docstatus = 1
+		  AND sabb.is_cancelled = 0
+		  AND sbe.qty < 0
+		  AND IFNULL(sbe.batch_no, '') != ''
+		GROUP BY se.gf_cutting_job, sed.item_code, COALESCE(NULLIF(sbe.warehouse, ''), sed.s_warehouse), sbe.batch_no
+		""",
+		params,
+		as_dict=True,
+	)
+
+	legacy_rows = frappe.db.sql(
+		f"""
+		SELECT se.gf_cutting_job AS cutting_job,
+		       sed.item_code,
+		       sed.s_warehouse AS warehouse,
+		       sed.batch_no,
+		       SUM(ABS(COALESCE(NULLIF(sed.transfer_qty, 0), sed.qty))) AS qty
+		FROM `tabStock Entry` se
+		INNER JOIN `tabStock Entry Detail` sed
+		        ON sed.parent = se.name AND sed.parenttype = 'Stock Entry'
+		WHERE se.docstatus = 1
+		  AND se.gf_created_by_glass_factory = 1
+		  AND se.gf_glass_stock_flow = 'Raw to Cut WIP'
+		  AND se.gf_cutting_job IN %(jobs)s
+		  {excl_sql}
+		  AND IFNULL(sed.s_warehouse, '') != ''
+		  AND IFNULL(sed.t_warehouse, '') = ''
+		  AND IFNULL(sed.serial_and_batch_bundle, '') = ''
+		  AND IFNULL(sed.batch_no, '') != ''
+		GROUP BY se.gf_cutting_job, sed.item_code, sed.s_warehouse, sed.batch_no
+		""",
+		params,
+		as_dict=True,
+	)
+
+	totals: dict[tuple[str, str, str, str], float] = {}
+	for r in list(sabb_rows) + list(legacy_rows):
+		key = (
+			str(r.get("cutting_job") or ""),
+			str(r.get("item_code") or ""),
+			str(r.get("warehouse") or ""),
+			str(r.get("batch_no") or ""),
+		)
+		if all(key):
+			totals[key] = round(totals.get(key, 0.0) + _to_float(r.get("qty")), 6)
+	return totals
+
+
+def sync_cutting_job_plan_allocations(
+	cutting_job_name: str,
+	*,
+	exclude_stock_entry: str | None = None,
+) -> dict[str, Any]:
+	"""Atomically and idempotently synchronize ``Glass Cutting Plan Allocation.is_active``.
+
+	Called inside the existing DB transaction of Repack #1 ``on_submit`` and ``on_cancel``
+	(never commits). Preserves allocation row history and ``qty_allocated`` verbatim.
+
+	- Cancelled Cutting Job: all allocations ``is_active = 0``.
+	- Active/Submitted Cutting Job with Applied plan: each allocation row becomes
+	  ``is_active = 0`` once fully covered by submitted Repack #1 consumption, and
+	  returns to ``is_active = 1`` if that Repack #1 is subsequently cancelled while
+	  the Cutting Job remains active.
+	- Never touches Superseded, Cleared, Stale, or other jobs' plans.
+	"""
+	import frappe
+
+	if not cutting_job_name:
+		return {"updated": 0, "deactivated": 0, "reactivated": 0}
+	if not frappe.db.exists("DocType", "Glass Cutting Plan") or not frappe.db.exists(
+		"DocType", "Glass Cutting Plan Allocation"
+	):
+		return {"updated": 0, "deactivated": 0, "reactivated": 0}
+	cj_row = frappe.db.get_value("Cutting Job", cutting_job_name, ["docstatus", "status"], as_dict=True)
+	if not cj_row:
+		return {"updated": 0, "deactivated": 0, "reactivated": 0}
+
+	cj_cancelled = int(cj_row.get("docstatus") or 0) == 2 or str(cj_row.get("status") or "") == "Cancelled"
+	if cj_cancelled:
+		plans = frappe.get_all(
+			"Glass Cutting Plan",
+			filters={"cutting_job": cutting_job_name},
+			pluck="name",
+		)
+		if not plans:
+			return {"updated": 0, "deactivated": 0, "reactivated": 0}
+		active_names = frappe.get_all(
+			"Glass Cutting Plan Allocation",
+			filters={"parent": ["in", plans], "parenttype": "Glass Cutting Plan", "is_active": 1},
+			pluck="name",
+		)
+		if active_names:
+			frappe.db.set_value(
+				"Glass Cutting Plan Allocation",
+				{"name": ["in", active_names]},
+				"is_active",
+				0,
+				update_modified=False,
+			)
+		return {"updated": len(active_names), "deactivated": len(active_names), "reactivated": 0}
+
+	applied_plans = frappe.get_all(
+		"Glass Cutting Plan",
+		filters={"cutting_job": cutting_job_name, "plan_status": ["in", [PlanStatus.APPROVED.value, PlanStatus.APPLIED.value]]},
+		pluck="name",
+	)
+	if not applied_plans:
+		return {"updated": 0, "deactivated": 0, "reactivated": 0}
+
+	consumed_pool = get_submitted_cutting_consumption_by_job_source(
+		[cutting_job_name],
+		exclude_stock_entry=exclude_stock_entry,
+	)
+	alloc_rows = frappe.get_all(
+		"Glass Cutting Plan Allocation",
+		filters={"parent": ["in", applied_plans], "parenttype": "Glass Cutting Plan"},
+		fields=["name", "parent", "item_code", "warehouse", "batch_no", "qty_allocated", "is_active"],
+		order_by="parent asc, idx asc, name asc",
+	)
+	deactivated = 0
+	reactivated = 0
+	for row in alloc_rows:
+		key = (
+			cutting_job_name,
+			str(row.get("item_code") or ""),
+			str(row.get("warehouse") or ""),
+			str(row.get("batch_no") or ""),
+		)
+		qty_alloc = max(0.0, _to_float(row.get("qty_allocated")))
+		avail_consumed = max(0.0, consumed_pool.get(key, 0.0))
+		used_here = min(qty_alloc, avail_consumed)
+		consumed_pool[key] = max(0.0, round(avail_consumed - used_here, 6))
+		outstanding = compute_outstanding_allocation_qty(qty_alloc, used_here)
+		desired_active = 1 if outstanding > 1e-6 else 0
+		curr_active = 1 if int(row.get("is_active") or 0) else 0
+		if desired_active != curr_active:
+			frappe.db.set_value(
+				"Glass Cutting Plan Allocation",
+				row["name"],
+				"is_active",
+				desired_active,
+				update_modified=False,
+			)
+			if desired_active == 0:
+				deactivated += 1
+			else:
+				reactivated += 1
+	return {"updated": deactivated + reactivated, "deactivated": deactivated, "reactivated": reactivated}
+
+
+# ---------------------------------------------------------------------------
 # Transactional Lock & Persistence Helpers (Frappe DB path)
 # ---------------------------------------------------------------------------
 
 
 def lock_cutting_job_and_competing_plans(cutting_job_name: str, resource_keys: Sequence[tuple[str, str, str]] = ()):
-	"""Acquire row locks in deterministic order: Cutting Job first, then sorted competing plans."""
+	"""Acquire row locks in global deterministic order to serialize concurrent planning.
+
+	Locks physical stock rows (``Batch``, then ``Bin``) strictly BEFORE any plain
+	``SELECT`` so under MariaDB ``REPEATABLE READ`` a competing transaction blocks
+	before creating its MVCC consistent-read snapshot and sees 100% of committed
+	``Glass Cutting Plan Allocation`` rows once unlocked.
+	"""
 	import frappe
 
-	from glass_factory.glass_factory.stock_movements import lock_job
+	if not cutting_job_name:
+		frappe.throw("Cutting Job must be saved before locking cutting plans.")
 
-	locked_job = lock_job("Cutting Job", cutting_job_name)
-	competing_names: list[str] = []
-	if resource_keys:
-		sorted_keys = sorted(set(resource_keys))
+	can_rollback = not getattr(frappe.db, "_disable_transaction_control", 0)
+	sorted_keys = sorted({(str(ic or ""), str(wh or ""), str(bn or "")) for ic, wh, bn in (resource_keys or ())})
+	batch_nos = sorted({bn for _ic, _wh, bn in sorted_keys if bn})
+	bin_pairs = sorted({(ic, wh) for ic, wh, _bn in sorted_keys if ic and wh})
+
+	def _acquire():
+		if can_rollback and not getattr(frappe.db, "transaction_writes", 0):
+			frappe.db.rollback()
+		# 1. Lock physical stock resources before any plain SELECT (creates lock barrier prior to MVCC snapshot)
+		if batch_nos:
+			frappe.db.sql(
+				"SELECT name FROM `tabBatch` WHERE name IN %s ORDER BY name FOR UPDATE",
+				(tuple(batch_nos),),
+			)
+		for ic, wh in bin_pairs:
+			frappe.db.sql(
+				"SELECT name FROM `tabBin` WHERE item_code = %s AND warehouse = %s FOR UPDATE",
+				(ic, wh),
+			)
+		# 2. Lock target Cutting Job
+		locked_job = frappe.get_doc("Cutting Job", cutting_job_name, for_update=True)
+		# 3. Lock active competing Glass Cutting Plan rows in sorted order
+		competing_names: list[str] = []
 		for item_code, warehouse, batch_no in sorted_keys:
 			rows = frappe.get_all(
 				"Glass Cutting Plan Allocation",
@@ -2296,10 +2528,19 @@ def lock_cutting_job_and_competing_plans(cutting_job_name: str, resource_keys: S
 				pluck="parent",
 			)
 			competing_names.extend(rows)
-	for pname in sorted(set(competing_names)):
-		if frappe.db.exists("Glass Cutting Plan", pname):
-			frappe.get_doc("Glass Cutting Plan", pname, for_update=True)
-	return locked_job
+		for pname in sorted(set(competing_names)):
+			if frappe.db.exists("Glass Cutting Plan", pname):
+				frappe.get_doc("Glass Cutting Plan", pname, for_update=True)
+		return locked_job
+
+	try:
+		return _acquire()
+	except frappe.QueryDeadlockError:
+		if not can_rollback:
+			raise
+		frappe.flags.gf_lock_retries = int(getattr(frappe.flags, "gf_lock_retries", 0) or 0) + 1
+		frappe.db.rollback()
+		return _acquire()
 
 
 def raise_for_opt_error(exc: Exception) -> None:
