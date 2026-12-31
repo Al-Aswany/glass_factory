@@ -213,3 +213,63 @@ bench restart
 
 > [!NOTE]
 > Finance write-off policy for Scenario B total material loss and production release approval (`main` / `eagel-glass.stratos-solutions.tech`) remain separate decisions from readiness for controlled pre-production UAT.
+
+---
+
+## 10. UX-1A.1 Remediation Addendum (`UX1A-SOL-UAT-20261231-1412`)
+
+**Verdict:** `awaiting browser proof` (all source, isolated bundle, Node VM, Python 3.12/3.14, and MariaDB regressions pass; no Chromium/Chrome/Firefox/Playwright browser binary exists on this host, so rendered Desk UI verification at `1363×936` and narrow viewports remains pending controlled browser testing).
+**Base UX-1A commit:** `a89070741d1960eab3f0338b65c1e23472104cbd`
+**Release anchor:** `dc6228797b200e2fb0a81f2e9266f423769221e5` (`opt-2.5.3-preprod-go`)
+**Active pre-production checkout & assets:** untouched (`apps/glass_factory` at `a890707`, served bundle `glass_factory.bundle.ZIKM4OLH.js`)
+**Protected 7 paths diff vs `dc62287`:** **0 lines** (byte-identical)
+
+### 10.1 Confirmed Root Causes & Minimal Fixes
+
+| Item | Confirmed Root Cause | Fix & Files |
+|---|---|---|
+| **P1 — Missing Guided Workspace & Inaccessible Collapsed Sections** (`GF-CUT-2026-00015`) | 1) `mountWorkspaceContainer(frm)` checked `frm.dashboard.wrapper`, which does not exist on Frappe v16 `FormDashboard` (`3d1284c5`: exposes `this.parent`, not `.wrapper`).<br>2) `render(frm)` ran `collapseAdvancedSections(frm, ctx)` before mounting and collapsed `section_pieces`, `section_source_sheets`, and `section_area_reconciliation`, which are **not** marked `collapsible: 1` in `cutting_job.json` (no `.collapsible` class, click/Enter handler, `tabindex`, or chevron), permanently hiding `.section-body`.<br>3) Node UI tests had mocked a non-existent `frm.dashboard.wrapper`.<br>4) `render(frm)` lacked an error/retry path, rendered a duplicate secondary `Record Cutting Results` button on Applied drafts, did not clear/placeholder `.gf-ux-workspace` across route switches, and left Frappe's top-right `Submit` button prominent on unconfirmed clean drafts. | `glass_factory/public/js/gf_cutting_ux.js`: mount on `frm.dashboard.parent` (calling `dashboard.show()` and removing `empty-section`/`hide`/`hidden`), never collapse `section_pieces`/`section_source_sheets`/`section_area_reconciliation`, collapse optional advanced sections only *after* successful mount when `df.collapsible` & `.collapsible` toggle exist and `!expanded_by_user`, add `syncSubmitButtonProminence(frm)` (clears premature `Submit` only on unconfirmed clean drafts; preserves `Save` and confirmed `Submit`), add error card + Retry, route-switch placeholder/cleanup, stale-response guard, and deduplicate secondary `Record Cutting Results`. |
+| **P2 — Sales Order Glass Hint Missing & Single-Piece Area** (`SAL-ORD-2026-00007` / `h077f3re0c`) | 1) `renderSalesOrderGlassHint(frm)` also checked `!frm.dashboard.wrapper`.<br>2) On ERPNext v16 `Sales Order`, `connections_tab` has `show_dashboard: 1`, so `frm.dashboard.parent` renders inside the **Connections** tab, hidden from **Details**.<br>3) Live rows (`00007`/`00006`/`00005`/`00003`) store single-piece `gf_total_area_m2 = 0.96` while `qty = 3.84` (`Square Meter`), `stock_qty = 4.0` (`Nos`), and `gf_area_m2 = 0.96`; `computeSalesOrderGlassHint` checked `gf_total_area_m2` first, yielding `0.96 m²` instead of `3.84 m²`. | `glass_factory/public/js/gf_cutting_ux.js`, `glass_factory/public/js/sales_order_glass.js`: mount `.gf-ux-so-hint` above the `Items` grid on Details tab (`frm.fields_dict.items.$wrapper`), add display-only `.gf-ux-so-row-hint` pill (`4 Nos · 3.84 m²`) inside Glass rows only (draft and submitted read-only via `grid-row-render.gf_so_hint` + `Sales Order Item` events), prefer `unitArea × pieces` over `gf_total_area_m2`, and preserve `frm.doc` and ordinary rows untouched. |
+| **P2 — Clear Plan & Zero-Assignment Edit** (`GF-CUT-2026-00015` / `GF-CPLAN-2026-00012`) | Retaining `qty_assigned = 4` on Clear Plan is intentional (releases physical soft reservation `3/2 → 3/3` while keeping the draft assignment for re-optimization). However, `apply_plan_to_job_object()` set read-only `qty_planned = 4` (and `build_cutting_piece_from_so_item()` pre-set `qty_planned = remaining`), and `clear_plan_from_job_object()` never reset `qty_planned`. When releasing unstarted demand (`source_sheets = []`, `qty_assigned = 0`), `CuttingJob._validate_pieces()` blocked save with `planned quantity cannot exceed assigned quantity` (`4 > 0`). | `glass_factory/glass_factory/optimization/lifecycle.py`: reset stale plan-derived `qty_planned = 0.0`, `qty_remaining = assigned`, `qty_unaccounted = 0.0` on unstarted rows (`qty_cut <= 0` and `qty_broken <= 0`) during Clear Plan while retaining `qty_assigned` (preserving explicit zero).<br>`glass_factory/glass_factory/spec_production.py`: initialize `qty_planned = 0.0`, `qty_unaccounted = 0.0` on `build_cutting_piece_from_so_item`.<br>`glass_factory/public/js/gf_cutting_optimization.js`: clarify both planner intents in Clear Plan dialog. All `CuttingJob._validate_pieces()` guards remain intact. |
+| **Section 4 — 18/19 Report Discrepancy** (`TestProductionProgressStageInReport.test_progress_report_derives_cut_wip_stage`) | Confirmed identically on both `dc62287` and `a890707`: the test patched `frappe.db.get_value` unconditionally with `"Cut Stock Posted"`, which poisoned `frappe.db.exists("Sales Order Item", "SOITEM-P")` (calling `get_value`) and `frappe.get_meta()` when uncached. Cold-meta runs raised `AttributeError: 'str' object has no attribute 'get'` caught by fallback `ss=None` (coincidentally passing `19/19`); cached/warm-meta runs queried MariaDB for fake `"SOITEM-P"`, found 0 submitted Cut WIP, and returned `'Planned' != 'Cut WIP'` (`18/19`). | `glass_factory/glass_factory/tests/test_glass_reports.py`: scoped `get_value` mock, mocked `exists=False` for synthetic non-DB row, supplied verified submitted Cut WIP `stock_summary` (`Cut WIP`), and added `test_progress_report_planned_only_negative_vs_submitted_cut_wip_positive`. Also added real MariaDB test `test_ux1a1_progress_report_planned_vs_submitted_cut_wip_db`. Traceability's historical `processing_eligible` semantics (positive cutting receipt vs live `ready_to_process_qty`) remain unchanged. |
+
+### 10.2 Read-Only Pre-Production Evidence Recorded
+
+- **Active bench/branch:** `/home/frappe/frappe-preprod-bench/apps/glass_factory`, branch `feat/ux-1-operational-simplification`, HEAD `a89070741d1960eab3f0338b65c1e23472104cbd`, Frappe `3d1284c5fdb52207a516a49bbf2fd186cb43b3ab`.
+- **Site timezone & logs:** `Africa/Dar_es_Salaam`; `logs/web.error.log` shows gunicorn restarted at `2026-12-31 13:32:35 UTC` (before the `14:21 UTC` / `17:21 EAT` Apply event) with zero Python tracebacks; `Error Log` table for `2026-12-31` is empty (client-side silent early return on `frm.dashboard.wrapper`).
+- **Served bundle `sites/assets/glass_factory/dist/js/glass_factory.bundle.ZIKM4OLH.js`:** confirmed 6 occurrences of `dashboard.wrapper`, 0 of `dashboard.parent`, plus `section_pieces`, `section_source_sheets`, and `section_area_reconciliation`.
+- **Retained fixtures untouched:** `SAL-ORD-2026-00007` (`h077f3re0c`: `qty=3.84`, `uom=Square Meter`, `stock_qty=4.0`, `stock_uom=Nos`, `gf_area_m2=0.96`, `gf_total_area_m2=0.96`), `GF-CUT-2026-00015` (draft, empty `pieces`/`source_sheets`, `cutting_plan_status=None`, owner roles contain `System Manager` and 41 general Desk roles with zero Glass roles), `GF-CPLAN-2026-00012` (`Cleared`), `GF-OPTRUN-2026-00012` (`Completed`), all 9 `Glass Cutting Plan Allocation` rows for `Glass-8mm00002` have `is_active=0`.
+- **Running web revision:** not directly attested from HTTP runtime metadata; gunicorn PID `358242` started `2026-12-31 13:32:35 UTC` serving `glass_factory.bundle.ZIKM4OLH.js` (`assets.json` updated `13:32`).
+
+### 10.3 UX-1A.1 Verification Results
+
+| Suite | Result |
+|---|---|
+| Isolated `esbuild` bundle (`/tmp/ux1a1_isolated_build/glass_factory.bundle.js`, `206.6 kb`, SHA-256 `f4e4ec524040720313345a2d5cf5e10ec93bf920e226a96162704ad74dd39859`) | **OK** (`node --check` + Node VM smoke test against Frappe v16 `dashboard.parent` without `.wrapper`) |
+| Node UI suite (all 6 `.mjs` files, incl. 6 new UX-1A.1 tests) | **64 passed, 0 failed, 0 skipped** (`480.49 ms`) |
+| Python 3.14 isolated (`/tmp/glass_opt1_venv`, UX-1A + OPT-2.5 + optimization tests) | **185 passed, 2 skipped** (`85.21 s`) |
+| Python 3.12 isolated (`/tmp/glass_opt1_venv_py312`, UX-1A + OPT-2.5 + optimization tests) | **185 passed, 2 skipped** (`85.60 s`) |
+| Ruff (`F,E9,B,C4`), `node --check`, JSON (41 files), `git diff --check`, 7 protected paths vs `dc62287` | **All clean (0 errors, 0 protected diff lines)** |
+| MariaDB `test_glass_reports` (alone warm & full warm on `glass-factory-validation.local`) | **1/1 OK** alone; **20/20 OK** full (`delta={}`) |
+| MariaDB `test_ux1a_db_integration` (incl. 3 new UX-1A.1 tests) | **9/9 OK** (`delta={}`, `fy_delta=0`, `user_delta=0`) |
+| MariaDB `test_opt2_5_3_db_integration` | **6/6 OK** (`delta={}`) |
+| MariaDB `test_opt2_5_staged_cancellation` | **7/7 OK** (`delta={}`) |
+| MariaDB `test_opt2_5_2_remediation_integration` | **4/4 OK** (`delta={}`) |
+| MariaDB `test_opt2_5_1_frappe_integration` | **5/5 OK** (`delta={}`) |
+| MariaDB `test_processing_job_actions` | **6/6 OK** (`delta={}`) |
+| MariaDB `test_manual_mvp_contract` | **7/7 OK** (`delta={}`) |
+
+**Validation site cleanup (`glass-factory-validation.local`):** Note that `glass-factory-validation.local` has no explicit `time_zone` set (so `frappe.utils.today()` rolled over to `2027-01-01` while only Fiscal Year `2026` existed). A temporary `Fiscal Year 2027` created during `test_opt2_5_3_db_integration` (where the 2-connection concurrency test commits) was verified unused (`GL=0, SLE=0`) and removed. Final counts match baseline exactly: `Sales Order=299, Cutting Job=273, Glass Processing Job=238, Glass Cutting Plan=0, Glass Cutting Plan Allocation=0, Stock Entry=745, Stock Ledger Entry=1960, GL Entry=2639, Batch=939, Bin=32, Serial and Batch Bundle=1676`, `Fiscal Year=['2026']`.
+
+### 10.4 Clear Plan Ownership & Future Transition Note
+
+- **Owned by cleared plan (reset on Clear Plan when unstarted):** `source_sheets` generated rows, `optimization_used_sheets`, `optimization_placed_pieces`, `optimization_remnants`, `optimization_waste_area_m2`, `applied_cutting_plan`, `active_cutting_plan`, `applied_plan_revision`, `cutting_plan_status`, `cutting_plan_fingerprint`, `applied_rows_digest`, `piece.qty_planned`, `piece.qty_unaccounted`, and `Glass Cutting Plan Allocation.is_active`.
+- **Owned by Cutting Job (retained across Clear Plan for re-optimization):** `piece.qty_assigned` (and `piece.qty_required`), manual `source_sheets` rows (restored from backup snapshots if adopted/replaced), and `piece.qty_remaining` (recomputed from `qty_assigned`).
+- **Derived by reports:** `qty_remaining_demand` (`ordered - consumed`), `qty_posted_cut_wip`, `qty_ready_for_processing`, and `current_stage`.
+- **Supported zero-assignment draft release path:** After Clear Plan removes generated source rows (and if no manual source rows remain and `execution_status == "Not Started"`), setting `piece.qty_assigned = 0` and saving releases demand back to the Sales Order cleanly. If a one-click server-side "Release Unstarted Assignment" action is desired later, design it separately with `OPTIMIZATION_PLANNER_ROLES` + `Cutting Job write`, `expected_modified`, `lock_job()`, `lock_sales_order_items()`, and an audit comment.
+
+### 10.5 Remaining Risks & Independent Sol UAT Handoff
+
+- **No local browser binary:** Real browser checks at `1363×936` and narrow/tablet viewports (rendered workspace badges, collapsible section toggle keyboard/pointer access, `Record Cutting Results` dialog, Sales Order `4 Nos · 3.84 m²` banner + row pill clipping/overflow) remain **pending controlled deployment & Sol UAT**.
+- **Deployment prerequisite:** Rebuild `glass_factory` JS bundle (`bench build --app glass_factory`), re-apply least-privilege permissions (`701` on `apps/glass_factory` and `apps/glass_factory/glass_factory`, `a+rX` on `glass_factory/public`), clear cache, and restart web workers. **No `bench migrate` required** (0 DocType JSON schema changes).
+- **Rollback:** Revert `apps/glass_factory` to `dc62287` (`opt-2.5.3-preprod-go`), rebuild `glass_factory` assets, re-apply `701`/`a+rX` permissions, clear cache, and restart.
