@@ -94,7 +94,8 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		assert frappe.local.site == "glass-factory-validation.local", (
 			f"Refusing to run UX-1A DB tests on site {frappe.local.site!r}"
 		)
-		assert "ux1a_checkout" in glass_factory.__file__, (
+		gf_path = glass_factory.__file__.replace("\\", "/")
+		assert ("ux1a_checkout" in gf_path or "glass-factory-ux1b" in gf_path) and "/apps/glass_factory/" not in gf_path, (
 			f"Candidate checkout NOT loaded! Loaded module: {glass_factory.__file__}"
 		)
 
@@ -428,7 +429,7 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		self.assertEqual(elig["remaining_order_demand_qty"], 4.0)
 
 		# Traceability report preserves processing_eligible == "No"
-		_cols, trace_rows = trace_rep.execute({"sales_order": so.name, "cutting_job": cj.name})
+		_cols, trace_rows, *_ = trace_rep.execute({"sales_order": so.name, "cutting_job": cj.name})
 		self.assertTrue(trace_rows)
 		self.assertEqual(trace_rows[0]["processing_eligible"], "No")
 
@@ -695,7 +696,7 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 			start_processing_from_stock_entry(se1_name)
 
 		# Traceability report preserves historical processing_eligible == "Yes"
-		_cols, trace_rows = trace_rep.execute({"sales_order": so.name, "cutting_job": cj1.name})
+		_cols, trace_rows, *_ = trace_rep.execute({"sales_order": so.name, "cutting_job": cj1.name})
 		self.assertTrue(trace_rows)
 		self.assertEqual(trace_rows[0]["processing_eligible"], "Yes")
 
@@ -1030,7 +1031,7 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		self.assertEqual(_avail(), (3.0, 3.0))
 
 		# Progress report confirms released demand=4 while CJ_OTHER keeps 2 intact
-		_cols, prog_rows = progress_rep.execute({"company": self.company})
+		_cols, prog_rows, *_ = progress_rep.execute({"company": self.company})
 		match_row = next((r for r in prog_rows if r.get("sales_order") == so.name), None)
 		self.assertIsNotNone(match_row)
 		self.assertEqual(flt(match_row["qty_remaining_demand"]), 4.0)
@@ -1049,7 +1050,7 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 
 		_raw_item, so, so_item, _batch_no, _se_rcpt, cj = self._setup_job(qty_pieces=4.0, receive_qty=3.0)
 		# Planned-only negative case (before any submitted Repack #1)
-		_cols, rows_before = progress_rep.execute({"company": self.company})
+		_cols, rows_before, *_ = progress_rep.execute({"company": self.company})
 		r_before = next((r for r in rows_before if r.get("sales_order") == so.name), None)
 		self.assertIsNotNone(r_before)
 		self.assertEqual(r_before["current_stage"], "Planned")
@@ -1076,7 +1077,7 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		self.assertEqual(flt(sed_wip["qty"]), 4.0)
 
 		# Progress report positive case -> Cut WIP
-		_cols, rows_after = progress_rep.execute({"company": self.company})
+		_cols, rows_after, *_ = progress_rep.execute({"company": self.company})
 		r_after = next((r for r in rows_after if r.get("sales_order") == so.name), None)
 		self.assertIsNotNone(r_after)
 		self.assertEqual(r_after["current_stage"], "Cut WIP")
@@ -1084,7 +1085,7 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		self.assertEqual(r_after["cutting_stock_entry"], se1_name)
 
 		# Traceability historical processing_eligible == "Yes" alongside live ready_to_process_qty == 4
-		_tcols, trace_rows = trace_rep.execute({"sales_order": so.name, "cutting_job": cj.name})
+		_tcols, trace_rows, *_ = trace_rep.execute({"sales_order": so.name, "cutting_job": cj.name})
 		self.assertTrue(trace_rows)
 		self.assertEqual(trace_rows[0]["processing_eligible"], "Yes")
 		self.assertEqual(get_processing_start_eligibility(cutting_job_name=cj.name)["ready_to_process_qty"], 4.0)

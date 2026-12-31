@@ -945,12 +945,48 @@
 			},
 		});
 		if (dlg.fields_dict && dlg.fields_dict.info_html && dlg.fields_dict.info_html.$wrapper) {
-			dlg.fields_dict.info_html.$wrapper.html(
-				`<p class="text-muted" style="font-size:12px">${__(
-					"Cancels only {0} {1} using standard ERPNext ledger reversal and dependency checks. Upstream Sales Orders remain submitted.",
-					[esc(doctype), esc(name)]
-				)}</p>`
-			);
+			const baseInfo = `<p class="text-muted" style="font-size:12px">${__(
+				"Cancels only {0} {1} using standard ERPNext ledger reversal and dependency checks. Upstream Sales Orders remain submitted.",
+				[esc(doctype), esc(name)]
+			)}</p>`;
+			dlg.fields_dict.info_html.$wrapper.html(baseInfo);
+			const isGlassRepackSe =
+				doctype === "Stock Entry" &&
+				Number(frm.doc.gf_created_by_glass_factory || 0) === 1 &&
+				["Raw to Cut WIP", "Cut WIP to Final"].includes(frm.doc.gf_glass_stock_flow);
+			const shouldFetchBlockers =
+				doctype === "Cutting Job" || doctype === "Glass Processing Job" || isGlassRepackSe;
+			if (shouldFetchBlockers && window.frappe && typeof frappe.call === "function") {
+				frappe.call({
+					method: "glass_factory.glass_factory.cutting_ux.get_cancellation_blockers",
+					args: { doctype, name },
+					callback({ message: res } = {}) {
+						if (!res || !res.applicable || !dlg.fields_dict?.info_html?.$wrapper) return;
+						if (!res.blocked || !(res.blockers || []).length) {
+							dlg.fields_dict.info_html.$wrapper.html(
+								baseInfo +
+								`<div class="text-muted" style="font-size:11px;margin-bottom:6px"><strong>${__("Reversal Order")}:</strong> ${esc(res.reversal_order || "")}</div>`
+							);
+							return;
+						}
+						const itemsHtml = res.blockers.map((b) => {
+							if (b.readable && b.doctype && b.name) {
+								const slug = String(b.doctype).toLowerCase().replace(/\s+/g, "-");
+								return `<li><a href="/app/${slug}/${encodeURIComponent(b.name)}">${esc(b.label)}</a> — ${esc(b.reason)}</li>`;
+							}
+							return `<li>${esc(b.label)} — ${esc(b.reason)}</li>`;
+						}).join("");
+						dlg.fields_dict.info_html.$wrapper.html(
+							baseInfo +
+							`<div class="alert alert-warning" style="font-size:12px;margin:6px 0">
+								<strong>${__("Downstream Blockers Detected")}</strong>
+								<div style="font-size:11px;margin:2px 0"><strong>${__("Reversal Order")}:</strong> ${esc(res.reversal_order || "")}</div>
+								<ul style="margin:4px 0 0;padding-left:18px">${itemsHtml}</ul>
+							</div>`
+						);
+					},
+				});
+			}
 		}
 		dlg.show();
 	}

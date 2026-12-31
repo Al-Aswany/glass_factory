@@ -1614,13 +1614,25 @@ def save_cutting_execution_results(
 
 @frappe.whitelist()
 def get_cancellation_blockers(doctype: str, name: str) -> dict[str, Any]:
-	"""Read-only cancellation blocker discovery returning readable links only."""
+	"""Read-only cancellation blocker discovery returning readable links only.
+
+	Applies strictly to Cutting Job, Glass Processing Job, and verified Glass Factory
+	repack Stock Entries. Ordinary Stock Entries return ``applicable: False`` so
+	standard ERPNext cancellation behavior remains unchanged.
+	"""
 	from glass_factory.glass_factory.manufacturing_cancellation import (
+		_find_submitted_deliveries_for_so_item,
 		classify_linked_processing_jobs,
+		find_batch_outgoing_vouchers,
 		find_finished_goods_downstream_dependencies,
 		find_remnant_downstream_dependencies,
+		received_batches_for_stock_entry,
 	)
-	from glass_factory.glass_factory.stock_movements import submitted_movements
+	from glass_factory.glass_factory.stock_movements import (
+		output_qty_for_sales_order_items,
+		sales_order_items_for_job,
+		submitted_movements,
+	)
 
 	if doctype not in ("Cutting Job", "Glass Processing Job", "Stock Entry"):
 		return {"applicable": False, "blocked": False, "blockers": [], "reversal_order": []}
@@ -1628,10 +1640,20 @@ def get_cancellation_blockers(doctype: str, name: str) -> dict[str, Any]:
 	doc = frappe.get_doc(doctype, name)
 	require_doc_permission(doc, "read")
 
+	if doctype == "Stock Entry":
+		flow_check = str(doc.get("gf_glass_stock_flow") or "")
+		if cint(doc.get("gf_created_by_glass_factory")) != 1 or flow_check not in (CUTTING_FLOW, PROCESSING_FLOW):
+			return {"applicable": False, "blocked": False, "blockers": [], "reversal_order": ""}
+
 	blockers: list[dict[str, Any]] = []
-	reversal_order = "Repack #2 → Processing Job → Repack #1 → Cutting Job"
+	reversal_order = "Delivery Note → Repack #2 → Processing Job → Repack #1 → Cutting Job"
+	seen_blocker_keys: set[tuple[str, str, str]] = set()
 
 	def _add_doc_blocker(b_dt: str, b_name: str, reason: str) -> None:
+		key = (b_dt, b_name, reason)
+		if key in seen_blocker_keys:
+			return
+		seen_blocker_keys.add(key)
 		readable = _safe_can_read(b_dt, b_name)
 		blockers.append(
 			{
@@ -1674,6 +1696,52 @@ def get_cancellation_blockers(doctype: str, name: str) -> dict[str, Any]:
 		)
 		for r in dn_rows:
 			_add_doc_blocker("Delivery Note", str(r["name"]), _("Cancel submitted Delivery Note first."))
+	elif doctype == "Glass Processing Job" and cint(doc.docstatus) == 1:
+		active_se2 = submitted_movements(flow=PROCESSING_FLOW, processing_job=doc.name)
+		for se2 in active_se2:
+			_add_doc_blocker("Stock Entry", se2, _("Cancel submitted finished goods movement (Repack #2) first."))
+		for draft_se in frappe.get_all(
+			"Stock Entry",
+			filters={
+				"docstatus": 0,
+				"gf_created_by_glass_factory": 1,
+				"gf_glass_stock_flow": PROCESSING_FLOW,
+				"gf_processing_job": doc.name,
+			},
+			pluck="name",
+		):
+			_add_doc_blocker("Stock Entry", draft_se, _("Delete draft finished goods movement first."))
+		dn_rows = frappe.db.sql(
+			"""
+			SELECT DISTINCT dn.name
+			FROM `tabDelivery Note Item` dni
+			INNER JOIN `tabDelivery Note` dn ON dn.name = dni.parent
+			WHERE dni.gf_processing_job = %s AND dn.docstatus = 1
+			""",
+			(doc.name,),
+			as_dict=True,
+		)
+		for r in dn_rows:
+			_add_doc_blocker("Delivery Note", str(r["name"]), _("Cancel submitted Delivery Note first."))
+		if active_se2:
+			from glass_factory.glass_factory.selling_uom import delivered_pieces
+
+			for soi in sales_order_items_for_job(doc):
+				delivered = flt(delivered_pieces(soi))
+				rem_proc = flt(
+					output_qty_for_sales_order_items(
+						PROCESSING_FLOW,
+						[soi],
+						exclude_stock_entry=active_se2[0],
+					).get(soi, 0.0)
+				)
+				if delivered > 0 and delivered > rem_proc + 1e-6:
+					for v_dt, v_name in _find_submitted_deliveries_for_so_item(soi):
+						_add_doc_blocker(
+							v_dt,
+							v_name,
+							_("Cancel submitted delivery before cancelling the Processing Job."),
+						)
 	elif doctype == "Stock Entry" and cint(doc.docstatus) == 1:
 		flow = str(doc.get("gf_glass_stock_flow") or "")
 		if flow == CUTTING_FLOW and doc.get("gf_cutting_job"):
@@ -1690,15 +1758,31 @@ def get_cancellation_blockers(doctype: str, name: str) -> dict[str, Any]:
 				if doc.get("gf_processing_job") and frappe.db.exists("Glass Processing Job", doc.gf_processing_job)
 				else None
 			)
+			for entry in received_batches_for_stock_entry(doc, roles=("Final",)):
+				for v_dt, v_name in find_batch_outgoing_vouchers(
+					entry["item_code"],
+					entry["warehouse"],
+					entry["batch_no"],
+					exclude_voucher=doc.name,
+				):
+					_add_doc_blocker(
+						v_dt,
+						v_name,
+						_("Finished goods batch has been delivered or consumed by this voucher. Cancel it first."),
+					)
 			for msg in find_finished_goods_downstream_dependencies(doc, processing_job=pj_doc):
-				blockers.append({"doctype": "", "name": None, "label": _("Downstream Dependency"), "readable": False, "reason": msg})
+				# Skip duplicate generic messages if concrete doc blockers were already recorded
+				if not any(b.get("doctype") in ("Delivery Note", "Sales Invoice", "Stock Entry") for b in blockers):
+					blockers.append({"doctype": "", "name": None, "label": _("Downstream Dependency"), "readable": False, "reason": msg})
 
-	return {
-		"applicable": True,
-		"blocked": len(blockers) > 0,
-		"blockers": blockers,
-		"reversal_order": reversal_order,
-	}
+	return omit_cost_fields(
+		{
+			"applicable": True,
+			"blocked": len(blockers) > 0,
+			"blockers": blockers,
+			"reversal_order": reversal_order,
+		}
+	)
 
 
 @frappe.whitelist()
