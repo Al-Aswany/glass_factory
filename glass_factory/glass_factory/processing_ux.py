@@ -289,6 +289,81 @@ def _collect_permitted_drawings(job) -> dict[str, Any]:
 	}
 
 
+def _default_processing_warehouses() -> tuple[str, str]:
+	"""Read-only lookup of configured Cut WIP and Final Goods warehouses (cost-free)."""
+	if not frappe.db.exists("DocType", "Glass Factory Settings"):
+		return "", ""
+	vals = (
+		frappe.db.get_value(
+			"Glass Factory Settings",
+			"Glass Factory Settings",
+			["cut_wip_warehouse", "final_goods_warehouse"],
+			as_dict=True,
+		)
+		or {}
+	)
+	return (
+		str(vals.get("cut_wip_warehouse") or "").strip(),
+		str(vals.get("final_goods_warehouse") or "").strip(),
+	)
+
+
+def _resolve_readonly_warehouses_from_stock_entry(
+	se_name: str,
+	*,
+	role: str = "",
+	outgoing: bool = False,
+) -> dict[tuple[str, str], str]:
+	"""Read-only non-cost warehouse lookup from Stock Entry Detail rows."""
+	out: dict[tuple[str, str], str] = {}
+	if not se_name or not frappe.db.exists("Stock Entry", se_name):
+		return out
+	rows = frappe.get_all(
+		"Stock Entry Detail",
+		filters={"parent": se_name, "parenttype": "Stock Entry"},
+		fields=["item_code", "s_warehouse", "t_warehouse", "gf_source_item_role", "gf_sales_order_item"],
+	)
+	for r in rows:
+		if outgoing:
+			if not r.get("s_warehouse") or r.get("t_warehouse"):
+				continue
+			wh = str(r.get("s_warehouse") or "").strip()
+		else:
+			if not r.get("t_warehouse") or r.get("s_warehouse"):
+				continue
+			wh = str(r.get("t_warehouse") or "").strip()
+		if not wh:
+			continue
+		if role and str(r.get("gf_source_item_role") or "") != role:
+			continue
+		ic = str(r.get("item_code") or "").strip()
+		soi = str(r.get("gf_sales_order_item") or "").strip()
+		out.setdefault((ic, soi), wh)
+		out.setdefault((ic, ""), wh)
+		out.setdefault(("", ""), wh)
+	return out
+
+
+def _pick_warehouse(
+	wh_map: dict[tuple[str, str], str],
+	item_code: str,
+	soi: str,
+	*fallbacks: str,
+) -> str:
+	"""Pick the best resolved warehouse name without ever inventing a fake warehouse."""
+	ic = str(item_code or "").strip()
+	soi_s = str(soi or "").strip()
+	for key in ((ic, soi_s), (ic, "")):
+		val = str(wh_map.get(key) or "").strip()
+		if val:
+			return val
+	for fb in fallbacks:
+		val = str(fb or "").strip()
+		if val:
+			return val
+	return ""
+
+
 def _resolve_readonly_batches_from_stock_entry(se_name: str, *, role: str, outgoing: bool) -> dict[tuple[str, str], list[str]]:
 	"""Read-only batch lookup from an existing Stock Entry (supports SABB & direct batch_no)."""
 	out: dict[tuple[str, str], list[str]] = defaultdict(list)
@@ -395,6 +470,15 @@ def _compute_source_wip_breakdown(job) -> tuple[list[dict[str, Any]], list[str],
 				as_dict=True,
 			) or {}
 
+	default_cut_wip_wh, _default_final_wh = _default_processing_warehouses()
+	r1_wh_map: dict[tuple[str, str], str] = {}
+	for se_name in source_repacks:
+		found_wh = _resolve_readonly_warehouses_from_stock_entry(
+			se_name, role=CUTTING_OUTPUT_ROLE, outgoing=False
+		)
+		for k, v in found_wh.items():
+			r1_wh_map.setdefault(k, v)
+
 	batches_map = _resolve_readonly_cut_wip_batches(job, source_repacks)
 	inputs_out: list[dict[str, Any]] = []
 	for row in job.get("inputs") or []:
@@ -408,6 +492,9 @@ def _compute_source_wip_breakdown(job) -> tuple[list[dict[str, Any]], list[str],
 		width_mm = flt(row.get("width_mm"))
 		unit_area = calculate_sheet_area_m2(length_mm, width_mm) or flt(row.get("area_m2"))
 		total_area = flt(unit_area * qty, 6)
+		resolved_wh = str(row.get("warehouse") or "").strip() or _pick_warehouse(
+			r1_wh_map, ic, soi, default_cut_wip_wh
+		)
 
 		row_blockers: list[str] = []
 		remaining_wip: float | None = None
@@ -437,7 +524,7 @@ def _compute_source_wip_breakdown(job) -> tuple[list[dict[str, Any]], list[str],
 				"id": str(row.get("name") or ""),
 				"idx": cint(row.get("idx")),
 				"cut_wip_item": ic,
-				"warehouse": str(row.get("warehouse") or ""),
+				"warehouse": resolved_wh,
 				"batch_nos": batch_nos,
 				"sales_order": so_info["name"],
 				"sales_order_label": so_info["label"],
@@ -611,12 +698,39 @@ def get_processing_job_workspace_context(processing_job: str) -> dict[str, Any]:
 	can_post = _can_post_processing_stock(job)
 
 	inputs_out, source_repack_names, job_blockers = _compute_source_wip_breakdown(job)
+	default_cut_wip_wh, default_final_wh = _default_processing_warehouses()
+	linked_se = str(job.get("linked_stock_entry") or "").strip()
+	movement_ds = _movement_state(job) if linked_se else None
+	se_in_wh = (
+		_resolve_readonly_warehouses_from_stock_entry(linked_se, role=CUTTING_OUTPUT_ROLE, outgoing=True)
+		if linked_se and movement_ds in (0, 1)
+		else {}
+	)
+	se_out_wh = (
+		_resolve_readonly_warehouses_from_stock_entry(linked_se, role="Final", outgoing=False)
+		if linked_se and movement_ds in (0, 1)
+		else {}
+	)
+	for inp in inputs_out:
+		inp["warehouse"] = _pick_warehouse(
+			se_in_wh,
+			inp["cut_wip_item"],
+			inp["sales_order_item"],
+			inp.get("warehouse") or "",
+			default_cut_wip_wh,
+		)
 	outputs_out = [
 		{
 			"id": str(r.get("name") or ""),
 			"idx": cint(r.get("idx")),
 			"final_item": str(r.get("final_item") or ""),
-			"warehouse": str(r.get("warehouse") or ""),
+			"warehouse": _pick_warehouse(
+				se_out_wh,
+				str(r.get("final_item") or ""),
+				str(r.get("sales_order_item") or ""),
+				str(r.get("warehouse") or ""),
+				default_final_wh,
+			),
 			"sales_order": _readable_doc_info("Sales Order", r.get("sales_order"))["name"],
 			"sales_order_label": _readable_doc_info("Sales Order", r.get("sales_order"))["label"],
 			"sales_order_item": str(r.get("sales_order_item") or ""),
@@ -637,8 +751,6 @@ def get_processing_job_workspace_context(processing_job: str) -> dict[str, Any]:
 		drawing_by_op=drawings_info["by_operation"],
 	)
 
-	linked_se = str(job.get("linked_stock_entry") or "").strip()
-	movement_ds = _movement_state(job) if linked_se else None
 	se_readable = _safe_can_read("Stock Entry", linked_se) if linked_se else False
 
 	# 3 separate state domains: Document, Operations, Finished Stock
@@ -780,84 +892,187 @@ def run_processing_workspace_action(
 	)
 
 
-def _compute_read_only_processing_valuation(job, se_doc, movement_docstatus: int | None) -> dict[str, Any]:
+def _lookup_readonly_cut_wip_rate(
+	job,
+	item_code: str,
+	warehouse: str,
+	batch_no: str,
+	qty: float,
+) -> float:
+	"""Strictly read-only provisional Cut WIP rate lookup (handles ERPNext v16 SABB).
+
+	Order:
+	1. ``get_incoming_rate`` (with batch_no when known)
+	2. ``posted_cut_wip_material_rate`` (with batch_no when known)
+	3. ``posted_cut_wip_material_rate`` (with empty batch_no — matches SABB-backed R1 receipts)
+	4. ``_resolve_read_only_source_valuation`` (``Bin.valuation_rate`` fallback)
+	"""
+	if not item_code or not warehouse:
+		return 0.0
+	try:
+		from erpnext.stock.utils import get_incoming_rate
+		from frappe.utils import nowdate, nowtime
+
+		rate = flt(
+			get_incoming_rate(
+				frappe._dict(
+					{
+						"item_code": item_code,
+						"warehouse": warehouse,
+						"posting_date": nowdate(),
+						"posting_time": nowtime(),
+						"qty": -abs(flt(qty) or 1.0),
+						"company": job.company,
+						"batch_no": batch_no or None,
+					}
+				),
+				raise_error_if_no_rate=False,
+			)
+		)
+		if rate > 0:
+			return rate
+	except Exception:
+		pass
+
+	for probe_bn in (batch_no, "") if batch_no else ("",):
+		try:
+			probe_row = frappe._dict(item_code=item_code, s_warehouse=warehouse, batch_no=probe_bn)
+			rate = flt(posted_cut_wip_material_rate(frappe._dict(gf_cutting_job=job.cutting_job), probe_row))
+			if rate > 0:
+				return rate
+		except Exception:
+			pass
+
+	try:
+		ro = _resolve_read_only_source_valuation(job.company, item_code, warehouse, batch_no)
+		rate = flt(ro.get("rate") or 0.0)
+		if rate > 0:
+			return rate
+	except Exception:
+		pass
+	return 0.0
+
+
+def _compute_read_only_processing_valuation(
+	job,
+	se_doc,
+	movement_docstatus: int | None,
+	*,
+	resolved_inputs: list[dict[str, Any]] | None = None,
+	resolved_outputs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
 	"""Compute provisional vs posted 3-component valuation strictly for authorized cost viewers."""
 	currency = frappe.get_cached_value("Company", job.company, "default_currency") or ""
 	settings = frappe.get_single("Glass Factory Settings") if frappe.db.exists("DocType", "Glass Factory Settings") else None
 	cap_enabled = bool(settings and cint(settings.get("capitalize_processing_costs")))
+	default_cut_wip_wh, _default_final_wh = _default_processing_warehouses()
+	inputs_src = resolved_inputs if resolved_inputs is not None else list(job.get("inputs") or [])
+	outputs_src = resolved_outputs if resolved_outputs is not None else list(job.get("outputs") or [])
+	total_out_qty = flt(sum(flt(o.get("qty")) for o in outputs_src), 6)
 
-	if se_doc is not None:
+	if se_doc is not None and movement_docstatus in (0, 1):
 		wip_val = 0.0
 		proc_val = flt(sum(flt(c.get("amount")) for c in (se_doc.get("additional_costs") or [])), 2)
 		fin_val = 0.0
+		se_out_qty = 0.0
 		in_vals: list[dict[str, Any]] = []
 		out_vals: list[dict[str, Any]] = []
 		for r in se_doc.get("items") or []:
+			row_qty = flt(r.get("qty") or r.get("transfer_qty"))
 			if r.get("s_warehouse") and not r.get("t_warehouse"):
-				amt = flt(r.get("basic_amount"), 2)
+				amt = flt(
+					r.get("basic_amount")
+					or r.get("amount")
+					or (flt(r.get("basic_rate") or r.get("valuation_rate")) * row_qty),
+					2,
+				)
 				wip_val = flt(wip_val + amt, 2)
 				in_vals.append(
 					{
 						"item_code": str(r.get("item_code") or ""),
 						"sales_order_item": str(r.get("gf_sales_order_item") or ""),
-						"qty": flt(r.get("qty")),
-						"rate": flt(r.get("basic_rate"), 2),
+						"qty": row_qty,
+						"rate": flt(r.get("basic_rate") or (amt / row_qty if row_qty else 0.0), 2),
 						"amount": amt,
 					}
 				)
 			elif r.get("t_warehouse") and not r.get("s_warehouse"):
 				# basic_amount holds material portion; ERPNext's amount includes additional_cost
-				row_amt = flt(r.get("amount") or (flt(r.get("basic_amount")) + flt(r.get("additional_cost"))), 2)
+				row_amt = flt(
+					r.get("amount")
+					or (flt(r.get("basic_amount")) + flt(r.get("additional_cost")))
+					or (flt(r.get("valuation_rate")) * row_qty),
+					2,
+				)
 				fin_val = flt(fin_val + row_amt, 2)
+				se_out_qty = flt(se_out_qty + row_qty, 6)
 				out_vals.append(
 					{
 						"item_code": str(r.get("item_code") or ""),
 						"sales_order_item": str(r.get("gf_sales_order_item") or ""),
-						"qty": flt(r.get("qty")),
-						"rate": flt(row_amt / flt(r.get("qty")), 2) if flt(r.get("qty")) else 0.0,
+						"qty": row_qty,
+						"rate": flt(row_amt / row_qty, 2) if row_qty else 0.0,
 						"amount": row_amt,
 					}
 				)
-		if fin_val <= 0 and (wip_val + proc_val) > 0:
-			fin_val = flt(wip_val + proc_val, 2)
+		if wip_val <= 0 and flt(se_doc.get("total_outgoing_value")) > 0:
+			wip_val = flt(se_doc.get("total_outgoing_value"), 2)
+		# Read-only fallback if a draft voucher has unrated outgoing rows
+		wip_val_out: float | None = wip_val
+		if wip_val <= 0:
+			fb_wip = 0.0
+			all_fb_rated = bool(inputs_src)
+			for row in inputs_src:
+				qty = flt(row.get("qty"))
+				ic = str(row.get("cut_wip_item") or "").strip()
+				wh = str(row.get("warehouse") or default_cut_wip_wh).strip()
+				bns = row.get("batch_nos") or []
+				bn = str(bns[0]) if bns else ""
+				rate = _lookup_readonly_cut_wip_rate(job, ic, wh, bn, qty)
+				if rate > 0:
+					fb_wip = flt(fb_wip + flt(rate * qty, 2), 2)
+				else:
+					all_fb_rated = False
+			if all_fb_rated and fb_wip > 0:
+				wip_val_out = fb_wip
+			elif not all_fb_rated:
+				wip_val_out = None
+		if fin_val <= 0 and wip_val_out is not None and (wip_val_out + proc_val) > 0:
+			fin_val = flt(wip_val_out + proc_val, 2)
+		fin_val_out: float | None = fin_val if (fin_val > 0 or wip_val_out is not None) else None
+		eff_out_qty = se_out_qty or total_out_qty
+		unit_rate = flt(fin_val_out / eff_out_qty, 2) if (fin_val_out is not None and eff_out_qty > 0) else None
 		return {
-			"basis": _("Posted Voucher") if movement_docstatus == 1 else _("Draft Voucher"),
+			"basis": _("Posted Voucher") if movement_docstatus == 1 else _("Provisional — Draft Voucher"),
 			"is_provisional": movement_docstatus != 1,
 			"currency": currency,
 			"capitalize_processing_costs": cap_enabled,
-			"consumed_wip_value": wip_val,
+			"consumed_wip_value": wip_val_out,
 			"processing_cost_value": proc_val,
-			"finished_goods_value": fin_val,
+			"finished_goods_value": fin_val_out,
+			"finished_goods_unit_rate": unit_rate,
+			"total_output_qty": eff_out_qty,
 			"input_valuations": in_vals,
 			"output_valuations": out_vals,
 		}
 
-	# Read-only provisional estimate before any draft exists (zero writes)
+	# Read-only provisional estimate before any draft exists (or after cancelled movement; zero writes)
 	wip_val = 0.0
 	all_wip_rated = True
 	in_vals = []
-	for row in job.get("inputs") or []:
+	for row in inputs_src:
 		qty = flt(row.get("qty"))
-		wh = str(row.get("warehouse") or "")
-		rate = 0.0
-		try:
-			probe_row = frappe._dict(
-				item_code=row.get("cut_wip_item"),
-				s_warehouse=wh,
-				batch_no="",
-			)
-			rate = flt(posted_cut_wip_material_rate(frappe._dict(gf_cutting_job=job.cutting_job), probe_row))
-		except Exception:
-			rate = 0.0
-		if rate <= 0:
-			ro = _resolve_read_only_source_valuation(job.company, str(row.get("cut_wip_item") or ""), wh, "")
-			rate = flt(ro.get("rate") or 0.0)
+		ic = str(row.get("cut_wip_item") or "").strip()
+		wh = str(row.get("warehouse") or default_cut_wip_wh).strip()
+		bns = row.get("batch_nos") or []
+		bn = str(bns[0]) if bns else ""
+		rate = _lookup_readonly_cut_wip_rate(job, ic, wh, bn, qty)
 		if rate > 0:
 			amt = flt(rate * qty, 2)
 			wip_val = flt(wip_val + amt, 2)
 			in_vals.append(
 				{
-					"item_code": str(row.get("cut_wip_item") or ""),
+					"item_code": ic,
 					"sales_order_item": str(row.get("sales_order_item") or ""),
 					"qty": qty,
 					"rate": flt(rate, 2),
@@ -868,7 +1083,7 @@ def _compute_read_only_processing_valuation(job, se_doc, movement_docstatus: int
 			all_wip_rated = False
 			in_vals.append(
 				{
-					"item_code": str(row.get("cut_wip_item") or ""),
+					"item_code": ic,
 					"sales_order_item": str(row.get("sales_order_item") or ""),
 					"qty": qty,
 					"rate": None,
@@ -877,10 +1092,11 @@ def _compute_read_only_processing_valuation(job, se_doc, movement_docstatus: int
 			)
 
 	proc_val = flt(compute_processing_job_internal_cost(job, job.company), 2) if cap_enabled else 0.0
-	fin_val = flt(wip_val + proc_val, 2) if all_wip_rated else None
+	fin_val_pre = flt(wip_val + proc_val, 2) if all_wip_rated else None
+	unit_rate_pre = flt(fin_val_pre / total_out_qty, 2) if (fin_val_pre is not None and total_out_qty > 0) else None
 	line_costs = compute_processing_job_line_costs(job, job.company) if cap_enabled else {}
 	out_vals = []
-	for row in job.get("outputs") or []:
+	for row in outputs_src:
 		qty = flt(row.get("qty"))
 		soi = str(row.get("sales_order_item") or "")
 		out_vals.append(
@@ -899,7 +1115,9 @@ def _compute_read_only_processing_valuation(job, se_doc, movement_docstatus: int
 		"capitalize_processing_costs": cap_enabled,
 		"consumed_wip_value": wip_val if all_wip_rated else None,
 		"processing_cost_value": proc_val,
-		"finished_goods_value": fin_val,
+		"finished_goods_value": fin_val_pre,
+		"finished_goods_unit_rate": unit_rate_pre,
+		"total_output_qty": total_out_qty,
 		"input_valuations": in_vals,
 		"output_valuations": out_vals,
 	}
@@ -921,6 +1139,7 @@ def get_processing_output_review(processing_job: str) -> dict[str, Any]:
 	status = str(job.status or "Draft")
 
 	inputs_out, source_repack_names, wip_blockers = _compute_source_wip_breakdown(job)
+	default_cut_wip_wh, default_final_wh = _default_processing_warehouses()
 
 	linked_se = str(job.get("linked_stock_entry") or "").strip()
 	movement_docstatus: int | None = None
@@ -938,20 +1157,38 @@ def get_processing_output_review(processing_job: str) -> dict[str, Any]:
 			except Exception:
 				se_doc = None
 
+	se_in_wh = (
+		_resolve_readonly_warehouses_from_stock_entry(linked_se, role=CUTTING_OUTPUT_ROLE, outgoing=True)
+		if linked_se and movement_docstatus in (0, 1)
+		else {}
+	)
+	se_out_wh = (
+		_resolve_readonly_warehouses_from_stock_entry(linked_se, role="Final", outgoing=False)
+		if linked_se and movement_docstatus in (0, 1)
+		else {}
+	)
+
 	final_batches_map = (
 		_resolve_readonly_batches_from_stock_entry(linked_se, role="Final", outgoing=False)
-		if linked_se
+		if linked_se and movement_docstatus in (0, 1)
 		else {}
 	)
 	wip_batches_from_se = (
 		_resolve_readonly_batches_from_stock_entry(linked_se, role=CUTTING_OUTPUT_ROLE, outgoing=True)
-		if linked_se
+		if linked_se and movement_docstatus in (0, 1)
 		else {}
 	)
 	for inp in inputs_out:
 		se_bns = wip_batches_from_se.get((inp["cut_wip_item"], inp["sales_order_item"])) or []
 		if se_bns:
 			inp["batch_nos"] = se_bns
+		inp["warehouse"] = _pick_warehouse(
+			se_in_wh,
+			inp["cut_wip_item"],
+			inp["sales_order_item"],
+			inp.get("warehouse") or "",
+			default_cut_wip_wh,
+		)
 
 	outputs_out = []
 	for row in job.get("outputs") or []:
@@ -963,7 +1200,13 @@ def get_processing_output_review(processing_job: str) -> dict[str, Any]:
 		outputs_out.append(
 			{
 				"final_item": ic,
-				"warehouse": str(row.get("warehouse") or ""),
+				"warehouse": _pick_warehouse(
+					se_out_wh,
+					ic,
+					soi,
+					str(row.get("warehouse") or ""),
+					default_final_wh,
+				),
 				"batch_nos": list(final_batches_map.get((ic, soi)) or final_batches_map.get((ic, "")) or []),
 				"sales_order": so_info["name"],
 				"sales_order_label": so_info["label"],
@@ -1059,7 +1302,13 @@ def get_processing_output_review(processing_job: str) -> dict[str, Any]:
 
 	if allow_costs:
 		payload["can_view_costs"] = True
-		payload["valuation"] = _compute_read_only_processing_valuation(job, se_doc, movement_docstatus)
+		payload["valuation"] = _compute_read_only_processing_valuation(
+			job,
+			se_doc,
+			movement_docstatus,
+			resolved_inputs=inputs_out,
+			resolved_outputs=outputs_out,
+		)
 		return payload
 
 	return omit_cost_fields(payload)

@@ -248,32 +248,62 @@ test("B1 escapes untrusted labels and hides restricted drawings filenames", () =
 	assert.match(html, /2 restricted drawing/);
 });
 
-test("B2 output review omits valuation completely when can_view_costs is not strictly true", () => {
+test("B2 output review omits valuation completely when can_view_costs is not strictly true and displays resolved warehouses", () => {
 	const { api } = loadProcessingUx();
+	const sampleInputs = [{ cut_wip_item: "GLS-WIP-1", batch_nos: ["B-WIP-1"], warehouse: "Glass Cut WIP - EML", qty: 4, total_area_m2: 3.84, sales_order_label: "SO-1" }];
+	const sampleOutputs = [{ final_item: "GLS-FIN-1", batch_nos: ["B-FIN-1"], warehouse: "Glass Final Goods - EML", qty: 4, area_m2: 3.84, sales_order_label: "SO-1" }];
 	for (const flag of [false, undefined, null, "true", 1]) {
 		const html = api.buildOutputReviewHtml({
 			processing_job: "GF-PROC-1",
 			status: "Processing In Progress",
-			inputs: [],
-			outputs: [],
+			inputs: sampleInputs,
+			outputs: sampleOutputs,
 			operations_summary: { completed_count: 3, required_count: 3, all_completed: true },
 			can_view_costs: flag,
-			valuation: { currency: "TZS", basis: "Posted", consumed_wip_value: 39077.76, processing_cost_value: 20352, finished_goods_value: 59429.76 },
+			valuation: { currency: "TZS", is_provisional: true, basis: "Provisional — Draft Voucher", consumed_wip_value: 33196.24, processing_cost_value: 15264.0, finished_goods_value: 48460.24, finished_goods_unit_rate: 12115.06 },
 		});
-		assert.doesNotMatch(html, /39,077\.76|20,352\.00|59,429\.76|Consumed WIP Value/);
+		assert.match(html, /Glass Cut WIP - EML/);
+		assert.match(html, /Glass Final Goods - EML/);
+		assert.doesNotMatch(html, /33,196\.24|15,264\.00|48,460\.24|12,115\.06|Consumed WIP Value|Rate \/ Piece/);
 	}
+	const provHtml = api.buildOutputReviewHtml({
+		processing_job: "GF-PROC-2027-00001",
+		status: "Processing In Progress",
+		movement_docstatus: 0,
+		inputs: sampleInputs,
+		outputs: sampleOutputs,
+		operations_summary: { completed_count: 3, required_count: 3, all_completed: true },
+		can_view_costs: true,
+		valuation: { currency: "TZS", is_provisional: true, basis: "Provisional — Draft Voucher", consumed_wip_value: 33196.24, processing_cost_value: 15264.0, finished_goods_value: 48460.24, finished_goods_unit_rate: 12115.06 },
+	});
+	assert.match(provHtml, /Glass Cut WIP - EML/);
+	assert.match(provHtml, /Glass Final Goods - EML/);
+	assert.match(provHtml, /Provisional Consumed WIP Value/);
+	assert.match(provHtml, /33,196\.24/);
+	assert.match(provHtml, /15,264\.00/);
+	assert.match(provHtml, /Provisional Finished Goods Total/);
+	assert.match(provHtml, /48,460\.24/);
+	assert.match(provHtml, /Provisional Rate \/ Piece/);
+	assert.match(provHtml, /12,115\.06 \/ Nos/);
+
 	const authHtml = api.buildOutputReviewHtml({
 		processing_job: "GF-PROC-1",
 		status: "Final Stock Posted",
-		inputs: [],
-		outputs: [],
+		movement_docstatus: 1,
+		is_posted: true,
+		inputs: sampleInputs,
+		outputs: sampleOutputs,
 		operations_summary: { completed_count: 3, required_count: 3, all_completed: true },
 		can_view_costs: true,
-		valuation: { currency: "TZS", basis: "Posted Voucher", consumed_wip_value: 39077.76, processing_cost_value: 20352.0, finished_goods_value: 59429.76 },
+		valuation: { currency: "TZS", is_provisional: false, basis: "Posted Voucher", consumed_wip_value: 39077.76, processing_cost_value: 20352.0, finished_goods_value: 59429.76, finished_goods_unit_rate: 14857.44 },
 	});
+	assert.match(authHtml, /Posted Consumed WIP Value/);
 	assert.match(authHtml, /39,077\.76/);
 	assert.match(authHtml, /20,352\.00/);
+	assert.match(authHtml, /Posted Finished Goods Total/);
 	assert.match(authHtml, /59,429\.76/);
+	assert.match(authHtml, /Posted Rate \/ Piece/);
+	assert.match(authHtml, /14,857\.44 \/ Nos/);
 });
 
 test("B2 submit button stays disabled until explicit acknowledgement checkbox is checked", () => {

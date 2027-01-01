@@ -340,3 +340,53 @@ bench --site preprod-eagel-glass.stratos-solutions.tech clear-cache
 bench --site preprod-eagel-glass.stratos-solutions.tech clear-website-cache
 bench restart
 ```
+
+
+---
+
+## 12. UX-1B.2 Targeted UAT Polish (`UAT-02`, `UAT-03`, `UAT-04`)
+
+**Base commit:** `f58b622` (`feat/ux-1b-processing-reports-polish`)  
+**Schema impact:** **0 DocType JSON changes** vs `f58b622` — **no `bench migrate` required** (asset rebuild + cache clear + restart only).
+
+### 12.1 Summary of Fixes
+
+1. **`UAT-02` (P2) — Explicit Stock/GL Acknowledgement Gate on `Review Cutting Output` (R1):**
+   - `glass_factory/glass_factory/cutting_ux.py`: Added `_assert_strict_confirmed(confirmed)` matching R2 (`True`, `int == 1`, or stripped case-insensitive `"1"` / `"true"` / `"yes"`). `submit_reviewed_cutting_stock_movement(..., confirmed=None)` now enforces `_assert_strict_confirmed(confirmed)` unconditionally as its first check — **strictly required, zero server-side bypass**.
+   - `glass_factory/public/js/gf_cutting_ux.js`: Extracted/exported `buildCuttingOutputReviewHtml(rev, { ackChecked })`. Draft-ready state now displays a plain-language **Inventory & Ledger Impact** warning, renders an unchecked touch-friendly confirmation checkbox (`data-gf-rev-ack="1"`), keeps **Submit Cutting Stock Movement** (`data-gf-rev-submit="1"`) disabled until checked (and during in-flight requests), passes `confirmed: 1`, resets acknowledgement on refresh/create/recover/stale conflict, re-enables cleanly on non-stale error, and keeps the view strictly cost-free for non-cost roles.
+2. **`UAT-03` (P2) — Resolved Warehouses & Provisional Valuation on `Review Finished Goods Output` (R2):**
+   - `glass_factory/glass_factory/processing_ux.py`: Added strictly read-only, non-cost warehouse resolution (`_default_processing_warehouses`, `_resolve_readonly_warehouses_from_stock_entry`, `_pick_warehouse`) used by both `get_processing_job_workspace_context` and `get_processing_output_review` (real SE rows on Draft/Submitted → job row → R1 receipt warehouse → `Glass Factory Settings` defaults), safe for non-cost roles without `Stock Entry` DocPerms. Added `_lookup_readonly_cut_wip_rate` (supporting ERPNext v16 SABB-backed receipts via empty-batch `posted_cut_wip_material_rate` and `Bin` fallback) and updated `_compute_read_only_processing_valuation` to return `consumed_wip_value`, `processing_cost_value`, `finished_goods_value`, `finished_goods_unit_rate`, and `total_output_qty` both **before Draft** (`Provisional Estimate`) and **after Draft** (`Provisional — Draft Voucher`), transitioning to `Posted Voucher` after submit. Non-cost callers (`not can_view_costs()`) still receive zero cost/rate/valuation/amount keys (`_find_cost_keys(...) == []`).
+   - `glass_factory/public/js/gf_processing_ux.js`: Valuation Summary now explicitly labels **Provisional** vs **Posted** cards and displays Consumed WIP Value, Capitalized Processing Cost, Finished Goods Total, and Rate / Piece (`<value> / Nos`) strictly when `can_view_costs === true && rev.valuation`.
+3. **`UAT-04` (P3) — Actionable Guidance Instead of Silent No-Op on `Re-optimize`:**
+   - `glass_factory/public/js/gf_cutting_optimization.js`: Added/exported `checkOptimizationPrerequisites` and `runOptimization`. Checks dirty/unsaved state (`Save Required`), empty pieces (`Fetch Glass Pieces`), zero assignable pieces (`No Assignable Glass Pieces`), and missing/incomplete source sheets (`Select Glass Sheets` alert + initial guidance banner inside the source selector dialog). Guards against duplicate in-flight solver submissions and clears cached `frm._gf_selected_sources` after `Clear Plan` without changing `Clear Plan` semantics.
+   - `glass_factory/public/js/gf_cutting_ux.js`: Added explicit fallback `frappe.msgprint` guidance in `executePrimaryAction` for `optimize_cutting` / `resolve_stale_plan` / `retry_optimization` and `fetch_pieces`.
+
+### 12.2 UX-1B.2 Verification Results
+
+| Suite / Check | Result |
+|---|---|
+| Node UI (all 7 `.mjs` suites) | **76/76 PASS** (`533.20 ms`) |
+| Isolated `esbuild` & VM smoke (temp dir deleted) | **PASS** (`266.8 kb`, `VM_SMOKE_OK 273195`) |
+| Python 3.14 isolated pytest (`/tmp/glass_opt1_venv`) | **212 passed, 2 skipped** (`85.55 s`) |
+| Python 3.12 isolated pytest (`/tmp/glass_opt1_venv_py312`) | **212 passed, 2 skipped** (`85.76 s`) |
+| `TestUX1BDBIntegration` (savepoint, `glass-factory-validation.local`) | **9/9 OK** (`53.731 s`) — includes pre- & post-Draft R2 warehouse + provisional valuation checks, operator zero-cost checks, and R1 `confirmed` guard |
+| `TestUX1BGenuineConcurrency` (real 2-connection R1 + R2 races) | **2/2 OK** (`5.726 s`), `UNBALANCED_ACTIVE_GL: ()` |
+| `TestUX1ADBIntegration` (savepoint) | **9/9 OK** (`33.989 s`) — updated to pass `confirmed=1` + negative missing/`0` confirmation checks |
+| `test_glass_reports` | **20/20 OK** (`0.763 s`) |
+| Ruff (`F,E9,B,C4`), JS syntax, JSON validation, `git diff --check` | **All passed** (41/41 JSON valid, `git diff --check` clean) |
+| DocType JSON diff vs `f58b622` | **0** |
+| Protected paths diff vs `dc62287` (all 7 paths) | **0** |
+| `frappe.db.commit(` calls in production code (`cutting_ux.py`, `processing_ux.py`) | **0** (1 docstring mention only) |
+
+### 12.3 Pre-Production Asset-Rebuild Deploy Commands (No Migration Needed)
+
+```bash
+cd /home/frappe/frappe-preprod-bench
+git -C apps/glass_factory merge --ff-only <ux1b2-head-sha>
+bench build --app glass_factory
+chmod 701 apps/glass_factory apps/glass_factory/glass_factory
+chmod -R a+rX apps/glass_factory/glass_factory/public
+bench --site preprod-eagel-glass.stratos-solutions.tech clear-cache
+bench --site preprod-eagel-glass.stratos-solutions.tech clear-website-cache
+bench restart
+```

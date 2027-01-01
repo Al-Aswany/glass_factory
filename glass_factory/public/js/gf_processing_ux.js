@@ -562,12 +562,25 @@
 			</tr>`;
 		}).join("");
 
+		const totalOutQty = (rev.outputs || []).reduce((acc, o) => acc + Number(o.qty || 0), 0);
+		const isProv = showCost && (rev.valuation.is_provisional !== undefined
+			? Boolean(rev.valuation.is_provisional)
+			: (rev.movement_docstatus !== 1 && !rev.is_posted));
+		const stageLabel = isProv ? __("Provisional") : __("Posted");
+		const rawUnitRate = showCost
+			? (rev.valuation.finished_goods_unit_rate !== null && rev.valuation.finished_goods_unit_rate !== undefined
+				? rev.valuation.finished_goods_unit_rate
+				: (rev.valuation.finished_goods_value !== null && rev.valuation.finished_goods_value !== undefined && totalOutQty > 0
+					? Number(rev.valuation.finished_goods_value) / totalOutQty
+					: null))
+			: null;
 		const valHtml = showCost
-			? `<h5 style="margin:12px 0 6px">${__("Valuation Summary")} <span class="text-muted" style="font-weight:400;font-size:12px">(${esc(rev.valuation.basis)})</span></h5>
+			? `<h5 style="margin:12px 0 6px">${__("Valuation Summary")} <span class="text-muted" style="font-weight:400;font-size:12px">(${esc(stageLabel)} · ${esc(rev.valuation.basis)})</span></h5>
 			<dl class="gf-gp-review-dl">
-				<div><dt>${__("Consumed WIP Value")}</dt><dd>${esc(fmtCurrency(rev.valuation.consumed_wip_value, rev.valuation.currency))}</dd></div>
+				<div><dt>${esc(stageLabel)} ${__("Consumed WIP Value")}</dt><dd>${esc(fmtCurrency(rev.valuation.consumed_wip_value, rev.valuation.currency))}</dd></div>
 				<div><dt>${__("Capitalized Processing Cost")}</dt><dd>${esc(fmtCurrency(rev.valuation.processing_cost_value, rev.valuation.currency))}</dd></div>
-				<div><dt>${__("Finished Goods Value")}</dt><dd>${esc(fmtCurrency(rev.valuation.finished_goods_value, rev.valuation.currency))}</dd></div>
+				<div><dt>${esc(stageLabel)} ${__("Finished Goods Total")}</dt><dd>${esc(fmtCurrency(rev.valuation.finished_goods_value, rev.valuation.currency))}</dd></div>
+				<div><dt>${esc(stageLabel)} ${__("Rate / Piece")}</dt><dd>${rawUnitRate !== null && rawUnitRate !== undefined ? `${esc(fmtCurrency(rawUnitRate, rev.valuation.currency))} / Nos` : "—"}</dd></div>
 			</dl>`
 			: "";
 

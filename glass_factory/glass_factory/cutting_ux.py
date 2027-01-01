@@ -2307,15 +2307,40 @@ def get_cutting_output_review(cutting_job_name: str) -> dict[str, Any]:
 	return omit_cost_fields(payload)
 
 
+_CONFIRMED_TRUE_STRINGS = frozenset({"1", "true", "yes"})
+
+
+def _assert_strict_confirmed(confirmed: Any) -> None:
+	"""Strictly require explicit acknowledgement of inventory and GL impact."""
+	if confirmed is True:
+		return
+	if isinstance(confirmed, bool):
+		frappe.throw(
+			_("Explicit acknowledgement of inventory and GL impact is required before submitting."),
+			frappe.ValidationError,
+		)
+	if isinstance(confirmed, int) and confirmed == 1:
+		return
+	if isinstance(confirmed, str) and confirmed.strip().lower() in _CONFIRMED_TRUE_STRINGS:
+		return
+	frappe.throw(
+		_("Explicit acknowledgement of inventory and GL impact is required before submitting."),
+		frappe.ValidationError,
+	)
+
+
 @frappe.whitelist()
 def submit_reviewed_cutting_stock_movement(
 	cutting_job_name: str,
 	stock_entry_name: str,
 	expected_job_modified: str,
 	expected_stock_entry_modified: str,
+	confirmed: Any = None,
 ) -> dict[str, Any]:
 	"""Explicitly submit an already-created, reviewed draft cutting Stock Entry.
 
+	``confirmed`` is strictly required (matching Repack #2) with zero server-side bypass:
+	only explicit truthy values (``True``, ``1``, ``"1"``, ``"true"``, ``"yes"``) are accepted.
 	Never auto-creates a draft, never adds flags to legacy endpoints, and rejects
 	stale reviews when either the Cutting Job or the draft Stock Entry changed.
 	Submits directly under the already-held FOR UPDATE row locks inside a named
@@ -2326,6 +2351,8 @@ def submit_reviewed_cutting_stock_movement(
 		check_expected_modified,
 		raise_for_opt_error,
 	)
+
+	_assert_strict_confirmed(confirmed)
 
 	if not stock_entry_name:
 		frappe.throw(_("Create and review a draft cutting stock movement before submitting."))

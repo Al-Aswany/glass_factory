@@ -87,8 +87,82 @@
 		});
 	}
 
-	function openSourceSelector(frm) {
-		if (!ensureSaved(frm, __("selecting sources"))) return;
+	function getAssignablePieceSummary(frm) {
+		const pieces = (frm && frm.doc && Array.isArray(frm.doc.pieces)) ? frm.doc.pieces : [];
+		let assignableRows = 0;
+		let totalAssignableQty = 0;
+		for (const row of pieces) {
+			if (!row) continue;
+			const rawAssigned = row.qty_assigned;
+			const isBlank = rawAssigned === null || rawAssigned === undefined || (typeof rawAssigned === "string" && !rawAssigned.trim());
+			const eff = isBlank ? Number(row.qty_required || 0) : Number(rawAssigned || 0);
+			if (Number.isFinite(eff) && eff > 0) {
+				assignableRows += 1;
+				totalAssignableQty += eff;
+			}
+		}
+		return {
+			totalRows: pieces.length,
+			assignableRows,
+			totalAssignableQty,
+		};
+	}
+
+	function checkOptimizationPrerequisites(frm, { requireSources = false, actionLabel = __("running optimization") } = {}) {
+		if (!ensureSaved(frm, actionLabel)) {
+			return { ok: false, reason: "unsaved" };
+		}
+		const summary = getAssignablePieceSummary(frm);
+		if (summary.totalRows === 0) {
+			frappe.msgprint({
+				title: __("Glass Pieces Required"),
+				indicator: "orange",
+				message: __("No glass pieces are on this Cutting Job. Run Actions → Fetch Glass Pieces and Save before {0}.", [actionLabel]),
+			});
+			return { ok: false, reason: "no_pieces" };
+		}
+		if (summary.totalAssignableQty <= 0) {
+			frappe.msgprint({
+				title: __("No Assignable Glass Pieces"),
+				indicator: "orange",
+				message: __("All piece rows have Qty Assigned = 0. Set Qty Assigned (> 0) or run Actions → Fetch Glass Pieces, then Save before {0}.", [actionLabel]),
+			});
+			return { ok: false, reason: "zero_assigned" };
+		}
+		if (requireSources) {
+			const cachedSources = (
+				frm._gf_selected_sources_job === frm.doc.name &&
+				Array.isArray(frm._gf_selected_sources) &&
+				frm._gf_selected_sources.length > 0
+			)
+				? frm._gf_selected_sources
+				: null;
+			const rawDocRows = Array.isArray(frm.doc.source_sheets) ? frm.doc.source_sheets : [];
+			const docSources = rawDocRows
+				.filter((r) => r && r.item_code && r.warehouse && r.batch_no)
+				.map((r) => ({
+					item_code: r.item_code,
+					warehouse: r.warehouse,
+					batch_no: r.batch_no,
+					source_role: r.source_role,
+					qty_consumed: r.qty_consumed || 1,
+				}));
+			const sources = cachedSources || docSources;
+			if (!sources.length) {
+				const hasIncompleteRows = rawDocRows.some((r) => r && (r.item_code || r.warehouse || r.batch_no));
+				return { ok: false, reason: "no_sources", hasIncompleteRows };
+			}
+			return { ok: true, sources };
+		}
+		return { ok: true };
+	}
+
+	function openSourceSelector(frm, opts = {}) {
+		const check = checkOptimizationPrerequisites(frm, {
+			requireSources: false,
+			actionLabel: __("selecting sources"),
+		});
+		if (!check.ok) return;
 		const dlg = new frappe.ui.Dialog({
 			title: __("Select Eligible Physical Sheets & Remnants"),
 			size: "large",
@@ -133,13 +207,21 @@
 					return;
 				}
 				frm._gf_selected_sources = selected;
+				frm._gf_selected_sources_job = frm.doc.name;
 				frappe.show_alert({
-					message: __("Confirmed {0} source batch(es) for optimization.", [selected.length]),
+					message: __("Confirmed {0} source batch(es). Click Run Optimization / Re-optimize to start.", [selected.length]),
 					indicator: "green",
 				});
 				dlg.hide();
 			},
 		});
+
+		if (dlg.fields_dict && dlg.fields_dict.candidates_html && dlg.fields_dict.candidates_html.$wrapper) {
+			const noticeHtml = opts && opts.notice
+				? `<div class="alert alert-warning" style="margin:8px 0;font-size:12px">${esc(opts.notice)}</div>`
+				: `<div class="text-muted" style="margin:8px 0;font-size:12px">${__("Click Suggest Available Sources to load eligible physical sheets and remnants.")}</div>`;
+			dlg.fields_dict.candidates_html.$wrapper.html(noticeHtml);
+		}
 
 		const loadSuggestions = () => {
 			frappe.call({
@@ -256,32 +338,33 @@
 	}
 
 	function runOptimization(frm) {
-		if (!ensureSaved(frm, __("running optimization"))) return;
-		const sources =
-			frm._gf_selected_sources ||
-			(frm.doc.source_sheets || [])
-				.filter((r) => r.item_code && r.warehouse && r.batch_no)
-				.map((r) => ({
-					item_code: r.item_code,
-					warehouse: r.warehouse,
-					batch_no: r.batch_no,
-					source_role: r.source_role,
-					qty_consumed: r.qty_consumed || 1,
-				}));
-		if (!sources.length) {
-			openSourceSelector(frm);
+		if (frm._gf_opt_submit_in_flight) return;
+		const check = checkOptimizationPrerequisites(frm, {
+			requireSources: true,
+			actionLabel: __("running optimization"),
+		});
+		if (!check.ok) {
+			if (check.reason === "no_sources") {
+				const guidance = check.hasIncompleteRows
+					? __("Incomplete Source Sheet rows detected (warehouse or batch missing). Select Glass Sheets before optimizing: click Suggest Available Sources, select at least one eligible sheet/remnant, click Confirm Selection, then click Re-optimize.")
+					: __("Select Glass Sheets before optimizing: click Suggest Available Sources, select at least one eligible sheet/remnant, click Confirm Selection, then click Re-optimize.");
+				frappe.show_alert({ message: guidance, indicator: "orange" });
+				openSourceSelector(frm, { notice: guidance });
+			}
 			return;
 		}
+		frm._gf_opt_submit_in_flight = true;
 		frappe.call({
 			method: `${API_PREFIX}.run_cutting_optimization`,
 			args: {
 				cutting_job_name: frm.doc.name,
-				selected_sources: JSON.stringify(sources),
+				selected_sources: JSON.stringify(check.sources),
 				expected_modified: frm.doc.modified,
 			},
 			freeze: true,
 			freeze_message: __("Submitting optimization run..."),
 			callback({ message }) {
+				frm._gf_opt_submit_in_flight = false;
 				if (!message || !message.ok) {
 					frappe.msgprint({
 						title: __("Optimization Blocked"),
@@ -297,6 +380,13 @@
 					indicator: "blue",
 				});
 				startPolling(frm, message.run);
+			},
+			error() {
+				frm._gf_opt_submit_in_flight = false;
+				frappe.show_alert({
+					message: __("Could not start optimization. Check selected sources and piece assignments, then try again."),
+					indicator: "red",
+				});
 			},
 		});
 	}
@@ -662,6 +752,8 @@
 								},
 								freeze: true,
 								callback({ message: res }) {
+									frm._gf_selected_sources = null;
+									frm._gf_selected_sources_job = null;
 									const finish = () => {
 										dlg.hide();
 										frappe.show_alert({ message: res.message, indicator: "orange" });
@@ -693,6 +785,8 @@
 							args: { cutting_job_name: frm.doc.name, confirmed: 1, expected_modified: frm.doc.modified },
 							freeze: true,
 							callback({ message: res }) {
+								frm._gf_selected_sources = null;
+								frm._gf_selected_sources_job = null;
 								const finish = () => {
 									frappe.show_alert({ message: res.message, indicator: "orange" });
 								};
@@ -742,6 +836,8 @@
 	}
 
 	window.glass_factory.cutting_optimization = {
+		checkOptimizationPrerequisites,
+		runOptimization,
 		openApplyPreview,
 		openSourceSelector,
 		openClearDialog,

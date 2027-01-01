@@ -1216,17 +1216,35 @@ test("Review Cutting Output dialog omits valuation for non-cost roles, shows pro
 	const opRoot = envOp.dialogs[0].fields_dict.review_html._root;
 	assert.doesNotMatch(opRoot.innerHTML, /Valuation|83258|TZS/);
 	assert.match(opRoot.innerHTML, /0\.000 m² \(Unposted\)/);
+	// UAT-02: clear stock & GL impact disclosure + unchecked checkbox keeps Submit disabled
+	assert.match(opRoot.innerHTML, /Inventory & Ledger Impact/i);
+	assert.match(opRoot.innerHTML, /general ledger \(GL\)/i);
 	assert.ok(opRoot.querySelector("[data-gf-rev-open-se='1']"));
-	assert.ok(opRoot.querySelector("[data-gf-rev-submit='1']"));
+	const opAck = opRoot.querySelector("[data-gf-rev-ack='1']");
+	const opSubmit = opRoot.querySelector("[data-gf-rev-submit='1']");
+	assert.ok(opAck);
+	assert.equal(opAck.checked, false);
+	assert.ok(opSubmit);
+	assert.equal(opSubmit.disabled, true);
 	assert.equal(opRoot.querySelector("[data-gf-rev-create='1']"), null);
 
-	// Stale submit triggers alert & automatic refreshReview
-	opRoot.querySelector("[data-gf-rev-submit='1']").click();
+	// Checking acknowledgement enables Submit; clicking disabled submit does not invoke API
+	opSubmit.click();
+	assert.equal(submitArgs, null, "Unacknowledged submit must not call backend");
+	opAck.checked = true;
+	opAck.dispatch("change");
+	assert.equal(opSubmit.disabled, false);
+
+	// Stale submit passes confirmed=1, triggers alert, automatic refreshReview, and resets checkbox/disabled state
+	opSubmit.click();
+	assert.equal(submitArgs.confirmed, 1);
 	assert.equal(submitArgs.expected_stock_entry_modified, "2026-12-31 11:00:00");
 	assert.equal(reviewCalls, 2);
 	assert.equal(envOp.alerts.some((a) => /changed since your review/i.test(a.message)), true);
+	assert.equal(opRoot.querySelector("[data-gf-rev-ack='1']").checked, false);
+	assert.equal(opRoot.querySelector("[data-gf-rev-submit='1']").disabled, true);
 
-	// Authorized cost view shows provisional valuation clearly + separated Create Draft button
+	// Authorized cost view shows provisional valuation clearly + separated Create Draft button (no ack gate yet)
 	const envCost = createEnv({
 		callImpl: (opts) => {
 			if (opts.method.endsWith(".get_cutting_output_review")) {
@@ -1240,6 +1258,7 @@ test("Review Cutting Output dialog omits valuation for non-cost roles, shows pro
 	assert.match(costRoot.innerHTML, /83258\.01 TZS/);
 	assert.ok(costRoot.querySelector("[data-gf-rev-create='1']"));
 	assert.equal(costRoot.querySelector("[data-gf-rev-submit='1']"), null);
+	assert.equal(costRoot.querySelector("[data-gf-rev-ack='1']"), null);
 });
 
 // ---------------------------------------------------------------------------
@@ -1586,4 +1605,55 @@ test("UX-1A.1 P2: Clear Plan dialog explicitly explains retained Qty Assigned an
 	assert.equal(env.confirms.length, 1);
 	assert.match(env.confirms[0].msg, /Qty Assigned.*retained/i);
 	assert.match(env.confirms[0].msg, /set Qty Assigned to 0/i);
+});
+
+test("UAT-04: Re-optimize gives actionable prerequisite guidance instead of silent no-op and blocks duplicate in-flight calls", () => {
+	let runCalls = 0;
+	const env = createEnv({
+		callImpl: (opts) => {
+			if (opts.method.endsWith(".run_cutting_optimization")) {
+				runCalls += 1;
+				// Intentionally leave callback pending on first run to verify duplicate guard
+			}
+		},
+	});
+
+	// 1. Dirty unsaved grid edit -> Save Required guidance
+	const dirtyFrm = env.makeFrm({ pieces: [{ qty_required: 4, qty_assigned: 4 }], source_sheets: [] });
+	dirtyFrm.is_dirty = () => true;
+	env.opt.runOptimization(dirtyFrm);
+	assert.equal(runCalls, 0);
+	assert.equal(env.msgprints.at(-1).title, "Save Required");
+
+	// 2. Empty pieces -> Fetch Glass Pieces guidance
+	const noPiecesFrm = env.makeFrm({ pieces: [], source_sheets: [] });
+	env.opt.runOptimization(noPiecesFrm);
+	assert.equal(runCalls, 0);
+	assert.equal(env.msgprints.at(-1).title, "Glass Pieces Required");
+	assert.match(env.msgprints.at(-1).message, /Fetch Glass Pieces/);
+
+	// 3. Zeroed qty_assigned = 0 -> No Assignable Glass Pieces guidance
+	const zeroAssignedFrm = env.makeFrm({ pieces: [{ qty_required: 4, qty_assigned: 0 }], source_sheets: [] });
+	env.opt.runOptimization(zeroAssignedFrm);
+	assert.equal(runCalls, 0);
+	assert.equal(env.msgprints.at(-1).title, "No Assignable Glass Pieces");
+	assert.match(env.msgprints.at(-1).message, /Qty Assigned/);
+
+	// 4. Restored qty_assigned = 4 but no source sheets -> explicit Select Glass Sheets alert + dialog notice
+	const noSourcesFrm = env.makeFrm({ pieces: [{ qty_required: 4, qty_assigned: 4 }], source_sheets: [] });
+	env.opt.runOptimization(noSourcesFrm);
+	assert.equal(runCalls, 0);
+	assert.equal(env.alerts.some((a) => /Select Glass Sheets/i.test(a.message)), true);
+	const srcDlg = env.dialogs.at(-1);
+	assert.ok(srcDlg, "Source selector dialog must open with guidance");
+	assert.match(srcDlg.fields_dict.candidates_html._root.innerHTML, /Select Glass Sheets/i);
+
+	// 5. Valid source sheet + duplicate click guard while in flight
+	const readyFrm = env.makeFrm({
+		pieces: [{ qty_required: 4, qty_assigned: 4 }],
+		source_sheets: [{ item_code: "GLS-RAW-1", warehouse: "Raw - Co", batch_no: "B-1", source_role: "Raw Sheet", qty_consumed: 1 }],
+	});
+	env.opt.runOptimization(readyFrm);
+	env.opt.runOptimization(readyFrm);
+	assert.equal(runCalls, 1, "Duplicate click while in-flight must not start a second solver run");
 });

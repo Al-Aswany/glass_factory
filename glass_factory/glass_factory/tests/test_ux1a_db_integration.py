@@ -406,13 +406,20 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		self.assertEqual(rev["projected_stock_scrap_m2"], 3.984)
 		self.assertTrue(rev["can_submit_movement"])
 
+		# Unacknowledged / falsy confirmed MUST be rejected (UAT-02 strict server gate)
+		se1_doc = frappe.get_doc("Stock Entry", se1_name)
+		with self.assertRaises(frappe.ValidationError):
+			submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), str(se1_doc.modified))
+		with self.assertRaises(frappe.ValidationError):
+			submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), str(se1_doc.modified), confirmed=0)
+
 		# Stale draft review MUST be rejected
 		with self.assertRaises(frappe.ValidationError):
-			submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), "2000-01-01 00:00:00")
+			submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), "2000-01-01 00:00:00", confirmed=1)
 
 		# Valid reviewed submission
 		se1_doc = frappe.get_doc("Stock Entry", se1_name)
-		sub_res = submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), str(se1_doc.modified))
+		sub_res = submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), str(se1_doc.modified), confirmed=1)
 		self.assertTrue(sub_res["ok"])
 		cj.reload()
 		self.assertEqual(flt(cj.posted_scrap_area_m2, 3), 3.984)
@@ -493,7 +500,7 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 				cj_p = frappe.get_doc("Cutting Job", cj.name)
 				cj_p.create_repack_stock_entry()
 			with self.assertRaises(frappe.PermissionError):
-				submit_reviewed_cutting_stock_movement(cj.name, "MAT-STE-FAKE", str(cj.modified), str(cj.modified))
+				submit_reviewed_cutting_stock_movement(cj.name, "MAT-STE-FAKE", str(cj.modified), str(cj.modified), confirmed=1)
 		finally:
 			frappe.set_user("Administrator")
 
@@ -545,7 +552,7 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 				with self.assertRaises(frappe.PermissionError):
 					save_cutting_execution_results(cj.name, expected_modified=str(cj.modified), pieces="[]")
 				with self.assertRaises(frappe.PermissionError):
-					submit_reviewed_cutting_stock_movement(cj.name, "MAT-STE-FAKE", str(cj.modified), str(cj.modified))
+					submit_reviewed_cutting_stock_movement(cj.name, "MAT-STE-FAKE", str(cj.modified), str(cj.modified), confirmed=1)
 			finally:
 				frappe.set_user("Administrator")
 
@@ -590,7 +597,7 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		# 3. Submit Repack #1 -> 2 / 2 + batch provenance + SLE + balanced GL + Bin balance
 		cj1.reload()
 		se1_doc = frappe.get_doc("Stock Entry", se1_name)
-		submit_reviewed_cutting_stock_movement(cj1.name, se1_name, str(cj1.modified), str(se1_doc.modified))
+		submit_reviewed_cutting_stock_movement(cj1.name, se1_name, str(cj1.modified), str(se1_doc.modified), confirmed=1)
 		_run_pending_reposts_if_any([se1_name])
 		self.assertEqual(_avail_from_other_job(), (2.0, 2.0))
 		_assert_gl_balanced(self, [se1_name])
@@ -762,7 +769,7 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		cj.reload()
 		cj.submit()
 		with self.assertRaises(frappe.ValidationError):
-			submit_reviewed_cutting_stock_movement(cj.name, "", str(cj.modified), "")
+			submit_reviewed_cutting_stock_movement(cj.name, "", str(cj.modified), "", confirmed=1)
 		cj.reload()
 		self.assertFalse(cj.linked_stock_entry)
 
@@ -770,11 +777,11 @@ class TestUX1ADBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		se1_name = cj.create_repack_stock_entry()["stock_entry"]
 		cj.reload()
 		se1 = frappe.get_doc("Stock Entry", se1_name)
-		r1 = submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), str(se1.modified))
+		r1 = submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), str(se1.modified), confirmed=1)
 		self.assertTrue(r1["ok"])
 		cj.reload()
 		se1.reload()
-		r2 = submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), str(se1.modified))
+		r2 = submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), str(se1.modified), confirmed=1)
 		self.assertTrue(r2["ok"])
 		self.assertTrue(r2.get("already_submitted"))
 

@@ -212,7 +212,7 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		se1_name = r1_res["stock_entry"]
 		cj.reload()
 		se1_doc = frappe.get_doc("Stock Entry", se1_name)
-		submit_reviewed_cutting_stock_movement(cj.name, se1_name, cj.modified, se1_doc.modified)
+		submit_reviewed_cutting_stock_movement(cj.name, se1_name, cj.modified, se1_doc.modified, confirmed=1)
 		cj.reload()
 		se1_doc.reload()
 		return cj, se1_doc, save_res["preview"]
@@ -311,12 +311,25 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 			self.assertEqual(frappe.db.count("Batch"), batch_before)
 			self.assertEqual(_find_cost_keys(rev_op), [])
 			self.assertTrue(rev_op["can_create_draft_movement"])
+			# UAT-03: non-cost operator sees real resolved warehouses before Draft
+			self.assertEqual(rev_op["inputs"][0]["warehouse"], self.wip_wh)
+			self.assertEqual(rev_op["outputs"][0]["warehouse"], self.final_wh)
 
-			# Admin review exposes provisional 3-part valuation
+			# Admin review exposes real warehouses + provisional 3-part valuation + per-piece rate before Draft
 			frappe.set_user("Administrator")
 			rev_admin_pre = get_processing_output_review(pj.name)
+			self.assertEqual(rev_admin_pre["inputs"][0]["warehouse"], self.wip_wh)
+			self.assertEqual(rev_admin_pre["outputs"][0]["warehouse"], self.final_wh)
 			self.assertTrue(rev_admin_pre["can_view_costs"])
-			self.assertTrue(rev_admin_pre["valuation"]["is_provisional"])
+			val_pre = rev_admin_pre["valuation"]
+			self.assertTrue(val_pre["is_provisional"])
+			self.assertGreater(flt(val_pre["consumed_wip_value"]), 0.0)
+			self.assertAlmostEqual(
+				flt(val_pre["consumed_wip_value"]) + flt(val_pre["processing_cost_value"]),
+				flt(val_pre["finished_goods_value"]),
+				places=2,
+			)
+			self.assertGreater(flt(val_pre["finished_goods_unit_rate"]), 0.0)
 
 			# Create draft R2 (retry reuses same draft!)
 			pj.reload()
@@ -324,6 +337,28 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 			d2 = pj.create_repack_stock_entry()
 			self.assertEqual(d1["stock_entry"], d2["stock_entry"])
 			se2_name = d1["stock_entry"]
+
+			# UAT-03: after Draft (before Submit), both operator and Admin see real warehouses;
+			# operator remains strictly cost-redacted; Admin sees provisional draft valuation matching SE
+			frappe.set_user(proc_user)
+			rev_op_draft = get_processing_output_review(pj.name)
+			self.assertEqual(rev_op_draft["inputs"][0]["warehouse"], self.wip_wh)
+			self.assertEqual(rev_op_draft["outputs"][0]["warehouse"], self.final_wh)
+			self.assertEqual(_find_cost_keys(rev_op_draft), [])
+
+			frappe.set_user("Administrator")
+			rev_admin_draft = get_processing_output_review(pj.name)
+			self.assertEqual(rev_admin_draft["inputs"][0]["warehouse"], self.wip_wh)
+			self.assertEqual(rev_admin_draft["outputs"][0]["warehouse"], self.final_wh)
+			val_draft = rev_admin_draft["valuation"]
+			self.assertTrue(val_draft["is_provisional"])
+			self.assertGreater(flt(val_draft["consumed_wip_value"]), 0.0)
+			self.assertAlmostEqual(
+				flt(val_draft["consumed_wip_value"]) + flt(val_draft["processing_cost_value"]),
+				flt(val_draft["finished_goods_value"]),
+				places=2,
+			)
+			self.assertGreater(flt(val_draft["finished_goods_unit_rate"]), 0.0)
 
 			# Submit reviewed R2 with explicit acknowledgement
 			pj.reload()
@@ -767,7 +802,7 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		se1_cut = cj_u.create_repack_stock_entry()["stock_entry"]
 		cj_u.reload()
 		se1_cut_mod = frappe.db.get_value("Stock Entry", se1_cut, "modified")
-		res1_cut = submit_reviewed_cutting_stock_movement(cj_u.name, se1_cut, str(cj_u.modified), str(se1_cut_mod))
+		res1_cut = submit_reviewed_cutting_stock_movement(cj_u.name, se1_cut, str(cj_u.modified), str(se1_cut_mod), confirmed=1)
 		self.assertTrue(res1_cut["ok"])
 		self.assertEqual(_find_cost_keys(res1_cut), [])
 		frappe.set_user("Administrator")
@@ -812,7 +847,7 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		se1_stk = cj_su.create_repack_stock_entry()["stock_entry"]
 		cj_su.reload()
 		se1_stk_mod = frappe.db.get_value("Stock Entry", se1_stk, "modified")
-		res1_stk = submit_reviewed_cutting_stock_movement(cj_su.name, se1_stk, str(cj_su.modified), str(se1_stk_mod))
+		res1_stk = submit_reviewed_cutting_stock_movement(cj_su.name, se1_stk, str(cj_su.modified), str(se1_stk_mod), confirmed=1)
 		self.assertTrue(res1_stk["ok"])
 		self.assertEqual(_find_cost_keys(res1_stk), [])
 		frappe.set_user("Administrator")
@@ -860,7 +895,7 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		se1_mgr = cj_m.create_repack_stock_entry()["stock_entry"]
 		cj_m.reload()
 		se1_mgr_mod = frappe.db.get_value("Stock Entry", se1_mgr, "modified")
-		self.assertTrue(submit_reviewed_cutting_stock_movement(cj_m.name, se1_mgr, str(cj_m.modified), str(se1_mgr_mod))["ok"])
+		self.assertTrue(submit_reviewed_cutting_stock_movement(cj_m.name, se1_mgr, str(cj_m.modified), str(se1_mgr_mod), confirmed=1)["ok"])
 		cj_m.reload()
 		pj_m = frappe.get_doc("Glass Processing Job", cj_m.start_processing()["processing_job"])
 		pj_m.submit()
@@ -871,6 +906,10 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		rev_mgr = get_processing_output_review(pj_m.name)
 		self.assertTrue(rev_mgr["can_view_costs"])
 		self.assertIn("valuation", rev_mgr)
+		self.assertEqual(rev_mgr["inputs"][0]["warehouse"], self.wip_wh)
+		self.assertEqual(rev_mgr["outputs"][0]["warehouse"], self.final_wh)
+		self.assertGreater(flt(rev_mgr["valuation"]["consumed_wip_value"]), 0.0)
+		self.assertGreater(flt(rev_mgr["valuation"]["finished_goods_value"]), 0.0)
 		se2_mgr = pj_m.create_repack_stock_entry()["stock_entry"]
 		pj_m.reload()
 		se2_mgr_mod = frappe.db.get_value("Stock Entry", se2_mgr, "modified")
@@ -895,7 +934,7 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		for denied_key in ("planner", "sales", "accounts", "general", "other_co"):
 			frappe.set_user(users[denied_key])
 			with self.assertRaises(frappe.PermissionError, msg=f"{denied_key} must be denied R1 submit"):
-				submit_reviewed_cutting_stock_movement(cj_neg.name, se1_neg, str(cj_neg.modified), str(se1_neg_mod))
+				submit_reviewed_cutting_stock_movement(cj_neg.name, se1_neg, str(cj_neg.modified), str(se1_neg_mod), confirmed=1)
 			with self.assertRaises(frappe.PermissionError, msg=f"{denied_key} must be denied R2 submit"):
 				submit_reviewed_processing_stock_movement(pj_stk.name, se2_stk, 1, str(pj_stk.modified), str(se2_stk_mod))
 		frappe.set_user("Administrator")
@@ -914,9 +953,16 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		cj.reload()
 		se1_mod = str(frappe.db.get_value("Stock Entry", se1_name, "modified"))
 
+		# UAT-02: missing/false confirmation MUST fail closed with zero state change
+		with self.assertRaises(frappe.ValidationError):
+			submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), se1_mod)
+		with self.assertRaises(frappe.ValidationError):
+			submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), se1_mod, confirmed=0)
+		self.assertEqual(cint(frappe.db.get_value("Stock Entry", se1_name, "docstatus")), 0)
+
 		with patch("glass_factory.glass_factory.cutting_ux.mark_posted_after_submit", side_effect=RuntimeError("boom-r1")):
 			with self.assertRaises(RuntimeError):
-				submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), se1_mod)
+				submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), se1_mod, confirmed=1)
 		self.assertEqual(cint(frappe.db.get_value("Stock Entry", se1_name, "docstatus")), 0)
 		self.assertEqual(frappe.db.count("Stock Ledger Entry", {"voucher_no": se1_name}), 0)
 		self.assertEqual(frappe.db.count("GL Entry", {"voucher_no": se1_name}), 0)
@@ -927,7 +973,7 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		# issue a top-level rollback wiping the outer savepoint.
 		frappe.db.transaction_writes = max(getattr(frappe.db, "transaction_writes", 0), 1)
 		# Clean retry succeeds
-		self.assertTrue(submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), se1_mod)["ok"])
+		self.assertTrue(submit_reviewed_cutting_stock_movement(cj.name, se1_name, str(cj.modified), se1_mod, confirmed=1)["ok"])
 		cj.reload()
 		self.assertEqual(cint(frappe.db.get_value("Stock Entry", se1_name, "docstatus")), 1)
 
@@ -970,7 +1016,7 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		se1_a = cj.create_repack_stock_entry()["stock_entry"]
 		cj.reload()
 		se1_a_mod = str(frappe.db.get_value("Stock Entry", se1_a, "modified"))
-		submit_reviewed_cutting_stock_movement(cj.name, se1_a, str(cj.modified), se1_a_mod)
+		submit_reviewed_cutting_stock_movement(cj.name, se1_a, str(cj.modified), se1_a_mod, confirmed=1)
 		cj.reload()
 
 		# Cancel R1 -> recover -> create & submit replacement R1
@@ -983,7 +1029,7 @@ class TestUX1BDBIntegration(_OPT253FixtureMixin, unittest.TestCase):
 		self.assertNotEqual(se1_a, se1_b)
 		cj.reload()
 		se1_b_mod = str(frappe.db.get_value("Stock Entry", se1_b, "modified"))
-		submit_reviewed_cutting_stock_movement(cj.name, se1_b, str(cj.modified), se1_b_mod)
+		submit_reviewed_cutting_stock_movement(cj.name, se1_b, str(cj.modified), se1_b_mod, confirmed=1)
 		cj.reload()
 		self.assertEqual(cint(frappe.db.get_value("Stock Entry", se1_b, "docstatus")), 1)
 		self.assertEqual(
@@ -1081,7 +1127,7 @@ class TestUX1BGenuineConcurrency(unittest.TestCase):
 			created["se1"] = se1_name
 			cj.reload()
 			se1 = frappe.get_doc("Stock Entry", se1_name)
-			submit_reviewed_cutting_stock_movement(cj.name, se1_name, cj.modified, se1.modified)
+			submit_reviewed_cutting_stock_movement(cj.name, se1_name, cj.modified, se1.modified, confirmed=1)
 			cj.reload()
 			pj = frappe.get_doc("Glass Processing Job", cj.start_processing()["processing_job"])
 			created["pj"] = pj.name
@@ -1224,7 +1270,7 @@ class TestUX1BGenuineConcurrency(unittest.TestCase):
 				frappe.set_user("Administrator")
 				try:
 					barrier.wait(timeout=15)
-					res = submit_reviewed_cutting_stock_movement(cj.name, se1_name, cj_mod, se1_mod)
+					res = submit_reviewed_cutting_stock_movement(cj.name, se1_name, cj_mod, se1_mod, confirmed=1)
 					frappe.db.commit()  # nosemgrep — commit winning connection
 					with lock:
 						outcomes.append(("ok", res.get("stock_entry") or ""))

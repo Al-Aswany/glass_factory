@@ -226,3 +226,77 @@ def test_omit_cost_fields_strips_nested_processing_valuation_keys(monkeypatch):
 	assert "can_view_costs" not in cleaned
 	assert "valuation" not in cleaned
 	assert cleaned["nested"] == [{"qty": 4}]
+
+
+def test_r1_strict_confirmed_accepts_only_explicit_truthy_values(monkeypatch):
+	fake_frappe = _install_fake_frappe(monkeypatch)
+	cux = _reload(monkeypatch, "glass_factory.glass_factory.cutting_ux")
+	for ok_val in (True, 1, "1", "true", "TRUE", "yes", " Yes "):
+		cux._assert_strict_confirmed(ok_val)
+	for bad_val in (False, 0, None, "", "0", "false", "no", 2, [], {}):
+		with pytest.raises(fake_frappe.ValidationError):
+			cux._assert_strict_confirmed(bad_val)
+	with pytest.raises(fake_frappe.ValidationError):
+		cux.submit_reviewed_cutting_stock_movement("GF-CUT-1", "MAT-STE-1", "2026-12-31 12:00:00", "2026-12-31 12:00:00")
+
+
+def test_r2_pick_warehouse_and_provisional_valuation_before_and_after_draft(monkeypatch):
+	fake_frappe = _install_fake_frappe(monkeypatch)
+	fake_frappe.get_single = lambda *a, **kw: fake_frappe._dict(capitalize_processing_costs=1)
+	fake_frappe.db.exists = lambda dt, dn=None: dt == "DocType" and dn == "Glass Factory Settings"
+	fake_frappe.db.get_value = lambda dt, dn, fields=None, as_dict=False: (
+		fake_frappe._dict(cut_wip_warehouse="Glass Cut WIP - EML", final_goods_warehouse="Glass Final Goods - EML")
+		if dt == "Glass Factory Settings"
+		else None
+	)
+	pux = _reload(monkeypatch, "glass_factory.glass_factory.processing_ux")
+	assert pux._pick_warehouse({("GLS-WIP", "SOI-1"): "Glass Cut WIP - EML"}, "GLS-WIP", "SOI-1", "Fallback") == "Glass Cut WIP - EML"
+	assert pux._pick_warehouse({}, "GLS-WIP", "SOI-1", "", "Glass Cut WIP - EML") == "Glass Cut WIP - EML"
+
+	job = fake_frappe._dict(
+		name="GF-PROC-2027-00001",
+		company="Eagle",
+		cutting_job="GF-CUT-2027-00001",
+		inputs=[fake_frappe._dict(cut_wip_item="GLS-WIP-1", sales_order_item="SOI-1", warehouse="", qty=4.0)],
+		outputs=[fake_frappe._dict(final_item="GLS-FIN-1", sales_order_item="SOI-1", warehouse="", qty=4.0)],
+		operations=[],
+	)
+	monkeypatch.setattr(pux, "_lookup_readonly_cut_wip_rate", lambda *_a, **_kw: 8299.06)
+	monkeypatch.setattr(pux, "compute_processing_job_internal_cost", lambda *_a, **_kw: 15264.0)
+	monkeypatch.setattr(pux, "compute_processing_job_line_costs", lambda *_a, **_kw: {"SOI-1": 15264.0})
+
+	# Before Draft
+	pre = pux._compute_read_only_processing_valuation(
+		job,
+		None,
+		None,
+		resolved_inputs=[{"cut_wip_item": "GLS-WIP-1", "sales_order_item": "SOI-1", "warehouse": "Glass Cut WIP - EML", "qty": 4.0, "batch_nos": ["B-WIP"]}],
+		resolved_outputs=[{"final_item": "GLS-FIN-1", "sales_order_item": "SOI-1", "warehouse": "Glass Final Goods - EML", "qty": 4.0}],
+	)
+	assert pre["is_provisional"] is True
+	assert pre["basis"] == "Provisional Estimate"
+	assert pre["consumed_wip_value"] == 33196.24
+	assert pre["processing_cost_value"] == 15264.0
+	assert pre["finished_goods_value"] == 48460.24
+	assert pre["finished_goods_unit_rate"] == 12115.06
+
+	# After Draft (before Submit)
+	draft_se = fake_frappe._dict(
+		total_outgoing_value=33196.24,
+		additional_costs=[fake_frappe._dict(amount=15264.0)],
+		items=[
+			fake_frappe._dict(item_code="GLS-WIP-1", s_warehouse="Glass Cut WIP - EML", t_warehouse="", qty=4.0, basic_rate=8299.06, basic_amount=33196.24),
+			fake_frappe._dict(item_code="GLS-FIN-1", s_warehouse="", t_warehouse="Glass Final Goods - EML", qty=4.0, basic_amount=33196.24, additional_cost=15264.0, amount=48460.24),
+		],
+	)
+	draft_val = pux._compute_read_only_processing_valuation(job, draft_se, 0)
+	assert draft_val["is_provisional"] is True
+	assert draft_val["basis"] == "Provisional — Draft Voucher"
+	assert draft_val["consumed_wip_value"] == 33196.24
+	assert draft_val["finished_goods_value"] == 48460.24
+	assert draft_val["finished_goods_unit_rate"] == 12115.06
+
+	# After Submit
+	posted_val = pux._compute_read_only_processing_valuation(job, draft_se, 1)
+	assert posted_val["is_provisional"] is False
+	assert posted_val["basis"] == "Posted Voucher"

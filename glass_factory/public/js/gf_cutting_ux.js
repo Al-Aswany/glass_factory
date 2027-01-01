@@ -134,6 +134,21 @@
 			.gf-ux-review-box {
 				border: 1px solid #93c5fd; background: #eff6ff; border-radius: 6px; padding: 10px 12px; margin-top: 10px;
 			}
+			.gf-ux-gl-warning {
+				border: 1px solid #f5d08a; background: #fff4db; color: #774a00;
+				border-radius: 8px; padding: 10px 12px; margin-top: 12px; font-size: 12px; line-height: 1.45;
+			}
+			.gf-ux-ack {
+				display: flex; gap: 10px; align-items: flex-start; padding: 12px; margin-top: 10px;
+				min-height: 44px; background: #eff6ff; border: 1px solid #93c5fd; border-radius: 8px;
+				cursor: pointer; font-size: 13px; color: #0f172a;
+			}
+			.gf-ux-ack input[type="checkbox"] {
+				width: 22px; height: 22px; flex: 0 0 22px; margin-top: 1px; cursor: pointer;
+			}
+			.gf-ux-ack input[type="checkbox"]:focus-visible {
+				outline: 3px solid #2563eb; outline-offset: 2px;
+			}
 			.gf-ux-so-hint {
 				border: 1px solid #bfdbfe; background: #eff6ff; border-radius: 6px;
 				padding: 8px 12px; margin: 6px 0 10px; font-size: 12px; color: #1e3a8a;
@@ -671,6 +686,12 @@
 		if (actionKey === "fetch_pieces") {
 			if (typeof window.gf_fetch_cutting_job_pieces === "function") {
 				window.gf_fetch_cutting_job_pieces(frm);
+			} else {
+				frappe.msgprint({
+					title: __("Fetch Glass Pieces"),
+					indicator: "orange",
+					message: __("Use Actions → Fetch Glass Pieces on the Cutting Job form to load order pieces."),
+				});
 			}
 			return;
 		}
@@ -681,6 +702,12 @@
 		if (actionKey === "optimize_cutting" || actionKey === "resolve_stale_plan" || actionKey === "retry_optimization") {
 			if (window.glass_factory.cutting_optimization && window.glass_factory.cutting_optimization.openSourceSelector) {
 				window.glass_factory.cutting_optimization.openSourceSelector(frm);
+			} else {
+				frappe.msgprint({
+					title: __("Optimization Unavailable"),
+					indicator: "orange",
+					message: __("Reload the Cutting Job form or use the Optimization menu to select glass sheets and re-optimize."),
+				});
 			}
 			return;
 		}
@@ -1832,6 +1859,76 @@
 	// Review Cutting Output Dialog (Read-Only Preview before Explicit Submit)
 	// -----------------------------------------------------------------------
 
+	function buildCuttingOutputReviewHtml(rev, { ackChecked = false } = {}) {
+		const showCost = rev.can_view_costs === true && Boolean(rev.valuation_summary);
+		const sheetRows = (rev.consumed_sheets || []).map((s) => {
+			const vCell = showCost
+				? `<td>${s.valuation && s.valuation.rate !== null && s.valuation.rate !== undefined ? `${fmtNum(s.valuation.rate, 2)} ${esc(s.valuation.currency || "")} <div class="text-muted" style="font-size:10px">${esc(s.valuation.basis || "")}</div>` : esc((s.valuation && s.valuation.basis) || "—")}</td>`
+				: "";
+			return `<tr><td>${esc(s.item_code)}</td><td>${esc(s.batch_no || "—")}</td><td>${esc(s.warehouse || "—")}</td><td>${fmtNum(s.qty)}</td><td>${fmtNum(s.area_m2, 6)}</td>${vCell}</tr>`;
+		}).join("");
+		const goodRows = (rev.good_pieces || []).map((p) =>
+			`<tr><td>${esc(p.cut_wip_item)}</td><td>${esc(p.warehouse || "—")}</td><td>${fmtNum(p.qty)}</td><td>${fmtNum(p.area_m2, 6)}</td></tr>`
+		).join("");
+		const remRows = (rev.recovered_offcuts || []).map((r) =>
+			`<tr><td>${esc(r.source_sheet_ref)}</td><td>${fmtNum(r.length_mm)} × ${fmtNum(r.width_mm)}</td><td>${esc(r.warehouse || "—")}</td><td>${fmtNum(r.qty)}</td><td>${fmtNum(r.area_m2, 6)}</td></tr>`
+		).join("");
+
+		const valBanner = showCost
+			? `<div class="gf-ux-stat" style="grid-column:1/-1"><div class="gf-ux-stat-label">${__("Valuation Summary")} (${esc(rev.valuation_summary.basis || "")})</div><div class="gf-ux-stat-val">${rev.valuation_summary.total_input_value !== null && rev.valuation_summary.total_input_value !== undefined ? `${fmtNum(rev.valuation_summary.total_input_value, 2)} ${esc(rev.valuation_summary.currency || "")}` : __("Unavailable")}</div></div>`
+			: "";
+
+		const handoff = rev.handoff_message
+			? `<div class="alert alert-warning" style="font-size:12px;margin:8px 0">${esc(rev.handoff_message)}</div>`
+			: "";
+
+		const ackSection = rev.can_submit_movement
+			? `<div class="gf-ux-gl-warning" role="note">
+				<strong>${__("Inventory & Ledger Impact")}:</strong>
+				${__("Submitting this draft permanently consumes the listed raw sheets / remnants, posts Cut WIP, recovered off-cut, and scrap stock receipts, and records inventory and general ledger (GL) entries.")}
+			</div>
+			<label class="gf-ux-ack">
+				<input type="checkbox" data-gf-rev-ack="1"${ackChecked ? " checked" : ""}>
+				<span>${__("I have reviewed the consumed sheets, good pieces, recovered off-cuts, scrap, and warehouses, and acknowledge that submitting permanently posts inventory and GL entries.")}</span>
+			</label>`
+			: "";
+
+		return `
+			<div class="gf-ux-dlg-wrap">
+				${handoff}
+				<div class="gf-ux-grid">
+					<div class="gf-ux-stat"><div class="gf-ux-stat-label">${__("Measured Waste")}</div><div class="gf-ux-stat-val">${fmtNum(rev.measured_waste_area_m2, 6)} m²</div></div>
+					<div class="gf-ux-stat"><div class="gf-ux-stat-label">${__("Projected Stock Scrap")}</div><div class="gf-ux-stat-val">${fmtNum(rev.projected_stock_scrap_m2, 3)} m²</div></div>
+					<div class="gf-ux-stat"><div class="gf-ux-stat-label">${__("Posted Scrap")}</div><div class="gf-ux-stat-val">${rev.is_posted ? `${fmtNum(rev.posted_scrap_area_m2, 3)} m²` : `0.000 m² (${__("Unposted")})`}</div></div>
+					<div class="gf-ux-stat"><div class="gf-ux-stat-label">${__("Remaining Order Demand")}</div><div class="gf-ux-stat-val">${fmtNum(rev.remaining_order_demand_qty)} pcs</div></div>
+					${valBanner}
+				</div>
+				<h5 style="margin:12px 0 4px">${__("Consumed Sheets")}</h5>
+				<table class="table table-bordered table-condensed" style="font-size:12px">
+					<thead><tr><th>${__("Item")}</th><th>${__("Batch")}</th><th>${__("Warehouse")}</th><th>${__("Qty")}</th><th>${__("Area (m²)")}</th>${showCost ? `<th>${__("Valuation")}</th>` : ""}</tr></thead>
+					<tbody>${sheetRows || `<tr><td colspan="${showCost ? 6 : 5}" class="text-muted">—</td></tr>`}</tbody>
+				</table>
+				<h5 style="margin:10px 0 4px">${__("Good Pieces Output")}</h5>
+				<table class="table table-bordered table-condensed" style="font-size:12px">
+					<thead><tr><th>${__("Cut WIP Item")}</th><th>${__("Warehouse")}</th><th>${__("Qty")}</th><th>${__("Area (m²)")}</th></tr></thead>
+					<tbody>${goodRows || `<tr><td colspan="4" class="text-muted">${__("0 good pieces")}</td></tr>`}</tbody>
+				</table>
+				<h5 style="margin:10px 0 4px">${__("Recovered Off-Cuts")}</h5>
+				<table class="table table-bordered table-condensed" style="font-size:12px">
+					<thead><tr><th>${__("Source")}</th><th>${__("Dimensions (mm)")}</th><th>${__("Warehouse")}</th><th>${__("Qty")}</th><th>${__("Area (m²)")}</th></tr></thead>
+					<tbody>${remRows || `<tr><td colspan="5" class="text-muted">${__("0 reusable off-cuts")}</td></tr>`}</tbody>
+				</table>
+				${ackSection}
+				<div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:12px">
+					${rev.can_open_stock_entry && rev.linked_stock_entry ? `<button type="button" class="btn btn-default gf-ux-btn" data-gf-rev-open-se="1">${__("Open Stock Entry")}</button>` : ""}
+					${rev.can_recover_cancelled_movement ? `<button type="button" class="btn btn-warning gf-ux-btn" data-gf-rev-recover="1">${__("Recover Cancelled Movement")}</button>` : ""}
+					${rev.can_create_draft_movement ? `<button type="button" class="btn btn-primary gf-ux-btn" data-gf-rev-create="1">${__("Create Draft Cutting Output Movement")}</button>` : ""}
+					${rev.can_submit_movement ? `<button type="button" class="btn btn-primary gf-ux-btn" data-gf-rev-submit="1"${ackChecked ? "" : " disabled"}>${__("Submit Cutting Stock Movement")}</button>` : ""}
+				</div>
+			</div>
+		`;
+	}
+
 	function openCuttingOutputReviewDialog(frm) {
 		if (!frm || !frm.doc || !frm.doc.name) return null;
 		injectStyles();
@@ -1841,68 +1938,22 @@
 		let dlg = null;
 		let currentReview = null;
 		let inFlight = false;
+		let ackChecked = false;
 
 		function renderReviewContent(rev) {
 			currentReview = rev;
 			const root = dlg.fields_dict.review_html.$wrapper;
-			const showCost = Boolean(rev.can_view_costs && rev.valuation_summary);
-			const sheetRows = (rev.consumed_sheets || []).map((s) => {
-				const vCell = showCost
-					? `<td>${s.valuation && s.valuation.rate !== null && s.valuation.rate !== undefined ? `${fmtNum(s.valuation.rate, 2)} ${esc(s.valuation.currency || "")} <div class="text-muted" style="font-size:10px">${esc(s.valuation.basis || "")}</div>` : esc((s.valuation && s.valuation.basis) || "—")}</td>`
-					: "";
-				return `<tr><td>${esc(s.item_code)}</td><td>${esc(s.batch_no || "—")}</td><td>${esc(s.warehouse || "—")}</td><td>${fmtNum(s.qty)}</td><td>${fmtNum(s.area_m2, 6)}</td>${vCell}</tr>`;
-			}).join("");
-			const goodRows = (rev.good_pieces || []).map((p) =>
-				`<tr><td>${esc(p.cut_wip_item)}</td><td>${esc(p.warehouse || "—")}</td><td>${fmtNum(p.qty)}</td><td>${fmtNum(p.area_m2, 6)}</td></tr>`
-			).join("");
-			const remRows = (rev.recovered_offcuts || []).map((r) =>
-				`<tr><td>${esc(r.source_sheet_ref)}</td><td>${fmtNum(r.length_mm)} × ${fmtNum(r.width_mm)}</td><td>${esc(r.warehouse || "—")}</td><td>${fmtNum(r.qty)}</td><td>${fmtNum(r.area_m2, 6)}</td></tr>`
-			).join("");
-
-			const valBanner = showCost
-				? `<div class="gf-ux-stat" style="grid-column:1/-1"><div class="gf-ux-stat-label">${__("Valuation Summary")} (${esc(rev.valuation_summary.basis || "")})</div><div class="gf-ux-stat-val">${rev.valuation_summary.total_input_value !== null && rev.valuation_summary.total_input_value !== undefined ? `${fmtNum(rev.valuation_summary.total_input_value, 2)} ${esc(rev.valuation_summary.currency || "")}` : __("Unavailable")}</div></div>`
-				: "";
-
-			const handoff = rev.handoff_message
-				? `<div class="alert alert-warning" style="font-size:12px;margin:8px 0">${esc(rev.handoff_message)}</div>`
-				: "";
-
-			const html = `
-				<div class="gf-ux-dlg-wrap">
-					${handoff}
-					<div class="gf-ux-grid">
-						<div class="gf-ux-stat"><div class="gf-ux-stat-label">${__("Measured Waste")}</div><div class="gf-ux-stat-val">${fmtNum(rev.measured_waste_area_m2, 6)} m²</div></div>
-						<div class="gf-ux-stat"><div class="gf-ux-stat-label">${__("Projected Stock Scrap")}</div><div class="gf-ux-stat-val">${fmtNum(rev.projected_stock_scrap_m2, 3)} m²</div></div>
-						<div class="gf-ux-stat"><div class="gf-ux-stat-label">${__("Posted Scrap")}</div><div class="gf-ux-stat-val">${rev.is_posted ? `${fmtNum(rev.posted_scrap_area_m2, 3)} m²` : `0.000 m² (${__("Unposted")})`}</div></div>
-						<div class="gf-ux-stat"><div class="gf-ux-stat-label">${__("Remaining Order Demand")}</div><div class="gf-ux-stat-val">${fmtNum(rev.remaining_order_demand_qty)} pcs</div></div>
-						${valBanner}
-					</div>
-					<h5 style="margin:12px 0 4px">${__("Consumed Sheets")}</h5>
-					<table class="table table-bordered table-condensed" style="font-size:12px">
-						<thead><tr><th>${__("Item")}</th><th>${__("Batch")}</th><th>${__("Warehouse")}</th><th>${__("Qty")}</th><th>${__("Area (m²)")}</th>${showCost ? `<th>${__("Valuation")}</th>` : ""}</tr></thead>
-						<tbody>${sheetRows || `<tr><td colspan="${showCost ? 6 : 5}" class="text-muted">—</td></tr>`}</tbody>
-					</table>
-					<h5 style="margin:10px 0 4px">${__("Good Pieces Output")}</h5>
-					<table class="table table-bordered table-condensed" style="font-size:12px">
-						<thead><tr><th>${__("Cut WIP Item")}</th><th>${__("Warehouse")}</th><th>${__("Qty")}</th><th>${__("Area (m²)")}</th></tr></thead>
-						<tbody>${goodRows || `<tr><td colspan="4" class="text-muted">${__("0 good pieces")}</td></tr>`}</tbody>
-					</table>
-					<h5 style="margin:10px 0 4px">${__("Recovered Off-Cuts")}</h5>
-					<table class="table table-bordered table-condensed" style="font-size:12px">
-						<thead><tr><th>${__("Source")}</th><th>${__("Dimensions (mm)")}</th><th>${__("Warehouse")}</th><th>${__("Qty")}</th><th>${__("Area (m²)")}</th></tr></thead>
-						<tbody>${remRows || `<tr><td colspan="5" class="text-muted">${__("0 reusable off-cuts")}</td></tr>`}</tbody>
-					</table>
-					<div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:12px">
-						${rev.can_open_stock_entry && rev.linked_stock_entry ? `<button type="button" class="btn btn-default gf-ux-btn" data-gf-rev-open-se="1">${__("Open Stock Entry")}</button>` : ""}
-						${rev.can_recover_cancelled_movement ? `<button type="button" class="btn btn-warning gf-ux-btn" data-gf-rev-recover="1">${__("Recover Cancelled Movement")}</button>` : ""}
-						${rev.can_create_draft_movement ? `<button type="button" class="btn btn-primary gf-ux-btn" data-gf-rev-create="1">${__("Create Draft Cutting Output Movement")}</button>` : ""}
-						${rev.can_submit_movement ? `<button type="button" class="btn btn-primary gf-ux-btn" data-gf-rev-submit="1">${__("Submit Cutting Stock Movement")}</button>` : ""}
-					</div>
-				</div>
-			`;
-			root.html(html);
+			root.html(buildCuttingOutputReviewHtml(rev, { ackChecked }));
 			const el = root[0] || root;
 			if (!el || typeof el.querySelector !== "function") return;
+			const ackEl = el.querySelector("[data-gf-rev-ack='1']");
+			const submitBtn = el.querySelector("[data-gf-rev-submit='1']");
+			if (ackEl) {
+				ackEl.addEventListener("change", () => {
+					ackChecked = Boolean(ackEl.checked);
+					if (submitBtn) submitBtn.disabled = !ackChecked || inFlight;
+				});
+			}
 			const openBtn = el.querySelector("[data-gf-rev-open-se='1']");
 			if (openBtn) openBtn.addEventListener("click", () => {
 				dlg.hide();
@@ -1915,6 +1966,7 @@
 				createBtn.disabled = true;
 				frm.call("create_repack_stock_entry").then(({ message }) => {
 					inFlight = false;
+					ackChecked = false;
 					frappe.show_alert({ message: (message && message.message) || __("Draft movement created."), indicator: "green" });
 					refreshReview();
 					if (typeof frm.reload_doc === "function") frm.reload_doc();
@@ -1923,9 +1975,12 @@
 					createBtn.disabled = false;
 				});
 			});
-			const submitBtn = el.querySelector("[data-gf-rev-submit='1']");
 			if (submitBtn) submitBtn.addEventListener("click", () => {
 				if (inFlight || !currentReview) return;
+				if (!ackChecked) {
+					frappe.msgprint(__("Please acknowledge the inventory and GL impact before submitting."));
+					return;
+				}
 				inFlight = true;
 				submitBtn.disabled = true;
 				frappe.call({
@@ -1933,6 +1988,7 @@
 					args: {
 						cutting_job_name: frm.doc.name,
 						stock_entry_name: currentReview.linked_stock_entry,
+						confirmed: 1,
 						expected_job_modified: currentReview.job_modified,
 						expected_stock_entry_modified: currentReview.movement_modified,
 					},
@@ -1944,19 +2000,21 @@
 							dlg.hide();
 							if (typeof frm.reload_doc === "function") frm.reload_doc();
 						} else {
-							submitBtn.disabled = false;
+							submitBtn.disabled = !ackChecked;
 						}
 					},
 					error(err) {
 						inFlight = false;
-						submitBtn.disabled = false;
 						const errText = (err && err.responseJSON && err.responseJSON.exception) || "";
 						if (/modified|stale|conflict|changed/i.test(errText)) {
+							ackChecked = false;
 							frappe.show_alert({
 								message: __("The draft cutting movement changed since your review. Refreshing for a fresh review."),
 								indicator: "orange",
 							});
 							refreshReview();
+						} else {
+							submitBtn.disabled = !ackChecked;
 						}
 					},
 				});
@@ -1968,6 +2026,7 @@
 				recBtn.disabled = true;
 				frm.call("recover_cancelled_stock_movement").then(() => {
 					inFlight = false;
+					ackChecked = false;
 					refreshReview();
 					if (typeof frm.reload_doc === "function") frm.reload_doc();
 				}).catch(() => {
@@ -1978,6 +2037,7 @@
 		}
 
 		function refreshReview() {
+			ackChecked = false;
 			frappe.call({
 				method: `${UX_API}.get_cutting_output_review`,
 				args: { cutting_job_name: frm.doc.name },
@@ -2268,6 +2328,7 @@
 		syncSubmitButtonProminence,
 		render,
 		openRecordCuttingResultsDialog,
+		buildCuttingOutputReviewHtml,
 		openCuttingOutputReviewDialog,
 		renderStockEntryProcessingState,
 		formatCompactAreaM2,
