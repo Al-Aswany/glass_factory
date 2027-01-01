@@ -13,6 +13,12 @@
 		"Cutting Job Piece Execution Allocation": ["broken_reason"],
 	};
 
+	const OPERATOR_NUMERIC_FIELDS = {
+		"Cutting Job Piece": ["qty_cut", "qty_broken"],
+		"Cutting Job Actual Remnant": ["length_mm", "width_mm", "qty"],
+		"Cutting Job Piece Execution Allocation": ["qty_cut", "qty_broken"],
+	};
+
 	const EXECUTION_TABLE_META = [
 		{ tableField: "pieces", childDoctype: "Cutting Job Piece" },
 		{ tableField: "actual_remnants", childDoctype: "Cutting Job Actual Remnant" },
@@ -244,6 +250,34 @@
 		});
 	}
 
+	function bindSingleNumericControl(frm, tableField, cdt, cdn, fieldname, ctrl) {
+		const $input = ctrl && ctrl.$input;
+		if (!$input || typeof $input.on !== "function") return;
+		if ($input.length !== undefined && !$input.length) return;
+		if (typeof $input.off === "function") {
+			$input.off(".gf_exec_num_sync");
+		}
+		const syncNumericNow = () => {
+			if (!isControlEditable($input)) return;
+			const val = $input.val();
+			if (val !== undefined) {
+				commitControlValueToModel(frm, cdt, cdn, fieldname, val, ctrl, tableField);
+				if (
+					window.glass_factory &&
+					window.glass_factory.cutting_ux &&
+					typeof window.glass_factory.cutting_ux.invalidateFormAreaSummary === "function"
+				) {
+					window.glass_factory.cutting_ux.invalidateFormAreaSummary(frm);
+				}
+			}
+		};
+		$input.on("input.gf_exec_num_sync change.gf_exec_num_sync", syncNumericNow);
+		$input.on("paste.gf_exec_num_sync", () => {
+			syncNumericNow();
+			Promise.resolve().then(syncNumericNow);
+		});
+	}
+
 	function bindGridRowTextSync(frm, tableField, cdt, cdn) {
 		if (!frm || !frm.doc) return;
 		const grid = getGridForTable(frm, tableField);
@@ -261,6 +295,19 @@
 				gridRow.on_grid_fields_dict[fieldname];
 			if (formCtrl) bindSingleTextControl(frm, tableField, cdt, cdn, fieldname, formCtrl);
 			if (inlineCtrl) bindSingleTextControl(frm, tableField, cdt, cdn, fieldname, inlineCtrl);
+		}
+
+		const numFields = OPERATOR_NUMERIC_FIELDS[cdt] || [];
+		for (const fieldname of numFields) {
+			const formCtrl =
+				gridRow.grid_form &&
+				gridRow.grid_form.fields_dict &&
+				gridRow.grid_form.fields_dict[fieldname];
+			const inlineCtrl =
+				gridRow.on_grid_fields_dict &&
+				gridRow.on_grid_fields_dict[fieldname];
+			if (formCtrl) bindSingleNumericControl(frm, tableField, cdt, cdn, fieldname, formCtrl);
+			if (inlineCtrl) bindSingleNumericControl(frm, tableField, cdt, cdn, fieldname, inlineCtrl);
 		}
 
 		// Flush synchronously on mousedown BEFORE click triggers toggle_view()/hide_form()
@@ -898,12 +945,48 @@
 			},
 		});
 		if (dlg.fields_dict && dlg.fields_dict.info_html && dlg.fields_dict.info_html.$wrapper) {
-			dlg.fields_dict.info_html.$wrapper.html(
-				`<p class="text-muted" style="font-size:12px">${__(
-					"Cancels only {0} {1} using standard ERPNext ledger reversal and dependency checks. Upstream Sales Orders remain submitted.",
-					[esc(doctype), esc(name)]
-				)}</p>`
-			);
+			const baseInfo = `<p class="text-muted" style="font-size:12px">${__(
+				"Cancels only {0} {1} using standard ERPNext ledger reversal and dependency checks. Upstream Sales Orders remain submitted.",
+				[esc(doctype), esc(name)]
+			)}</p>`;
+			dlg.fields_dict.info_html.$wrapper.html(baseInfo);
+			const isGlassRepackSe =
+				doctype === "Stock Entry" &&
+				Number(frm.doc.gf_created_by_glass_factory || 0) === 1 &&
+				["Raw to Cut WIP", "Cut WIP to Final"].includes(frm.doc.gf_glass_stock_flow);
+			const shouldFetchBlockers =
+				doctype === "Cutting Job" || doctype === "Glass Processing Job" || isGlassRepackSe;
+			if (shouldFetchBlockers && window.frappe && typeof frappe.call === "function") {
+				frappe.call({
+					method: "glass_factory.glass_factory.cutting_ux.get_cancellation_blockers",
+					args: { doctype, name },
+					callback({ message: res } = {}) {
+						if (!res || !res.applicable || !dlg.fields_dict?.info_html?.$wrapper) return;
+						if (!res.blocked || !(res.blockers || []).length) {
+							dlg.fields_dict.info_html.$wrapper.html(
+								baseInfo +
+								`<div class="text-muted" style="font-size:11px;margin-bottom:6px"><strong>${__("Reversal Order")}:</strong> ${esc(res.reversal_order || "")}</div>`
+							);
+							return;
+						}
+						const itemsHtml = res.blockers.map((b) => {
+							if (b.readable && b.doctype && b.name) {
+								const slug = String(b.doctype).toLowerCase().replace(/\s+/g, "-");
+								return `<li><a href="/app/${slug}/${encodeURIComponent(b.name)}">${esc(b.label)}</a> — ${esc(b.reason)}</li>`;
+							}
+							return `<li>${esc(b.label)} — ${esc(b.reason)}</li>`;
+						}).join("");
+						dlg.fields_dict.info_html.$wrapper.html(
+							baseInfo +
+							`<div class="alert alert-warning" style="font-size:12px;margin:6px 0">
+								<strong>${__("Downstream Blockers Detected")}</strong>
+								<div style="font-size:11px;margin:2px 0"><strong>${__("Reversal Order")}:</strong> ${esc(res.reversal_order || "")}</div>
+								<ul style="margin:4px 0 0;padding-left:18px">${itemsHtml}</ul>
+							</div>`
+						);
+					},
+				});
+			}
 		}
 		dlg.show();
 	}
@@ -954,15 +1037,26 @@
 				(f) => frm.refresh_field(f)
 			);
 		}
+		if (
+			window.glass_factory &&
+			window.glass_factory.cutting_ux &&
+			typeof window.glass_factory.cutting_ux.invalidateFormAreaSummary === "function"
+		) {
+			window.glass_factory.cutting_ux.invalidateFormAreaSummary(frm);
+		}
 	}
 
-	function syncScrapPostingPresentation(frm) {
+	function syncScrapPostingPresentation(frm, stockOutcome = null) {
 		if (!frm || !frm.doc || typeof frm.set_df_property !== "function") return;
 		const status = String(frm.doc.status || "");
 		const isPosted =
-			frm.doc.docstatus === 1 &&
-			Boolean(frm.doc.linked_stock_entry) &&
-			["Cut Stock Posted", "Processing Started", "Completed"].includes(status);
+			stockOutcome && stockOutcome.has_submitted_cutting_repack !== undefined
+				? Boolean(stockOutcome.has_submitted_cutting_repack)
+				: (
+					frm.doc.docstatus === 1 &&
+					Boolean(frm.doc.linked_stock_entry) &&
+					["Cut Stock Posted", "Processing Started", "Completed"].includes(status)
+				);
 		if (isPosted) {
 			frm.set_df_property("posted_scrap_area_m2", "description", __("Posted from submitted Repack #1."));
 			frm.set_df_property("area_reconciliation_diff_m2", "description", __("Exact physical waste minus submitted posted scrap."));

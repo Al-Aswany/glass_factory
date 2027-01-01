@@ -33,6 +33,9 @@ frappe.ui.form.on("Cutting Job", {
 		if (window.glass_factory && window.glass_factory.cutting_execution) {
 			window.glass_factory.cutting_execution.render(frm);
 		}
+		if (window.glass_factory && window.glass_factory.cutting_ux) {
+			window.glass_factory.cutting_ux.render(frm);
+		}
 	},
 
 	before_save(frm) {
@@ -212,6 +215,12 @@ frappe.ui.form.on("Cutting Job", {
 			return;
 		}
 
+		if (window.glass_factory && window.glass_factory.cutting_ux) {
+			frm.add_custom_button(__("Review Cutting Output"), () => {
+				window.glass_factory.cutting_ux.openCuttingOutputReviewDialog(frm);
+			}, __("Actions"));
+		}
+
 		if (!frm.doc.linked_stock_entry) {
 			frm.add_custom_button(__("Create Cutting Stock Movement"), () => {
 				frm.call("create_repack_stock_entry").then(() => frm.reload_doc());
@@ -235,23 +244,30 @@ frappe.ui.form.on("Cutting Job", {
 		}
 
 		if (frm.doc.status === "Cut Stock Posted" || frm.doc.status === "Processing Started") {
-			const hasAcceptedOutput =
-				frm.doc.execution_status !== "Confirmed" || flt(frm.doc.total_actual_cut_qty) > 0;
-			if (!hasAcceptedOutput) return;
-			frm.add_custom_button(__("Start Processing"), () => {
-				frm.call("start_processing").then(({ message }) => {
-					const route = message?.doctype && message?.name
-						? [message.doctype, message.name]
-						: message?.processing_job
-							? ["Glass Processing Job", message.processing_job]
-							: null;
-					if (route) {
-						frappe.set_route("Form", route[0], route[1]);
-					} else {
-						frm.reload_doc();
-					}
-				});
-			}, __("Actions"));
+			const seq = (frm._gf_cj_elig_seq || 0) + 1;
+			frm._gf_cj_elig_seq = seq;
+			frappe.call({
+				method: "glass_factory.glass_factory.cutting_ux.get_processing_start_eligibility",
+				args: { cutting_job_name: frm.doc.name },
+				callback({ message: elig } = {}) {
+					if (frm._gf_cj_elig_seq !== seq || frm.doc.docstatus !== 1) return;
+					if (!elig || !elig.can_start_now) return;
+					frm.add_custom_button(__("Start Processing"), () => {
+						frm.call("start_processing").then(({ message }) => {
+							const route = message?.doctype && message?.name
+								? [message.doctype, message.name]
+								: message?.processing_job
+									? ["Glass Processing Job", message.processing_job]
+									: null;
+							if (route) {
+								frappe.set_route("Form", route[0], route[1]);
+							} else {
+								frm.reload_doc();
+							}
+						});
+					}, __("Actions"));
+				},
+			});
 		}
 	},
 });
@@ -313,6 +329,9 @@ frappe.ui.form.on("Cutting Job Actual Remnant", {
 		if (window.glass_factory && window.glass_factory.cutting_execution) {
 			window.glass_factory.cutting_execution.syncRowDynamicMandatory(frm, "actual_remnants", cdt, cdn);
 		}
+		if (window.glass_factory && window.glass_factory.cutting_ux) {
+			window.glass_factory.cutting_ux.invalidateFormAreaSummary(frm);
+		}
 	},
 	length_mm(frm, cdt, cdn) {
 		gf_update_actual_remnant_area(frm, cdt, cdn);
@@ -336,6 +355,14 @@ frappe.ui.form.on("Cutting Job Piece Execution Allocation", {
 			window.glass_factory.cutting_execution.flushOpenExecutionInputs(frm);
 			window.glass_factory.cutting_execution.syncRowDynamicMandatory(frm, "piece_sheet_allocations", cdt, cdn);
 		}
+		if (window.glass_factory && window.glass_factory.cutting_ux) {
+			window.glass_factory.cutting_ux.invalidateFormAreaSummary(frm);
+		}
+	},
+	qty_cut(frm) {
+		if (window.glass_factory && window.glass_factory.cutting_ux) {
+			window.glass_factory.cutting_ux.invalidateFormAreaSummary(frm);
+		}
 	},
 });
 
@@ -352,6 +379,9 @@ function gf_update_actual_remnant_area(frm, cdt, cdn) {
 	frappe.model.set_value(cdt, cdn, "lost_area_m2", Math.max(0, flt(planned - area, 6)));
 	if (window.glass_factory && window.glass_factory.cutting_execution) {
 		window.glass_factory.cutting_execution.syncRowDynamicMandatory(frm, "actual_remnants", cdt, cdn);
+	}
+	if (window.glass_factory && window.glass_factory.cutting_ux) {
+		window.glass_factory.cutting_ux.invalidateFormAreaSummary(frm);
 	}
 }
 
@@ -380,6 +410,11 @@ frappe.ui.form.on("Cutting Job Source Sheet", {
 
 	source_role(frm, cdt, cdn) {
 		frappe.model.set_value(cdt, cdn, "batch_no", "");
+	},
+	qty_consumed(frm) {
+		if (window.glass_factory && window.glass_factory.cutting_ux) {
+			window.glass_factory.cutting_ux.invalidateFormAreaSummary(frm);
+		}
 	},
 });
 

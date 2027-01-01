@@ -113,7 +113,99 @@ def seed_standard_permissions():
 				frappe.permissions.add_permission(doctype, role, 0)
 			for permission in permissions:
 				frappe.permissions.update_permission_property(doctype, role, 0, permission, 1)
+	sync_ux1b1_stock_posting_permissions()
 	frappe.db.commit()
+
+
+def sync_ux1b1_stock_posting_permissions():
+	"""Idempotently grant least-privilege SABB and Glass Processing Job read permissions.
+
+	- ``Serial and Batch Bundle`` (permlevel=0): grant read/write/create/submit/cancel
+	  (delete=0) to stock-posting Glass roles only (CUTTING_STOCK_ROLES ∪ PROCESSING_STOCK_ROLES
+	  minus System Manager). Preserves all existing standard/custom permissions for non-Glass roles.
+	- ``Glass Processing Job`` (permlevel=0): grant read/report-only access to ``Glass Stock User``,
+	  matching its ``Cutting Job`` DocPerm posture. Uses standard DocPerm reload when no
+	  Custom DocPerm override exists, or updates Custom DocPerm safely when shadowed.
+	Never commits inside this helper so callers and patches control the transaction boundary.
+	"""
+	stock_posting_roles = (
+		"Glass Manager",
+		"Glass Stock User",
+		"Glass Cutting Operator",
+		"Glass Processing Operator",
+	)
+	sabb_doctype = "Serial and Batch Bundle"
+	if frappe.db.exists("DocType", sabb_doctype):
+		sabb_perms = {
+			"read": 1,
+			"write": 1,
+			"create": 1,
+			"submit": 1,
+			"cancel": 1,
+			"delete": 0,
+		}
+		for role in stock_posting_roles:
+			if not frappe.db.exists("Role", role):
+				continue
+			existing = frappe.db.get_value(
+				"Custom DocPerm",
+				{"parent": sabb_doctype, "role": role, "permlevel": 0, "if_owner": 0},
+				"name",
+			)
+			if not existing:
+				frappe.permissions.add_permission(sabb_doctype, role, 0)
+			for ptype, value in sabb_perms.items():
+				frappe.permissions.update_permission_property(sabb_doctype, role, 0, ptype, value)
+		frappe.clear_cache(doctype=sabb_doctype)
+
+	# Companion least-privilege Batch select=1 (matching ERPNext's standard Manufacturing/Delivery/Sales User
+	# posture) required by erpnext.stock.doctype.batch.batch.get_batch_qty during R1 validation.
+	batch_doctype = "Batch"
+	if frappe.db.exists("DocType", batch_doctype):
+		batch_perms = {
+			"select": 1,
+			"read": 0,
+			"write": 0,
+			"create": 0,
+			"delete": 0,
+		}
+		for role in stock_posting_roles:
+			if not frappe.db.exists("Role", role):
+				continue
+			existing_batch = frappe.db.get_value(
+				"Custom DocPerm",
+				{"parent": batch_doctype, "role": role, "permlevel": 0, "if_owner": 0},
+				"name",
+			)
+			if not existing_batch:
+				frappe.permissions.add_permission(batch_doctype, role, 0, ptype="select")
+			for ptype, value in batch_perms.items():
+				frappe.permissions.update_permission_property(batch_doctype, role, 0, ptype, value)
+		frappe.clear_cache(doctype=batch_doctype)
+
+	pj_doctype = "Glass Processing Job"
+	if frappe.db.exists("DocType", pj_doctype) and frappe.db.exists("Role", "Glass Stock User"):
+		if frappe.db.exists("Custom DocPerm", {"parent": pj_doctype}):
+			existing_pj = frappe.db.get_value(
+				"Custom DocPerm",
+				{"parent": pj_doctype, "role": "Glass Stock User", "permlevel": 0, "if_owner": 0},
+				"name",
+			)
+			if not existing_pj:
+				frappe.permissions.add_permission(pj_doctype, "Glass Stock User", 0)
+			for ptype, value in (
+				("read", 1),
+				("report", 1),
+				("write", 0),
+				("create", 0),
+				("submit", 0),
+				("cancel", 0),
+				("delete", 0),
+			):
+				frappe.permissions.update_permission_property(pj_doctype, "Glass Stock User", 0, ptype, value)
+		else:
+			frappe.reload_doc("glass_factory", "doctype", "glass_processing_job")
+		frappe.clear_cache(doctype=pj_doctype)
 
 
 def sync_glass_report_permissions():
@@ -145,6 +237,7 @@ def sync_glass_report_permissions():
 			"Glass Manager",
 			"Glass Production Planner",
 			"Glass Processing Operator",
+			"Glass Stock User",
 		),
 	}
 	for doctype, roles in matrix.items():

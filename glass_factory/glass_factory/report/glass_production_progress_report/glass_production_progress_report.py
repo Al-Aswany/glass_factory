@@ -40,19 +40,51 @@ def execute(filters=None):
 	filters = filters or {}
 	columns = _columns()
 	data = _data(filters)
-	return columns, data
+	summary = _summary(data)
+	return columns, data, None, None, summary
+
+
+def _summary(rows: List[Dict]) -> List[Dict]:
+	"""Filtered summary deduplicating ordered & remaining demand by authoritative order line."""
+	if not rows:
+		return []
+	dedup_lines: dict[str, dict[str, float]] = {}
+	for r in rows:
+		key = str(r.get("sales_order_item") or "") or f"{r.get('sales_order') or ''}|{r.get('specification') or ''}"
+		if key not in dedup_lines:
+			dedup_lines[key] = {
+				"ordered": flt(r.get("qty_ordered")),
+				"remaining": flt(r.get("qty_remaining_demand")),
+			}
+	total_ordered = sum(v["ordered"] for v in dedup_lines.values())
+	total_remaining = sum(v["remaining"] for v in dedup_lines.values())
+	total_awaiting = sum(flt(r.get("qty_awaiting_repack")) for r in rows)
+	total_ready = sum(flt(r.get("qty_ready_for_processing")) for r in rows)
+	return [
+		{"label": _("Ordered (Deduplicated)"), "value": f"{total_ordered:,.0f}", "indicator": "Blue", "datatype": "Data"},
+		{"label": _("Remaining Demand"), "value": f"{total_remaining:,.0f}", "indicator": "Orange" if total_remaining > 0 else "Green", "datatype": "Data"},
+		{"label": _("Awaiting Movement"), "value": f"{total_awaiting:,.0f}", "indicator": "Orange" if total_awaiting > 0 else "Green", "datatype": "Data"},
+		{"label": _("Ready for Processing"), "value": f"{total_ready:,.0f}", "indicator": "Green" if total_ready > 0 else "Grey", "datatype": "Data"},
+	]
 
 
 def _columns() -> List[Dict]:
 	return [
+		{"fieldname": "sales_order", "label": _("Sales Order"), "fieldtype": "Link",
+		 "options": "Sales Order", "width": 135},
+		{"fieldname": "cutting_job", "label": _("Cutting Job"), "fieldtype": "Link",
+		 "options": "Cutting Job", "width": 135},
+		{"fieldname": "current_stage", "label": _("Current Stage"), "fieldtype": "Data", "width": 235},
+		{"fieldname": "qty_remaining_demand", "label": _("Remaining Demand"), "fieldtype": "Float", "width": 125},
+		{"fieldname": "qty_awaiting_repack", "label": _("Awaiting Repack Qty"), "fieldtype": "Float", "width": 135},
+		{"fieldname": "qty_ready_for_processing", "label": _("Ready for Processing Qty"), "fieldtype": "Float", "width": 155},
+		{"fieldname": "qty_ordered", "label": _("Qty Ordered"), "fieldtype": "Float", "width": 95},
+		{"fieldname": "qty_processed", "label": _("Qty Processed"), "fieldtype": "Float", "width": 105},
+		{"fieldname": "qty_delivered", "label": _("Qty Delivered"), "fieldtype": "Float", "width": 105},
 		{"fieldname": "customer", "label": _("Customer"), "fieldtype": "Link",
 		 "options": "Customer", "width": 130},
-		{"fieldname": "sales_order", "label": _("Sales Order"), "fieldtype": "Link",
-		 "options": "Sales Order", "width": 130},
 		{"fieldname": "specification", "label": _("Glass Product Specification"), "fieldtype": "Link",
 		 "options": "Glass Product Specification", "width": 160},
-		{"fieldname": "cutting_job", "label": _("Cutting Job"), "fieldtype": "Link",
-		 "options": "Cutting Job", "width": 130},
 		{"fieldname": "processing_job", "label": _("Processing Job"), "fieldtype": "Link",
 		 "options": "Glass Processing Job", "width": 140},
 		{"fieldname": "cutting_stock_entry", "label": _("Cutting Stock Entry"), "fieldtype": "Link",
@@ -61,22 +93,15 @@ def _columns() -> List[Dict]:
 		 "options": "Stock Entry", "width": 150},
 		{"fieldname": "delivery_note", "label": _("Delivery Note"), "fieldtype": "Link",
 		 "options": "Delivery Note", "width": 130},
-		{"fieldname": "qty_ordered", "label": _("Qty Ordered"), "fieldtype": "Float", "width": 90},
 		{"fieldname": "qty_planned", "label": _("Qty Planned"), "fieldtype": "Float", "width": 95},
 		{"fieldname": "qty_accepted", "label": _("Accepted Qty"), "fieldtype": "Float", "width": 100},
-		{"fieldname": "qty_awaiting_repack", "label": _("Awaiting Repack Qty"), "fieldtype": "Float", "width": 135},
 		{"fieldname": "qty_posted_cut_wip", "label": _("Posted Cut WIP Qty"), "fieldtype": "Float", "width": 130},
 		{"fieldname": "qty_posted_remnants", "label": _("Posted Remnant Qty"), "fieldtype": "Float", "width": 135},
 		{"fieldname": "posted_scrap_area", "label": _("Posted Scrap (m²)"), "fieldtype": "Float",
 		 "precision": 3, "width": 125},
-		{"fieldname": "qty_ready_for_processing", "label": _("Ready for Processing Qty"), "fieldtype": "Float", "width": 155},
 		{"fieldname": "qty_broken", "label": _("Broken Qty"), "fieldtype": "Float", "width": 90},
-		{"fieldname": "qty_remaining_demand", "label": _("Remaining Demand"), "fieldtype": "Float", "width": 120},
-		{"fieldname": "qty_processed", "label": _("Qty Processed"), "fieldtype": "Float", "width": 100},
 		{"fieldname": "qty_remaining_processing", "label": _("Remaining Processing"), "fieldtype": "Float", "width": 135},
-		{"fieldname": "qty_delivered", "label": _("Qty Delivered"), "fieldtype": "Float", "width": 100},
 		{"fieldname": "active_cutting_jobs", "label": _("Cutting Jobs"), "fieldtype": "Data", "width": 140},
-		{"fieldname": "current_stage", "label": _("Current Stage"), "fieldtype": "Data", "width": 240},
 		{"fieldname": "company", "label": _("Company"), "fieldtype": "Link",
 		 "options": "Company", "width": 110},
 	]
@@ -760,6 +785,7 @@ def build_progress_row(
 	return {
 		"customer": spec.get("customer") or (so_row or {}).get("customer") or "",
 		"sales_order": (so_row or {}).get("sales_order") or "",
+		"sales_order_item": so_item_name,
 		"specification": spec["name"],
 		"cutting_job": cutting_job,
 		"processing_job": processing_job,

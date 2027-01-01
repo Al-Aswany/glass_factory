@@ -104,7 +104,18 @@ def start_processing_from_stock_entry(stock_entry_name: str):
 		frappe.throw("Submit the cutting stock movement before starting processing.")
 	if se.get("gf_glass_stock_flow") != "Raw to Cut WIP" or not se.get("gf_cutting_job"):
 		frappe.throw("Start Processing is only available from a submitted cutting stock movement.")
+	if not frappe.db.exists("Cutting Job", se.gf_cutting_job):
+		frappe.throw(f"Linked Cutting Job {se.gf_cutting_job} was not found.")
 	job = frappe.get_doc("Cutting Job", se.gf_cutting_job)
+	from glass_factory.glass_factory.cutting_ux import evaluate_processing_start_eligibility
+
+	elig = evaluate_processing_start_eligibility(job, stock_entry_name=se.name)
+	if not elig.get("can_start_now"):
+		exc_cls = frappe.PermissionError if elig.get("state") == "permission_blocked" else frappe.ValidationError
+		frappe.throw(
+			elig.get("blocking_reason") or "Processing cannot be started from this stock movement right now.",
+			exc_cls,
+		)
 	result = job.start_processing()
 	processing_job = result.get("processing_job")
 	if processing_job and se.get("gf_processing_job") != processing_job:

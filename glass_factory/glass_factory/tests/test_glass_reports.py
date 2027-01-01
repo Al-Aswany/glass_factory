@@ -319,6 +319,110 @@ class TestProductionProgressStageInReport(unittest.TestCase):
 			"company": _company(),
 		}
 
+		def _get_value(doctype, name, field=None, *args, **kwargs):
+			if doctype == "Cutting Job" and name == f"{_PFX}-CJ-P":
+				return {"status": "Cut Stock Posted", "docstatus": 1}
+			return None
+
+		verified_stock_summary = {
+			"posted_cut_wip_qty": 2.0,
+			"posted_remnant_qty": 0.0,
+			"posted_scrap_area": 0.0,
+			"consumed_wip_qty": 0.0,
+			"processed_qty": 0.0,
+			"ready_for_processing_qty": 2.0,
+			"cutting_stock_entry": f"{_PFX}-SE1",
+			"submitted_cutting_stock_entries": [f"{_PFX}-SE1"],
+			"has_submitted_cutting_repack": True,
+			"has_draft_cutting_repack": False,
+			"has_cancelled_cutting_repack": False,
+			"processing_stock_entry": "",
+			"processing_job": "",
+			"processing_job_status": "",
+			"has_processing_job": False,
+		}
+
+		with patch(
+			"glass_factory.glass_factory.report.glass_production_progress_report.glass_production_progress_report.fetch_linked_quotation",
+			return_value="",
+		), patch(
+			"glass_factory.glass_factory.report.glass_production_progress_report.glass_production_progress_report.fetch_delivery_note_for_so_item",
+			return_value="",
+		), patch(
+			"glass_factory.glass_factory.report.glass_production_progress_report.glass_production_progress_report._linked_stock_entry",
+			return_value=f"{_PFX}-SE1",
+		), patch(
+			"glass_factory.glass_factory.report.glass_production_progress_report.glass_production_progress_report.frappe.db.get_value",
+			side_effect=_get_value,
+		), patch(
+			"glass_factory.glass_factory.report.glass_production_progress_report.glass_production_progress_report.frappe.db.exists",
+			return_value=False,
+		):
+			row = build_progress_row(spec, so_row, stock_summary=verified_stock_summary)
+
+		self.assertEqual(row["current_stage"], "Cut WIP")
+		self.assertEqual(row["qty_posted_cut_wip"], 2.0)
+		self.assertEqual(row["cutting_stock_entry"], f"{_PFX}-SE1")
+
+	def test_progress_report_planned_only_negative_vs_submitted_cut_wip_positive(self):
+		from glass_factory.glass_factory.report.glass_production_progress_report.glass_production_progress_report import (
+			build_progress_row,
+		)
+
+		spec = {"name": f"{_PFX}-PROG-CMP", "customer": "Cust", "company": _company()}
+		so_row = {
+			"name": "SOITEM-P-CMP",
+			"sales_order": f"{_PFX}-SO-P-CMP",
+			"qty": 4,
+			"stock_qty": 4,
+			"gf_cut_qty": 0,
+			"gf_processed_qty": 0,
+			"gf_delivered_qty": 0,
+			"gf_cutting_job": f"{_PFX}-CJ-P-CMP",
+			"gf_processing_job": "",
+			"customer": "Cust",
+			"company": _company(),
+		}
+		planned_only_stock = {
+			"posted_cut_wip_qty": 0.0,
+			"posted_remnant_qty": 0.0,
+			"posted_scrap_area": 0.0,
+			"consumed_wip_qty": 0.0,
+			"processed_qty": 0.0,
+			"ready_for_processing_qty": 0.0,
+			"cutting_stock_entry": "",
+			"submitted_cutting_stock_entries": [],
+			"has_submitted_cutting_repack": False,
+			"has_draft_cutting_repack": False,
+			"has_cancelled_cutting_repack": False,
+			"processing_stock_entry": "",
+			"processing_job": "",
+			"processing_job_status": "",
+			"has_processing_job": False,
+		}
+		submitted_cut_wip_stock = {
+			**planned_only_stock,
+			"posted_cut_wip_qty": 4.0,
+			"ready_for_processing_qty": 4.0,
+			"cutting_stock_entry": f"{_PFX}-SE-POS",
+			"submitted_cutting_stock_entries": [f"{_PFX}-SE-POS"],
+			"has_submitted_cutting_repack": True,
+		}
+		demand_summary = {
+			"ordered_qty": 4.0,
+			"consumed_qty": 4.0,
+			"remaining_qty": 0.0,
+			"total_planned_qty": 4.0,
+			"total_accepted_qty": 0.0,
+			"total_broken_qty": None,
+			"active_cutting_jobs": [f"{_PFX}-CJ-P-CMP"],
+			"has_confirmed_execution": False,
+			"has_submitted_cutting_job": False,
+			"has_execution_in_progress": False,
+			"has_total_material_loss": False,
+			"has_cancelled_cutting_job": False,
+			"has_legacy_jobs": False,
+		}
 		with patch(
 			"glass_factory.glass_factory.report.glass_production_progress_report.glass_production_progress_report.fetch_linked_quotation",
 			return_value="",
@@ -330,8 +434,13 @@ class TestProductionProgressStageInReport(unittest.TestCase):
 			return_value="",
 		), patch(
 			"glass_factory.glass_factory.report.glass_production_progress_report.glass_production_progress_report.frappe.db.get_value",
-			return_value="Cut Stock Posted",
+			return_value={"status": "Planned", "docstatus": 0},
+		), patch(
+			"glass_factory.glass_factory.report.glass_production_progress_report.glass_production_progress_report.frappe.db.exists",
+			return_value=False,
 		):
-			row = build_progress_row(spec, so_row)
+			neg_row = build_progress_row(spec, so_row, demand_summary=demand_summary, stock_summary=planned_only_stock)
+			pos_row = build_progress_row(spec, so_row, demand_summary=demand_summary, stock_summary=submitted_cut_wip_stock)
 
-		self.assertEqual(row["current_stage"], "Cut WIP")
+		self.assertEqual(neg_row["current_stage"], "Planned")
+		self.assertEqual(pos_row["current_stage"], "Cut WIP")

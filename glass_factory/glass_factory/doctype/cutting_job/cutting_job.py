@@ -514,6 +514,14 @@ class CuttingJob(Document):
 		# Compute remaining unprocessed ACCEPTED & POSTED Cut WIP quantities (never broken/planned/unposted!)
 		already_allocated = allocated_processing_qty_by_so_item(self.name)
 		posted_map = output_qty_by_sales_order_item(flow=CUTTING_FLOW, cutting_job=self.name, job=self)
+		external_out_map: dict[str, float] = {}
+		if self.name and frappe.db.exists("Cutting Job", self.name):
+			from glass_factory.glass_factory.cutting_ux import evaluate_processing_start_eligibility
+
+			elig = evaluate_processing_start_eligibility(self, stock_entry_name=self.linked_stock_entry)
+			ready_map = elig.get("ready_by_so_item") or {}
+		else:
+			ready_map = None
 		remaining_rows: list[tuple] = []
 		total_eligible = 0.0
 		for piece in self.pieces:
@@ -523,11 +531,20 @@ class CuttingJob(Document):
 			total_eligible += accepted_qty
 			if accepted_qty <= 0:
 				continue
-			used = flt(already_allocated.get(piece.sales_order_item or "", 0.0))
-			rem = flt(accepted_qty - used, 6)
-			if rem > 0:
-				already_allocated[piece.sales_order_item or ""] = used + rem
-				remaining_rows.append((piece, rem))
+			soi_key = piece.sales_order_item or ""
+			if ready_map is not None and soi_key in ready_map:
+				rem_cap = flt(ready_map.get(soi_key, 0.0))
+				used = flt(external_out_map.get(soi_key, 0.0))
+				rem = flt(min(accepted_qty, max(0.0, rem_cap - used)), 6)
+				if rem > 0:
+					external_out_map[soi_key] = used + rem
+					remaining_rows.append((piece, rem))
+			else:
+				used = flt(already_allocated.get(soi_key, 0.0))
+				rem = flt(accepted_qty - used, 6)
+				if rem > 0:
+					already_allocated[soi_key] = used + rem
+					remaining_rows.append((piece, rem))
 
 		if total_eligible <= 0:
 			frappe.throw(
@@ -535,10 +552,13 @@ class CuttingJob(Document):
 			)
 
 		if not remaining_rows:
-			existing = self.get("linked_processing_job") or frappe.db.get_value(
-				"Glass Processing Job",
-				{"cutting_job": self.name, "docstatus": ["!=", 2]},
-				"name",
+			from glass_factory.glass_factory.manufacturing_cancellation import classify_linked_processing_jobs
+
+			active_pjs, _empty_drafts = classify_linked_processing_jobs(self.name)
+			existing = (
+				self.get("linked_processing_job")
+				if self.get("linked_processing_job") in active_pjs
+				else (active_pjs[-1] if active_pjs else None)
 			)
 			if existing:
 				return {"message": "All accepted Cut WIP pieces are already assigned to processing.", "processing_job": existing}
@@ -580,6 +600,16 @@ class CuttingJob(Document):
 			)
 		if stock_status != 1:
 			frappe.throw("Submit the cutting stock movement before starting processing.")
+		if self.name and frappe.db.exists("Cutting Job", self.name):
+			from glass_factory.glass_factory.cutting_ux import evaluate_processing_start_eligibility
+
+			elig = evaluate_processing_start_eligibility(self, stock_entry_name=self.linked_stock_entry)
+			if not elig.get("can_start_now"):
+				exc_cls = frappe.PermissionError if elig.get("state") == "permission_blocked" else frappe.ValidationError
+				frappe.throw(
+					elig.get("blocking_reason") or "Processing cannot be started right now.",
+					exc_cls,
+				)
 		result = self.make_processing_job()
 		processing_job = result.get("processing_job")
 		self.status = "Processing Started"
